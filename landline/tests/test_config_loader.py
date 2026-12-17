@@ -459,3 +459,77 @@ class TestArchiveExtractorGates:
         assert data["timeout_positive"] is True
         assert data["archive_dir_str"].endswith("/cache/telegram_archives")
         assert data["archive_dir_str"].startswith(data["workspace_str"])
+
+
+class TestCustomCommandsValidation:
+    """``custom_commands`` maps "/name" to an executable the router may spawn.
+    Every malformed shape must fail loud at startup like any other bad key."""
+
+    def _load(self, tmp_path, value):
+        (tmp_path / "landline.json").write_text(json.dumps({
+            "custom_commands": value,
+        }))
+        from landline.config import _load_overrides
+        return _load_overrides(tmp_path)
+
+    def test_good_map_accepted(self, tmp_path):
+        result = self._load(tmp_path, {
+            "/deploy": "/opt/tools/deploy.sh",
+            "/backup_now": "/opt/tools/backup.sh",
+        })
+        assert result["custom_commands"] == {
+            "/deploy": "/opt/tools/deploy.sh",
+            "/backup_now": "/opt/tools/backup.sh",
+        }
+
+    def test_empty_map_accepted(self, tmp_path):
+        assert self._load(tmp_path, {})["custom_commands"] == {}
+
+    def test_tilde_path_expanded_to_absolute(self, tmp_path):
+        result = self._load(tmp_path, {"/deploy": "~/tools/deploy.sh"})
+        home = os.path.expanduser("~")
+        assert result["custom_commands"]["/deploy"] == home + "/tools/deploy.sh"
+
+    @pytest.mark.parametrize("bad_name", [
+        "deploy",          # no slash
+        "/Deploy",         # uppercase
+        "/1deploy",        # leading digit
+        "/de-ploy",        # hyphen
+        "/",               # empty body
+        "/deploy now",     # whitespace
+        "/deploy\n",       # trailing newline
+        "/" + "a" * 33,    # too long
+    ])
+    def test_bad_name_raises_system_exit(self, tmp_path, bad_name):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, {bad_name: "/opt/tools/x.sh"})
+
+    @pytest.mark.parametrize("reserved", [
+        "/new", "/status", "/context", "/doctor", "/pause", "/unlock",
+    ])
+    def test_shadowing_builtin_raises_system_exit(self, tmp_path, reserved):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, {reserved: "/opt/tools/x.sh"})
+
+    def test_relative_path_raises_system_exit(self, tmp_path):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, {"/deploy": "scripts/deploy.sh"})
+
+    def test_empty_path_raises_system_exit(self, tmp_path):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, {"/deploy": ""})
+
+    @pytest.mark.parametrize("bad_value", [
+        ["/deploy", "/opt/tools/x.sh"],
+        "/opt/tools/x.sh",
+        None,
+        3,
+    ])
+    def test_non_object_raises_system_exit(self, tmp_path, bad_value):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, bad_value)
+
+    @pytest.mark.parametrize("bad_path", [None, 3, ["/opt/x.sh"], {"p": 1}])
+    def test_non_string_path_raises_system_exit(self, tmp_path, bad_path):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, {"/deploy": bad_path})

@@ -147,6 +147,7 @@ Start with something this minimal. Add keys as needed.
 | `launchd_label_prefix` | `"com.landline"` | Prefix `/status` matches against `launchctl list` to report which Landline processes are alive. Match your actual plist label prefix. | `"com.landline"` |
 | `morning_brief_glob` | `null` | Optional glob relative to the workspace. If set, `/status` reports the newest matching file. `null` skips the briefs line entirely — safe default for public installs. | `"briefs_morning/morning-*.md"` |
 | `doctor_script` | `null` | Optional executable behind the `/doctor` command. The router spawns it detached (workspace cwd) with the operator's issue text as `argv[1]`; the script owns its own logging and delivers its report out-of-band (e.g. via the Bot API). `null` makes `/doctor` reply with setup guidance. `~` is expanded. | `"~/.mineru/scripts/doctor.sh"` |
+| `custom_commands` | `{}` | Optional map of extra slash commands to executables, e.g. `{"/deploy": "/abs/path/deploy.sh"}`. See [Custom commands](#custom-commands) below. | `{"/deploy": "~/tools/deploy.sh"}` |
 | `whisper_bin` | `"whisper"` | Whisper CLI binary. Absolute path recommended so the launchd-slim `PATH` doesn't need `/opt/homebrew/bin`. | `"/opt/homebrew/bin/whisper"` |
 | `whisper_model` | `"base"` | Whisper model name. `"base"` is ~145 MB, ~4× real-time on Apple Silicon — a good default for short voice notes. `"large-v3-turbo"` is higher quality and ~8× slower. | `"base"` |
 | `whisper_model_dir` | `"~/.cache/whisper"` | Where whisper looks for the model weights (`--model_dir`). `~` is expanded. | `"~/.cache/whisper"` |
@@ -154,6 +155,24 @@ Start with something this minimal. Add keys as needed.
 | `reaction_acks_enabled` | `true` | Sends 👀 on receipt and 👌 on turn completion via `setMessageReaction`. Kill switch — flip to `false` if Telegram ever removes one of the emojis from the allowed set. | `false` |
 | `rejection_mode` | `"silent"` | `"silent"` sends nothing to unauthorized senders (removes the enumeration oracle). `"reply"` restores a "This bot is private." reply — useful during incident response. | `"silent"` |
 | `profile_name` | `null` | Optional cosmetic label surfaced in the `/status` header (in parentheses after `agent_name`). Purely for eyeballing WHICH daemon replied when you run more than one on the same Mac — never an auth surface. `null` keeps the header plain. | `"mineru"` |
+
+### Custom commands
+
+`custom_commands` adds your own slash commands that run a script with no agent turn, for chores you want one tap away (a deploy, a backup, a status probe).
+
+```json
+{
+  "custom_commands": {
+    "/deploy": "/Users/YOU/tools/deploy.sh"
+  }
+}
+```
+
+- Names match `/[a-z][a-z0-9_]{0,31}` and may not shadow a built-in (`/new`, `/status`, `/context`, `/doctor`, `/pause`, `/unlock`); a bad name, a relative path, or a non-string value stops the daemon at startup like any other bad key. `~` is expanded.
+- Locked sessions refuse every custom command; it runs only after unlock.
+- On `/deploy some words` the daemon checks the script exists and is executable, then spawns it detached (workspace cwd, no shell, stdin/stdout/stderr to `/dev/null`, its own session so a daemon restart cannot kill it) with `some words` as one `argv[1]` (omitted when empty, refused past 500 characters), and replies "▶️ /deploy started" at once.
+- The script owns its own logging and result delivery (e.g. the Bot API, or the inject queue so the agent learns the outcome).
+- Only scripts named in `landline.json` can ever run, and chat text never becomes a command line: the argument is passed as data. The daemon log records the command name and the argument's length, never its text.
 
 ### The `bypassPermissions` warning
 

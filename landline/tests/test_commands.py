@@ -1,5 +1,6 @@
 """Tests for landline.runtime.commands — CommandRouter, _parse_command, _status_text, _context_text."""
 
+import subprocess
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
@@ -12,6 +13,7 @@ from landline.runtime.commands import (
     _fmt_tokens,
     _fmt_age,
     CommandRouter,
+    NEW_RESPONSE_TEXT,
 )
 from landline.runtime.lock import LockManager
 
@@ -676,3 +678,168 @@ class TestDoctorCommand:
         ):
             result = router.handle("/doctor anything")
         assert "Failed to launch" in result
+
+
+class TestCustomCommands:
+    """Operator-configured commands from ``custom_commands`` in landline.json."""
+
+    def _make_router(self, workspace, locked=False):
+        import time as _time
+        state = {"session_id": None, "turn_count": 0}
+        persist_fn = MagicMock()
+        lm = LockManager(persist_fn)
+        lm.restore_from_state({
+            "failed_unlock_attempts": 0,
+            "unlock_lockout_until": 0.0,
+            "unlock_timestamp": 0.0 if locked else _time.time(),
+        })
+        return CommandRouter(state, lm, persist_fn, workspace)
+
+    def _install_script(self, monkeypatch, tmp_path, name="/deploy", mode=0o755):
+        script = tmp_path / "deploy.sh"
+        script.write_text("#!/bin/bash\n")
+        script.chmod(mode)
+        monkeypatch.setattr(
+            "landline.runtime.commands.CUSTOM_COMMANDS", {name: str(script)}
+        )
+        return script
+
+    def test_spawns_detached_with_argument_as_single_argv(
+        self, monkeypatch, tmp_path
+    ):
+        script = self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            result = router.handle("/deploy staging; rm -rf x")
+        assert result.startswith("▶️ /deploy started")
+        (argv,), kwargs = popen.call_args
+        assert argv == [str(script), "staging; rm -rf x"]
+        assert kwargs["start_new_session"] is True
+        assert kwargs["cwd"] == str(tmp_path)
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        assert kwargs["stdout"] is subprocess.DEVNULL
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        assert "shell" not in kwargs
+
+    def test_empty_argument_is_omitted(self, monkeypatch, tmp_path):
+        script = self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            router.handle("/deploy")
+        (argv,), _kwargs = popen.call_args
+        assert argv == [str(script)]
+
+    def test_command_name_match_is_case_insensitive_on_input(
+        self, monkeypatch, tmp_path
+    ):
+        """The router lowercases the command token, same as for built-ins."""
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            router.handle("/DEPLOY")
+        popen.assert_called_once()
+
+    def test_prefix_of_name_does_not_match(self, monkeypatch, tmp_path):
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            result = router.handle("/deployx")
+        assert result == "Unknown command: /deployx"
+        popen.assert_not_called()
+
+    def test_locked_session_refuses(self, monkeypatch, tmp_path):
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path, locked=True)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            result = router.handle("/deploy now")
+        assert "after unlock" in result
+        popen.assert_not_called()
+
+    def test_expired_unlock_refuses(self, monkeypatch, tmp_path):
+        """An unlock past its lifetime is re-checked at dispatch, not trusted."""
+        from landline.config import UNLOCK_DURATION_SECONDS
+        import time as _time
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        router._lock_manager._state["unlock_timestamp"] = (
+            _time.time() - UNLOCK_DURATION_SECONDS - 10
+        )
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            result = router.handle("/deploy")
+        assert "after unlock" in result
+        popen.assert_not_called()
+
+    def test_missing_script_refuses(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            "landline.runtime.commands.CUSTOM_COMMANDS",
+            {"/deploy": str(tmp_path / "nope.sh")},
+        )
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            result = router.handle("/deploy")
+        assert "missing or not executable" in result
+        popen.assert_not_called()
+
+    def test_non_executable_script_refuses(self, monkeypatch, tmp_path):
+        self._install_script(monkeypatch, tmp_path, mode=0o644)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            result = router.handle("/deploy")
+        assert "missing or not executable" in result
+        popen.assert_not_called()
+
+    def test_overlong_argument_refuses(self, monkeypatch, tmp_path):
+        from landline.config import CUSTOM_COMMAND_MAX_ARG_CHARS
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen:
+            ok = router.handle("/deploy " + "a" * CUSTOM_COMMAND_MAX_ARG_CHARS)
+            too_long = router.handle(
+                "/deploy " + "a" * (CUSTOM_COMMAND_MAX_ARG_CHARS + 1)
+            )
+        assert ok.startswith("▶️")
+        assert "too long" in too_long
+        assert popen.call_count == 1
+
+    def test_spawn_failure_returns_error_not_raise(self, monkeypatch, tmp_path):
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch(
+            "landline.runtime.commands.subprocess.Popen",
+            side_effect=OSError("no fds"),
+        ):
+            result = router.handle("/deploy")
+        assert "failed to start" in result
+
+    def test_log_carries_length_not_argument_text(self, monkeypatch, tmp_path):
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen"), patch(
+            "landline.runtime.commands.log"
+        ) as log_mock:
+            router.handle("/deploy secret-ish words")
+        logged = " ".join(str(c.args[0]) for c in log_mock.call_args_list)
+        assert "secret-ish" not in logged
+        assert "16 chars" in logged
+
+    def test_builtins_win_over_custom_map(self, monkeypatch, tmp_path):
+        """Even if a reserved name slipped into the map, the built-in runs."""
+        script = tmp_path / "x.sh"
+        script.write_text("#!/bin/bash\n")
+        script.chmod(0o755)
+        monkeypatch.setattr(
+            "landline.runtime.commands.CUSTOM_COMMANDS",
+            {"/status": str(script), "/new": str(script)},
+        )
+        router = self._make_router(tmp_path)
+        with patch("landline.runtime.commands.subprocess.Popen") as popen, \
+                patch("landline.runtime.commands._status_text",
+                      return_value="STATUS"):
+            assert router.handle("/status") == "STATUS"
+            assert router.handle("/new") == NEW_RESPONSE_TEXT
+        popen.assert_not_called()
+
+    def test_unknown_command_unchanged(self, monkeypatch, tmp_path):
+        self._install_script(monkeypatch, tmp_path)
+        router = self._make_router(tmp_path)
+        assert router.handle("/nothing") == "Unknown command: /nothing"

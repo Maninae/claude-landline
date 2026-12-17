@@ -1,8 +1,9 @@
-"""Command handlers for /new, /status, /doctor, and unknown commands.
+"""Command handlers for /new, /status, /context, /doctor, custom commands, and unknown ones.
 
 Accepts its dependencies explicitly — no coupling to the orchestrator class.
 """
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -10,6 +11,8 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from landline.config import (
     AGENT_NAME,
     CONTEXT_WINDOW_TOKENS,
+    CUSTOM_COMMAND_MAX_ARG_CHARS,
+    CUSTOM_COMMANDS,
     DOCTOR_SCRIPT,
     LAUNCHD_LABEL_PREFIX,
     MORNING_BRIEF_GLOB,
@@ -214,7 +217,62 @@ class CommandRouter:
         if cmd == "/doctor":
             return self._handle_doctor(arg)
 
+        # Custom commands come after every built-in, so a built-in always wins
+        # (the config loader also refuses reserved names).
+        custom_script = CUSTOM_COMMANDS.get(cmd)
+        if custom_script is not None:
+            return self._handle_custom_command(cmd, custom_script, arg)
+
         return f"Unknown command: {cmd}"
+
+    def _handle_custom_command(
+        self, command_name: str, script_path: str, argument_text: str,
+    ) -> str:
+        """Launch an operator-configured command script detached; ack at once.
+
+        Same contract as /doctor: no shell, the argument text rides as ONE
+        argv element (omitted when empty), DEVNULL streams, and
+        ``start_new_session`` so a daemon restart cannot kill the run. The
+        script owns its own logging and result delivery.
+
+        - Lock-gated, with the unlock expiry re-checked first: a custom
+          script can change the system, so a locked session may not run it.
+        - Only paths named in ``landline.json`` can ever run; chat text never
+          becomes a command line.
+        - Logs the command name and argument length only, never the text.
+        """
+        self._lock_manager.check_expiry()
+        if self._lock_manager.is_locked:
+            return f"🔒 {command_name} is available after unlock."
+        if len(argument_text) > CUSTOM_COMMAND_MAX_ARG_CHARS:
+            return (
+                f"{command_name}: argument too long ({len(argument_text)} "
+                f"chars, max {CUSTOM_COMMAND_MAX_ARG_CHARS})."
+            )
+        script = Path(script_path)
+        if not script.is_file() or not os.access(str(script), os.X_OK):
+            log(f"{command_name}: script missing or not executable")
+            return f"{command_name}: its script is missing or not executable."
+        argv = [str(script)]
+        if argument_text:
+            argv.append(argument_text)
+        try:
+            subprocess.Popen(
+                argv,
+                cwd=str(self._workspace),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as spawn_error:
+            log(f"{command_name}: spawn failed: {spawn_error}")
+            return f"{command_name}: failed to start ({spawn_error})."
+        log(f"{command_name} dispatched ({len(argument_text)} chars of argument)")
+        return (
+            f"▶️ {command_name} started. Its result will arrive here when "
+            "it finishes."
+        )
 
     def _handle_doctor(self, issue_text: str) -> str:
         """Launch the configured doctor script detached and ack immediately.

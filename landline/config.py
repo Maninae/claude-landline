@@ -13,6 +13,7 @@
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -82,6 +83,55 @@ def _v_rejection_mode(v: Any) -> str:
     return v
 
 
+# Slash commands the daemon owns itself. A custom command may never take one of
+# these names: /pause is intercepted before the router, the rest are router
+# built-ins, and /unlock is kept back as the historical passphrase verb.
+RESERVED_COMMAND_NAMES = frozenset({
+    "/new",
+    "/status",
+    "/context",
+    "/doctor",
+    "/pause",
+    "/unlock",
+})
+# Lowercase only: the router lowercases the command token before matching.
+_CUSTOM_COMMAND_NAME_PATTERN = re.compile(r"/[a-z][a-z0-9_]{0,31}")
+
+
+def _v_custom_commands(v: Any) -> dict:
+    """Validate ``custom_commands``: an object of ``"/name": "/abs/script"``.
+
+    - Names match ``/[a-z][a-z0-9_]{0,31}`` exactly and never shadow a
+      ``RESERVED_COMMAND_NAMES`` entry.
+    - Paths are non-empty strings, ``~``-expanded, and must then be absolute
+      (the script runs with the workspace as cwd, so a relative path would
+      silently depend on it).
+    - Existence and the exec bit are checked at dispatch time, not here, so a
+      script installed after the daemon starts still works.
+    """
+    if not isinstance(v, dict):
+        raise ValueError("expected object mapping \"/name\" to a script path")
+    coerced = {}
+    for name, script_path in v.items():
+        if not _CUSTOM_COMMAND_NAME_PATTERN.fullmatch(name):
+            raise ValueError(
+                "command name %r must match /[a-z][a-z0-9_]{0,31}" % (name,)
+            )
+        if name in RESERVED_COMMAND_NAMES:
+            raise ValueError("command name %r is a built-in command" % (name,))
+        if not isinstance(script_path, str) or not script_path:
+            raise ValueError(
+                "script for %r must be a non-empty path string" % (name,)
+            )
+        expanded_path = os.path.expanduser(script_path)
+        if not os.path.isabs(expanded_path):
+            raise ValueError(
+                "script for %r must be an absolute path" % (name,)
+            )
+        coerced[name] = expanded_path
+    return coerced
+
+
 # Fixed allowlist of JSON keys → validator. Unknown key raises SystemExit at
 # import (fail-fast; never run half-configured).
 _ALLOWED_KEYS = {
@@ -95,6 +145,7 @@ _ALLOWED_KEYS = {
     "launchd_label_prefix": _v_str,
     "morning_brief_glob": _v_str_or_none,
     "doctor_script": _v_path_or_none,
+    "custom_commands": _v_custom_commands,
     "whisper_bin": _v_path_str,
     "whisper_model": _v_str,
     "whisper_model_dir": _v_path_str,
@@ -239,6 +290,13 @@ MORNING_BRIEF_GLOB = _cfg("morning_brief_glob", None)
 # delivery; the router only launches it. ``None`` disables /doctor (the
 # command replies with setup guidance instead).
 DOCTOR_SCRIPT = _cfg("doctor_script", None)
+
+# Optional operator-defined commands: "/name" -> executable. Each is spawned
+# DETACHED like /doctor (lock-gated, no shell, argument text as one argv
+# element) and owns its own output delivery. Empty = feature off.
+CUSTOM_COMMANDS = _cfg("custom_commands", {})
+# Longest argument text a custom command accepts; longer is refused.
+CUSTOM_COMMAND_MAX_ARG_CHARS = 500
 
 # Whisper CLI defaults; bare name works when on PATH.
 WHISPER_BIN = _cfg("whisper_bin", "whisper")
