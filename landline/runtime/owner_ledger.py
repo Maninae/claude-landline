@@ -50,6 +50,7 @@ NOT_OWNER_AUTHORED_KEYS = (
     "forward_signature",
     "is_automatic_forward",
     "via_bot",
+    "sender_business_bot",
 )
 
 
@@ -148,11 +149,20 @@ def record_owner_text_messages(
         )
         _ensure_ledger_folder(_config.OWNER_MESSAGE_LEDGER_DIR)
         ledger_path = ledger_path_for_epoch(received_at_epoch)
-        fd = os.open(
-            str(ledger_path),
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
-            _config.OWNER_MESSAGE_LEDGER_FILE_MODE,
+        # Open the folder itself without following a link, then the file relative to it:
+        # a folder swapped for a link after the lstat check is still never followed.
+        dir_fd = os.open(
+            str(ledger_path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
         )
+        try:
+            fd = os.open(
+                ledger_path.name,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                _config.OWNER_MESSAGE_LEDGER_FILE_MODE,
+                dir_fd=dir_fd,
+            )
+        finally:
+            os.close(dir_fd)
         with os.fdopen(fd, "a", encoding="utf-8") as ledger_file:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise LedgerFolderNotSafe("ledger file is not a regular file")

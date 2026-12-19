@@ -326,7 +326,7 @@ class TestLedgerHardening:
 
     @pytest.mark.parametrize("marker", [
         {"forward_origin": {"type": "user"}}, {"forward_from": {"id": 7}}, {"forward_date": 1},
-        {"via_bot": {"id": 9}}, {"is_automatic_forward": True},
+        {"via_bot": {"id": 9}}, {"is_automatic_forward": True}, {"sender_business_bot": {"id": 5}},
     ])
     def test_forwarded_or_via_bot_messages_are_not_recorded(self, ledger_enabled, marker):
         message = {"message_id": 3, "chat": {"id": 42}, "date": 1797647950}
