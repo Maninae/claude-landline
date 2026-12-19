@@ -153,6 +153,7 @@ Start with something this minimal. Add keys as needed.
 | `whisper_model_dir` | `"~/.cache/whisper"` | Where whisper looks for the model weights (`--model_dir`). `~` is expanded. | `"~/.cache/whisper"` |
 | `whisper_language` | `"en"` | Pinned language (skips auto-detect, faster and more accurate for a known-language operator). | `"en"` |
 | `reaction_acks_enabled` | `true` | Sends 👀 on receipt and 👌 on turn completion via `setMessageReaction`. Kill switch — flip to `false` if Telegram ever removes one of the emojis from the allowed set. | `false` |
+| `owner_message_ledger_enabled` | `false` | Appends each inbound plain-text message from an allowlisted chat to a daily JSONL ledger, for an external reader such as a security scan. See [Owner-message ledger](#owner-message-ledger) below. | `true` |
 | `rejection_mode` | `"silent"` | `"silent"` sends nothing to unauthorized senders (removes the enumeration oracle). `"reply"` restores a "This bot is private." reply — useful during incident response. | `"silent"` |
 | `profile_name` | `null` | Optional cosmetic label surfaced in the `/status` header (in parentheses after `agent_name`). Purely for eyeballing WHICH daemon replied when you run more than one on the same Mac — never an auth surface. `null` keeps the header plain. | `"mineru"` |
 
@@ -173,6 +174,16 @@ Start with something this minimal. Add keys as needed.
 - On `/deploy some words` the daemon checks the script exists and is executable, then spawns it detached (workspace cwd, no shell, stdin/stdout/stderr to `/dev/null`, its own session so a daemon restart cannot kill it) with `some words` as one `argv[1]` (omitted when empty, refused past 500 characters), and replies "▶️ /deploy started" at once.
 - The script owns its own logging and result delivery (e.g. the Bot API, or the inject queue so the agent learns the outcome).
 - Only scripts named in `landline.json` can ever run, and chat text never becomes a command line: the argument is passed as data. The daemon log records the command name and the argument's length, never its text.
+
+### Owner-message ledger
+
+`owner_message_ledger_enabled` (off by default) makes the daemon keep its own record of what the owner typed, so a separate tool (e.g. a security scan) can check an agent action against what was actually asked for, without trusting the agent's transcript.
+
+- File: `<workspace>/cache/owner-message-ledger/owner-messages__date=YYYY-MM-DD.jsonl`, dated by the daemon's local date (`timezone`) at receipt. Dir `0700`, file `0600`.
+- One compact JSON object per line: `{"schema":1,"received_at":"2026-12-19T02:39:16Z","sent_at":"2026-12-19T02:39:15Z","message_id":123,"chat_id":456,"text":"..."}`. Times are UTC with `Z`; `sent_at` is Telegram's message date (or `null`); `text` is capped at 4000 characters.
+- Recorded: plain text messages from an allowlisted chat, at receipt and before dispatch, whether or not the session is locked. Not recorded: photos, voice, documents, videos, slash commands, a passphrase that unlocks the session, and anything the agent produced.
+- A failed write is logged by error class only and never delays the message. A re-delivered update can repeat a line; dedupe on `(chat_id, message_id)`.
+- Privacy: the ledger holds your message text in the workspace cache. The daemon never prunes it; one small file accumulates per day, so prune old files yourself if you like.
 
 ### The `bypassPermissions` warning
 

@@ -171,6 +171,21 @@ def isolate_outbound_spool_dir(tmp_path, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def isolate_owner_message_ledger(tmp_path, monkeypatch):
+    """Force the owner-message ledger OFF and point its dir at tmp_path.
+
+    LOAD-BEARING: the deploy gate runs this suite inside the live workspace,
+    whose landline.json may enable the ledger; without this, every text-batch
+    test would append synthetic messages to the real ledger the scan reads.
+    Ledger tests opt in by setting ``landline.config.OWNER_MESSAGE_LEDGER_ENABLED``.
+    """
+    ledger_dir = tmp_path / "owner-message-ledger"
+    monkeypatch.setattr("landline.config.OWNER_MESSAGE_LEDGER_ENABLED", False)
+    monkeypatch.setattr("landline.config.OWNER_MESSAGE_LEDGER_DIR", ledger_dir)
+    yield ledger_dir
+
+
 def pytest_configure(config):
     """Register custom markers used by the daemon test suite."""
     config.addinivalue_line(

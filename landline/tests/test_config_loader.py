@@ -533,3 +533,47 @@ class TestCustomCommandsValidation:
     def test_non_string_path_raises_system_exit(self, tmp_path, bad_path):
         with pytest.raises(SystemExit):
             self._load(tmp_path, {"/deploy": bad_path})
+
+
+# ---------------------------------------------------------------------------
+# owner_message_ledger_enabled
+# ---------------------------------------------------------------------------
+
+
+class TestOwnerMessageLedgerEnabledKey:
+    def test_bool_value_accepted(self, tmp_path):
+        (tmp_path / "landline.json").write_text(json.dumps({
+            "owner_message_ledger_enabled": True,
+        }))
+        from landline.config import _load_overrides
+        assert _load_overrides(tmp_path)["owner_message_ledger_enabled"] is True
+
+    def test_type_mismatch_raises_system_exit(self, tmp_path):
+        (tmp_path / "landline.json").write_text(json.dumps({
+            "owner_message_ledger_enabled": "yes",
+        }))
+        from landline.config import _load_overrides
+        with pytest.raises(SystemExit):
+            _load_overrides(tmp_path)
+
+    def test_absent_defaults_to_off(self, tmp_path):
+        probe = (
+            "from landline import config; import sys; "
+            "sys.stdout.write(repr(config.OWNER_MESSAGE_LEDGER_ENABLED))"
+        )
+        assert _run_config_probe(tmp_path, probe) == "False"
+
+    def test_override_applied_and_dir_under_workspace_cache(self, tmp_path):
+        (tmp_path / "landline.json").write_text(json.dumps({
+            "owner_message_ledger_enabled": True,
+        }))
+        probe = (
+            "from landline import config; import json, sys; "
+            "sys.stdout.write(json.dumps([config.OWNER_MESSAGE_LEDGER_ENABLED, "
+            "str(config.OWNER_MESSAGE_LEDGER_DIR)]))"
+        )
+        enabled, ledger_dir = json.loads(_run_config_probe(tmp_path, probe))
+        assert enabled is True
+        assert ledger_dir == str(
+            tmp_path.resolve() / "cache" / "owner-message-ledger"
+        )

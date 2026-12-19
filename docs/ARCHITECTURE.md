@@ -131,6 +131,7 @@ facade, never the sub-module.
 | `lock.py` | `LockManager` — passphrase, lockout, idle expiry |
 | `batch_classifier.py` | Update-batch classification (Pass 1) + `_is_pause_command` |
 | `usage_stats.py` | Per-day turn / token / notional-cost counters surfaced in `/status` |
+| `owner_ledger.py` | Opt-in append-only JSONL of the owner's inbound text (off by default; see SETUP) |
 
 ---
 

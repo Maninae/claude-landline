@@ -17,6 +17,7 @@ from landline.config import (
     TIMEZONE,
     USER_NAME,
 )
+from landline.runtime import owner_ledger
 from landline.runtime.logging import log
 from landline.telegram import reactions
 
@@ -333,6 +334,10 @@ def process_text_batch(
                 daemon._advance_update_cursor(uid)
             daemon._dispatcher.last_process_time = _d.time.time()
             return
+
+    # Owner-message ledger: after the silent-unlock return (a passphrase that
+    # unlocked is never recorded), before the lock gate (locked text still is).
+    owner_ledger.record_owner_text_messages(text_updates)
 
     if check_lock_gate(daemon, representative_chat_id, update_ids):
         log(f"Sending LOCKED_HELP for batch of {len(text_updates)} text message(s)")

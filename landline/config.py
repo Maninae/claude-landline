@@ -151,6 +151,7 @@ _ALLOWED_KEYS = {
     "whisper_model_dir": _v_path_str,
     "whisper_language": _v_str,
     "reaction_acks_enabled": _v_bool,
+    "owner_message_ledger_enabled": _v_bool,
     "rejection_mode": _v_rejection_mode,
     "archive_extractor": _v_path_or_none,
     # Cosmetic profile label for the /status header (e.g. "mineru", "staging").
@@ -307,6 +308,16 @@ WHISPER_LANGUAGE = _cfg("whisper_language", "en")
 
 # Kill switch for reaction ACKs (👀 → 👌). See reactions.py.
 REACTION_ACKS_ENABLED = _cfg("reaction_acks_enabled", True)
+
+# Opt-in append-only record of the owner's inbound text messages, for an
+# external reader (e.g. a security scan). Off = nothing written, no dir made.
+# See landline/runtime/owner_ledger.py and docs/SETUP.md "Owner-message ledger".
+OWNER_MESSAGE_LEDGER_ENABLED = _cfg("owner_message_ledger_enabled", False)
+OWNER_MESSAGE_LEDGER_DIR = WORKSPACE / "cache" / "owner-message-ledger"
+OWNER_MESSAGE_LEDGER_DIR_MODE = 0o700
+OWNER_MESSAGE_LEDGER_FILE_MODE = 0o600
+OWNER_MESSAGE_LEDGER_SCHEMA = 1
+OWNER_MESSAGE_LEDGER_TEXT_MAX_CHARS = 4000
 
 # Rejection posture for unauthorized senders. "silent" default removes an
 # enumeration oracle; daemon still logs the rejected chat_id. Flip to "reply"

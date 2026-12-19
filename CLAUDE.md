@@ -266,6 +266,10 @@ See
 
 `custom_commands` in `landline.json` maps extra slash commands to scripts. They are dispatched by `CommandRouter` after every built-in, refused while locked (unlock expiry re-checked first), spawned detached with no shell and the argument as one argv element (max 500 chars), and logged by name and argument length only. Any new built-in command name must also be added to `RESERVED_COMMAND_NAMES` in `config.py` so the loader refuses a custom command that would shadow it.
 
+### Owner-message ledger records only the owner's own text
+
+`owner_ledger.record_owner_text_messages` is called once, in `process_text_batch`, after the silent-unlock return (a passphrase that unlocks is never written) and before the lock gate (locked text still is). Only allowlisted plain text reaches it; never pass it assistant output, injected reports, or history. It must never raise or delay dispatch, and logs the error class only. Tests rely on the autouse `isolate_owner_message_ledger` fixture. Format contract: [SETUP → Owner-message ledger](docs/SETUP.md#owner-message-ledger).
+
 ### Never `os.umask`
 
 Process-wide, races concurrent file creation across the poller /
