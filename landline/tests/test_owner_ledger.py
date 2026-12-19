@@ -201,14 +201,14 @@ class TestOnlyAllowlistedPlainText:
         daemon._command_router.handle.assert_called_once()
         assert not ledger_enabled.exists()
 
-    def test_locked_session_text_is_still_recorded(self, ledger_enabled):
+    def test_locked_session_text_is_never_recorded(self, ledger_enabled):
+        """Locked text is never acted on, and it may be a mistyped passphrase: it never reaches the ledger."""
         daemon, mocks = _make_daemon()
         daemon._lock_manager._lock_state = "locked"
         with _dispatch_patches():
-            daemon._process_update_batch([make_telegram_update(4, "hello while locked")])
+            daemon._process_update_batch([make_telegram_update(4, "a mistyped passphrase")])
         mocks["run_claude"].assert_not_called()
-        records = [json.loads(line) for line in _ledger_lines(ledger_enabled)]
-        assert [r["text"] for r in records] == ["hello while locked"]
+        assert not ledger_enabled.exists()
 
     def test_passphrase_that_unlocks_is_never_recorded(self, ledger_enabled):
         daemon, mocks = _make_daemon()

@@ -181,7 +181,7 @@ Start with something this minimal. Add keys as needed.
 
 - File: `<workspace>/cache/owner-message-ledger/owner-messages__date=YYYY-MM-DD.jsonl`, dated by the daemon's local date (`timezone`) at receipt. Dir `0700`, file `0600`.
 - One compact JSON object per line: `{"schema":1,"received_at":"2026-12-19T02:39:16Z","sent_at":"2026-12-19T02:39:15Z","message_id":123,"chat_id":456,"text":"..."}`. Times are UTC with `Z`; `sent_at` is Telegram's message date (or `null`); `text` is capped at 4000 characters.
-- Recorded: plain text messages from an allowlisted chat, at receipt and before dispatch, whether or not the session is locked. Not recorded: photos, voice, documents, videos, slash commands, a passphrase that unlocks the session, and anything the agent produced.
+- Recorded: plain text messages from an allowlisted chat, once they pass the lock gate and just before dispatch. Not recorded: anything sent while the session is locked (it is never acted on, and it may be a mistyped passphrase), photos, voice, documents, videos, slash commands, and anything the agent produced.
 - A failed write is logged by error class only and never delays the message. A re-delivered update can repeat a line; dedupe on `(chat_id, message_id)`.
 - Privacy: the ledger holds your message text in the workspace cache. The daemon never prunes it; one small file accumulates per day, so prune old files yourself if you like.
 

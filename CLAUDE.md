@@ -268,7 +268,7 @@ See
 
 ### Owner-message ledger records only the owner's own text
 
-`owner_ledger.record_owner_text_messages` is called once, in `process_text_batch`, after the silent-unlock return (a passphrase that unlocks is never written) and before the lock gate (locked text still is). Only allowlisted plain text reaches it; never pass it assistant output, injected reports, or history. It must never raise or delay dispatch, and logs the error class only. Tests rely on the autouse `isolate_owner_message_ledger` fixture. Format contract: [SETUP → Owner-message ledger](docs/SETUP.md#owner-message-ledger).
+`owner_ledger.record_owner_text_messages` is called once, in `process_text_batch`, after the lock gate, just before dispatch: locked text (possibly a mistyped passphrase) is never written. Only allowlisted plain text reaches it; never pass it assistant output, injected reports, or history. It must never raise or delay dispatch, and logs the error class only. Tests rely on the autouse `isolate_owner_message_ledger` fixture. Format contract: [SETUP → Owner-message ledger](docs/SETUP.md#owner-message-ledger).
 
 ### Never `os.umask`
 

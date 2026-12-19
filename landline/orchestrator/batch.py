@@ -335,10 +335,6 @@ def process_text_batch(
             daemon._dispatcher.last_process_time = _d.time.time()
             return
 
-    # Owner-message ledger: after the silent-unlock return (a passphrase that
-    # unlocked is never recorded), before the lock gate (locked text still is).
-    owner_ledger.record_owner_text_messages(text_updates)
-
     if check_lock_gate(daemon, representative_chat_id, update_ids):
         log(f"Sending LOCKED_HELP for batch of {len(text_updates)} text message(s)")
         # Clear 👀 so it doesn't linger as a false "accepted" signal.
@@ -347,6 +343,10 @@ def process_text_batch(
                 daemon.token, representative_chat_id, text_mids, None,
             )
         return
+
+    # Owner-message ledger: only text that passed the lock gate and is about to be
+    # dispatched (locked text is never acted on and may be a mistyped passphrase).
+    owner_ledger.record_owner_text_messages(text_updates)
 
     coalesced_text = coalesce_messages(text_updates)
 
