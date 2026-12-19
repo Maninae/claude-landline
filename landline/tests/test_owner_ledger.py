@@ -277,3 +277,58 @@ class TestDateRollover:
         )
         assert first["text"] == "evening"
         assert first["received_at"] == "2026-12-19T02:39:16Z"
+
+
+class TestLedgerHardening:
+    """The ledger never follows links, never blocks on a held lock, and never records others' words."""
+
+    def test_lock_held_elsewhere_never_stalls_dispatch(self, ledger_enabled):
+        import fcntl
+        ledger_enabled.mkdir(mode=0o700)
+        today_path = owner_ledger.ledger_path_for_epoch(time.time())
+        holder = open(str(today_path), "a")
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        try:
+            daemon, mocks = _unlocked_daemon()
+            started = time.monotonic()
+            with _dispatch_patches(), patch("landline.runtime.owner_ledger.log") as ledger_log:
+                daemon._process_update_batch([make_telegram_update(1, "go ahead")])
+            assert time.monotonic() - started < 2
+            mocks["run_claude"].assert_called_once()
+            assert "BlockingIOError" in ledger_log.call_args[0][0]
+        finally:
+            holder.close()
+
+    def test_link_at_the_ledger_file_is_never_followed(self, ledger_enabled, tmp_path):
+        ledger_enabled.mkdir(mode=0o700)
+        elsewhere = tmp_path / "elsewhere.txt"
+        elsewhere.write_text("untouched\n")
+        os.chmod(str(elsewhere), 0o644)
+        owner_ledger.ledger_path_for_epoch(time.time()).symlink_to(elsewhere)
+        daemon, mocks = _unlocked_daemon()
+        with _dispatch_patches(), patch("landline.runtime.owner_ledger.log"):
+            daemon._process_update_batch([make_telegram_update(1, "secret words")])
+        mocks["run_claude"].assert_called_once()
+        assert elsewhere.read_text() == "untouched\n"
+        assert stat.S_IMODE(os.stat(str(elsewhere)).st_mode) == 0o644
+
+    def test_linked_ledger_folder_is_never_followed(self, ledger_enabled, tmp_path):
+        target = tmp_path / "target-folder"
+        target.mkdir(mode=0o755)
+        ledger_enabled.symlink_to(target)
+        daemon, mocks = _unlocked_daemon()
+        with _dispatch_patches(), patch("landline.runtime.owner_ledger.log") as ledger_log:
+            daemon._process_update_batch([make_telegram_update(1, "secret words")])
+        mocks["run_claude"].assert_called_once()
+        assert list(target.iterdir()) == []
+        assert stat.S_IMODE(os.stat(str(target)).st_mode) == 0o755
+        assert "LedgerFolderNotSafe" in ledger_log.call_args[0][0]
+
+    @pytest.mark.parametrize("marker", [
+        {"forward_origin": {"type": "user"}}, {"forward_from": {"id": 7}}, {"forward_date": 1},
+        {"via_bot": {"id": 9}}, {"is_automatic_forward": True},
+    ])
+    def test_forwarded_or_via_bot_messages_are_not_recorded(self, ledger_enabled, marker):
+        message = {"message_id": 3, "chat": {"id": 42}, "date": 1797647950}
+        message.update(marker)
+        assert owner_ledger.build_ledger_record(message, "install it", time.time()) is None

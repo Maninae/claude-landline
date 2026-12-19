@@ -13,6 +13,13 @@ owner actually asked for, independent of the agent's own transcript.
 - Caller (``orchestrator/batch.py:process_text_batch``) passes ONLY plain
   text messages that already passed the allowlist guard. Nothing the
   assistant produced ever reaches this module.
+- Forwarded messages and messages sent via a bot are never recorded: they are
+  someone else's words, not the owner's.
+- Never follows a link: ``cache/`` and the ledger folder must be real
+  directories (lstat) and the file is opened with ``O_NOFOLLOW``, so nothing
+  can redirect the owner's text elsewhere (or onto a removable volume).
+- Never blocks: the file lock is non-blocking; if another process holds it,
+  the line is skipped and the error class logged.
 - Never raises: a write failure is logged by exception class only (no text,
   no path) and message processing carries on.
 - No pruning: one small file per day accumulates; the operator prunes.
@@ -23,6 +30,7 @@ owner actually asked for, independent of the agent's own transcript.
 import fcntl
 import json
 import os
+import stat
 import time
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
@@ -32,6 +40,40 @@ from landline.runtime.logging import log
 
 LEDGER_FILENAME_PREFIX = "owner-messages__date="
 LEDGER_FILENAME_SUFFIX = ".jsonl"
+# Telegram fields that mark a message as someone else's words (forwarded, or sent via a bot).
+NOT_OWNER_AUTHORED_KEYS = (
+    "forward_origin",
+    "forward_from",
+    "forward_from_chat",
+    "forward_sender_name",
+    "forward_date",
+    "forward_signature",
+    "is_automatic_forward",
+    "via_bot",
+)
+
+
+class LedgerFolderNotSafe(OSError):
+    """``cache/`` or the ledger folder is missing, a link, or not a directory."""
+
+
+def _is_real_directory(path) -> bool:
+    """lstat says a directory (a symlink is never followed)."""
+    try:
+        return stat.S_ISDIR(os.lstat(str(path)).st_mode)
+    except OSError:
+        return False
+
+
+def _ensure_ledger_folder(ledger_dir) -> None:
+    """Create the ledger folder (0o700) inside a real ``cache/``; refuse links anywhere on the way."""
+    if not _is_real_directory(ledger_dir.parent):
+        raise LedgerFolderNotSafe("cache folder missing or not a real directory")
+    if not os.path.lexists(str(ledger_dir)):
+        os.mkdir(str(ledger_dir), _config.OWNER_MESSAGE_LEDGER_DIR_MODE)
+    if not _is_real_directory(ledger_dir):
+        raise LedgerFolderNotSafe("ledger folder is not a real directory")
+    os.chmod(str(ledger_dir), _config.OWNER_MESSAGE_LEDGER_DIR_MODE)
 
 
 def _utc_iso_seconds(epoch_seconds: float) -> str:
@@ -54,7 +96,9 @@ def ledger_path_for_epoch(epoch_seconds: float):
 def build_ledger_record(
     message: Dict, text: str, received_at_epoch: float,
 ) -> Optional[Dict]:
-    """Build one ledger record, or None if the message lacks an int id/chat id."""
+    """Build one ledger record, or None if the message lacks an int id/chat id or is not the owner's own words."""
+    if any(key in message for key in NOT_OWNER_AUTHORED_KEYS):
+        return None
     message_id = message.get("message_id")
     chat_id = message.get("chat", {}).get("id")
     if isinstance(message_id, bool) or not isinstance(message_id, int):
@@ -94,7 +138,7 @@ def record_owner_text_messages(
         for message, _update_id, text in text_updates:
             record = build_ledger_record(message, text, received_at_epoch)
             if record is None:
-                log("owner ledger: skipped message without int message_id/chat_id")
+                log("owner ledger: skipped a message (forwarded, via a bot, or without int ids)")
                 continue
             records.append(record)
         if not records:
@@ -102,18 +146,19 @@ def record_owner_text_messages(
         payload = "".join(
             json.dumps(record, separators=(",", ":")) + "\n" for record in records
         )
-        ledger_dir = _config.OWNER_MESSAGE_LEDGER_DIR
-        ledger_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(str(ledger_dir), _config.OWNER_MESSAGE_LEDGER_DIR_MODE)
+        _ensure_ledger_folder(_config.OWNER_MESSAGE_LEDGER_DIR)
         ledger_path = ledger_path_for_epoch(received_at_epoch)
         fd = os.open(
             str(ledger_path),
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
             _config.OWNER_MESSAGE_LEDGER_FILE_MODE,
         )
-        os.fchmod(fd, _config.OWNER_MESSAGE_LEDGER_FILE_MODE)
         with os.fdopen(fd, "a", encoding="utf-8") as ledger_file:
-            fcntl.flock(ledger_file.fileno(), fcntl.LOCK_EX)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise LedgerFolderNotSafe("ledger file is not a regular file")
+            os.fchmod(fd, _config.OWNER_MESSAGE_LEDGER_FILE_MODE)
+            # Non-blocking: a lock held elsewhere must never stall message processing.
+            fcntl.flock(ledger_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             ledger_file.write(payload)
     except Exception as ledger_error:
         # Class name only: str(error) can carry the path, and never the text.
