@@ -1469,8 +1469,11 @@ class TestTryEnqueueOrSendCallers:
              patch("landline.claude.dispatch.STILL_WORKING_NOTICE_SCHEDULE_SECONDS",
                    (0.01, 60.0, 300.0)):
             notifier = d._start_still_working_notifier(d.sink_for("123"))
-            # Give the notifier thread a beat to fire the first tick.
-            time.sleep(0.08)
+            # Poll for the first tick (3 s deadline) instead of a fixed sleep,
+            # so a loaded machine running the full suite cannot miss it.
+            deadline = time.monotonic() + 3.0
+            while helper_mock.call_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
             notifier.cancel()
 
         assert helper_mock.call_count >= 1
