@@ -291,9 +291,9 @@ def inject_and_dispatch(
         else:
             daemon._batch_ack_message_ids.pop(chat_id, None)
     claude_invoked = daemon._dispatcher.send_to_claude(
-        text, chat_id,
+        text, daemon._telegram_sink(chat_id),
         consumed_paths=consumed_paths,
-        ack_message_ids=ack_ids,
+        ack_refs=[str(m) for m in ack_ids],
     )
     daemon._batch_dispatch_attempted = bool(claude_invoked)
     for uid in update_ids:

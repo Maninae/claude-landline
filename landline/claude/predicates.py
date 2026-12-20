@@ -1,9 +1,7 @@
 """Result-shape predicates for the Claude call lifecycle.
 
 Pure classifiers of ``ClaudeStreamResult`` outcome (success / stale-session /
-auth-failure stderr / pruned-resume). Hoisted out of ``landline.claude.dispatch``
-so the dispatcher file stays about lifecycle orchestration and these read
-(and test) in isolation.
+auth-failure stderr / pruned-resume), used by ``landline.claude.dispatch``.
 """
 
 from landline import config

@@ -242,7 +242,7 @@ class TestE2EConversationFlow:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""), \
-             patch("landline.claude.dispatch.send_html",
+             patch("landline.orchestrator.daemon.send_html",
                    side_effect=lambda t, c, text: sent.append(text)):
             # Step A: the operator sends text, mock Claude returns interrupted=True
             # (as if a /pause had set the flag and the watchdog SIGINT'd it).

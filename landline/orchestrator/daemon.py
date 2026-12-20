@@ -23,7 +23,7 @@ from landline.runtime.batch_classifier import (
     extract_chat_id,
     extract_user_id,
 )
-from landline.transport.telegram import download_file
+from landline.transport.telegram import download_file, send_html
 from landline.claude.dispatch import ClaudeDispatcher, ClaudeStreamResult
 from landline.runtime.commands import CommandRouter
 from landline import config
@@ -55,6 +55,7 @@ from landline.transport.telegram.poller import BackgroundPoller
 from landline.media.voice import process_voice_batch
 from landline.runtime.security import keychain_get
 from landline.runtime.state import load_state, log_conversation, save_state
+from landline.transport.telegram.sink import TelegramSink
 from landline.transport.telegram.transport import _send_chunk
 
 
@@ -193,20 +194,32 @@ class TelegramDaemon:
         self._batch_dispatch_attempted: bool = False
         self._batch_pause_notify_chat: Optional[str] = None
 
+        # Temporary glue until the inbound side moves onto the Transport:
+        # one TelegramSink per chat id, built lazily by ``_telegram_sink``.
+        self._telegram_sinks: Dict[str, TelegramSink] = {}
+
         self._dispatcher = ClaudeDispatcher(
-            token=self.token,
             state=self.state,
             failure_tracker=failure_tracker,
             shutdown_hook=shutdown_hook,
             run_claude_fn=run_claude_fn,
-            send_response_fn=send_response_fn,
-            send_typing_fn=send_typing_fn,
             pause_flag=self._pause_requested,
             clear_pause_fn=self._pause_requested.clear,
         )
 
         signal.signal(signal.SIGTERM, self._shutdown)
         signal.signal(signal.SIGINT, self._shutdown)
+
+    def _telegram_sink(self, chat_id: str) -> TelegramSink:
+        """Cached ``TelegramSink`` for ``chat_id`` (temporary dispatcher glue)."""
+        sink = self._telegram_sinks.get(chat_id)
+        if sink is None:
+            sink = TelegramSink(
+                self.token, chat_id,
+                self._send_response, send_html, self._send_typing,
+            )
+            self._telegram_sinks[chat_id] = sink
+        return sink
 
     def _shutdown(self, signum: int, frame: Any) -> None:
         log(f"Shutdown signal received ({signum})")

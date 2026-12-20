@@ -2,8 +2,8 @@
 
 Sends a message to the persistent Claude process, waits while the
 long-lived ``StreamPump`` (see ``landline.claude.pump``) routes tool-status
-and text deltas into the per-chat ``StreamSender``, finalizes the turn with
-a ``flush()`` boundary.
+and text deltas into the conversation's ``StreamSender``, finalizes the turn
+with a ``flush()`` boundary. All output goes through the caller's ``Sink``.
 
 - The PUMP reads stdout; this module registers a ``TurnHandle`` before the
   stdin write, blocks on ``handle.done``, and lifts the handle's bookkeeping
@@ -22,7 +22,7 @@ a ``flush()`` boundary.
 import subprocess
 import threading
 import time
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, Optional
 
 from landline.claude.types import ClaudeStreamResult
 from landline.config import (
@@ -88,27 +88,20 @@ def _wait_for_done_or_pause(
 
 
 def run_claude_streaming(
-    token: str,
-    chat_id: str,
+    sink: Any,
     message: str,
     session_id: Optional[str],
     is_new: bool,
     suppress_empty_response_notice: bool = False,
     shutdown_hook: Optional[ClaudeStreamShutdownHook] = None,
     interrupt_check: Optional[Callable[[], bool]] = None,
-    send_response_fn: Optional[Callable[[str, str, str], None]] = None,
-    send_typing_fn: Optional[Callable[[str, str], None]] = None,
     pause_flag: Optional[Any] = None,
 ) -> ClaudeStreamResult:
-    """Send a message to the persistent Claude process and stream the response."""
-    from landline.transport.telegram import send_response as default_send_response, send_typing as default_send_typing
+    """Send ``message`` to the persistent Claude process and stream the reply to ``sink``."""
     # Late binding via the facade so tests patching
     # ``landline.claude._get_persistent_claude`` / ``_get_or_create_sender`` /
-    # ``try_enqueue_chat_notice`` intercept these calls.
+    # ``try_enqueue_or_send`` intercept these calls.
     from landline import claude as _claude_facade
-
-    send_response = send_response_fn or default_send_response
-    send_typing = send_typing_fn or default_send_typing
 
     result = ClaudeStreamResult()
     pc = _claude_facade._get_persistent_claude()
@@ -140,13 +133,12 @@ def run_claude_streaming(
     if is_new and pc.session_id:
         result.session_id = pc.session_id
 
-    from landline.transport.telegram import send_html
-    # Long-lived, one per chat — see registry for cross-turn ordering.
-    sender = _claude_facade._get_or_create_sender(chat_id, token, send_response, send_html)
+    # Long-lived, one per conversation — see registry for cross-turn ordering.
+    sender = _claude_facade._get_or_create_sender(sink)
 
     # Keep the pump's idle route fresh so unsolicited turns between
-    # dispatched turns reach this chat.
-    pump.set_idle_route(chat_id, token, send_response, send_html)
+    # dispatched turns reach this conversation.
+    pump.set_idle_route(sink)
 
     # Register BEFORE stdin write: the turn's ``system/init`` must never
     # find an empty slot and be mistaken for an unsolicited turn.
@@ -167,7 +159,7 @@ def run_claude_streaming(
     # Dual clocks (see pump docstring). ``last_active`` is any-event pipe
     # liveness (bumped on every parsed event). ``owned_last_active`` is
     # scoped to the dispatched turn's own content (assistant text delta /
-    # tool_use / tool_result) and drives the F1 hang detector.
+    # tool_use / tool_result) and drives the hang detector.
     last_active = handle.last_active
     owned_last_active = handle.owned_last_active
     interrupt_sent = threading.Event()
@@ -208,11 +200,8 @@ def run_claude_streaming(
         pause_waker_thread.start()
 
     def watchdog() -> None:
-        # F2a: the ENTIRE loop body is guarded so no raise inside can
-        # silently kill the watchdog thread and leave dispatch waiting
-        # forever on handle.done. On any exception we log loudly, kill the
-        # process, unblock the reader, and force-complete the handle so
-        # dispatch returns a clean failure.
+        # The whole loop is guarded: a raise must never leave dispatch
+        # waiting forever on handle.done (log, kill, unblock, force-complete).
         try:
             while not done.is_set():
                 if proc.poll() is not None:
@@ -236,7 +225,7 @@ def run_claude_streaming(
                         log(f"pc.kill on any-event timeout failed: {kill_err}")
                     _unblock_reader()
                     break
-                # F1: OWNED-progress silence. Only bumped when the pending
+                # OWNED-progress silence. Only bumped when the pending
                 # dispatched turn's own content arrived (assistant text
                 # delta / its tool_use / its tool_result). This is the
                 # detector for the Blender-MCP hang shape: turn stuck inside
@@ -271,12 +260,8 @@ def run_claude_streaming(
                         proc.wait(timeout=5)
                     except Exception:
                         log("Claude did not exit 5s after SIGINT — sending SIGTERM")
-                        # F4/F21: SIGKILL escalation. A child stuck in a
-                        # C-level syscall (a hung MCP socket, a runaway
-                        # subagent holding fds) can survive SIGINT and
-                        # SIGTERM both. Dedupe against ``PersistentClaude``'s
-                        # helper so operators see ONE dialect for this
-                        # pathology across streaming.py and persistent.py.
+                        # A child stuck in a C-level syscall (hung MCP socket)
+                        # can survive SIGINT and SIGTERM; escalate to SIGKILL.
                         pc._terminate_with_escalation(proc)
                     _unblock_reader()
                     break
@@ -288,8 +273,8 @@ def run_claude_streaming(
                         break
                     continue
         except BaseException as watchdog_error:
-            # F2a: force-complete the turn so dispatch never hangs on a
-            # dead watchdog. Any exception here is a bug — log it prominently.
+            # Force-complete the turn so dispatch never hangs on a dead
+            # watchdog. Any exception here is a bug: log it prominently.
             log(
                 "WATCHDOG THREAD DIED: %r — killing Claude and "
                 "force-completing the pending turn" % watchdog_error
@@ -314,7 +299,7 @@ def run_claude_streaming(
     try:
         wd_thread.start()
     except (RuntimeError, OSError) as watchdog_start_error:
-        # F2c: OS thread-limit / fd exhaustion. Unregister from the pump so
+        # OS thread-limit / fd exhaustion. Unregister from the pump so
         # the dispatched handle is not orphaned and mis-attributed to the
         # next dispatch (see pump._pending "orphaned by overlapping dispatch"
         # path), and return a clean failure.
@@ -324,7 +309,7 @@ def run_claude_streaming(
         except Exception as cancel_err:
             log(f"pump.cancel_turn after watchdog start failure: {cancel_err}")
         if pause_waker is not None:
-            # N2: also set ``done`` — the _pause_to_waker loop polls ``done``,
+            # Also set ``done``: the _pause_to_waker loop polls ``done``,
             # so setting only pause_waker would leave that thread spinning
             # every 0.5s for the rest of the daemon's life.
             done.set()
@@ -338,7 +323,7 @@ def run_claude_streaming(
 
     def typing_loop() -> None:
         while not typing_done.is_set():
-            send_typing(token, chat_id)
+            sink.send_typing()
             if typing_done.wait(TYPING_INTERVAL):
                 return
 
@@ -346,20 +331,16 @@ def run_claude_streaming(
     try:
         typing_thread.start()
     except (RuntimeError, OSError) as typing_start_error:
-        # F2c: typing is cosmetic — if we can't spawn its thread we don't
-        # abort the turn, we just log and let the watchdog do its work.
-        # But we DO tear down state cleanly.
+        # Typing is cosmetic: log and carry on without it.
         log(f"could not start typing thread (continuing without it): {typing_start_error}")
         typing_done.set()
 
     try:
         # Pump routes events to the sender and completes ``handle`` on
-        # result / EOF / read error — never abandoned. F2b: poll on a
-        # short interval instead of blocking forever, so a WATCHDOG that
-        # died (F2a caught the exception but is otherwise unreachable)
-        # can't wedge the dispatcher. There is intentionally NO absolute
-        # wall-clock turn ceiling — the owned-silence watchdog is the
-        # only killer.
+        # result / EOF / read error — never abandoned. Poll on a short
+        # interval so a dead watchdog can't wedge the dispatcher. There is
+        # intentionally NO wall-clock turn ceiling: the owned-silence
+        # watchdog is the only killer.
         while not handle.done.wait(CLAUDE_DISPATCH_WAIT_POLL_SECONDS):
             if not wd_thread.is_alive():
                 log(
@@ -442,17 +423,15 @@ def run_claude_streaming(
                     # any bubbles still draining. Direct-send fallback when
                     # no live sender exists yet.
                     _claude_facade.try_enqueue_or_send(
-                        chat_id,
+                        sink,
                         text=f"(Claude returned no response — exit {result.exit_code}.)",
-                        direct_fn=lambda body: send_response(token, chat_id, body),
                     )
                     result.failure_notice_sent = True
             else:
                 if not suppress_empty_response_notice:
                     _claude_facade.try_enqueue_or_send(
-                        chat_id,
+                        sink,
                         text="(Empty response from Claude.)",
-                        direct_fn=lambda body: send_response(token, chat_id, body),
                     )
                     result.failure_notice_sent = True
 

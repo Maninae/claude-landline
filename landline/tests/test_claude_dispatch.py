@@ -17,6 +17,33 @@ from landline.claude.dispatch import (
 from landline import config as daemon_config
 from landline.claude.failure_tracker import ClaudeFailureTracker
 from landline.orchestrator import PauseFlag
+from landline.tests.sink_helpers import make_telegram_sink
+
+
+def _build_dispatcher(token="fake-token", send_response_fn=None,
+                      send_typing_fn=None, **dispatcher_kwargs):
+    """A ClaudeDispatcher plus ``d.sink_for(chat_id)``: cached TelegramSinks
+    whose wire callables forward to ``d.test_send_response`` /
+    ``d.test_send_html`` / ``d.test_send_typing`` (looked up at call time, so a
+    test can swap one with ``patch.object(d, "test_send_html", mock)``)."""
+    d = ClaudeDispatcher(**dispatcher_kwargs)
+    d.test_send_response = send_response_fn or MagicMock()
+    d.test_send_html = MagicMock()
+    d.test_send_typing = send_typing_fn or MagicMock()
+    sinks = {}
+
+    def sink_for(chat_id):
+        if chat_id not in sinks:
+            sinks[chat_id] = make_telegram_sink(
+                token, chat_id,
+                send_response=lambda *a: d.test_send_response(*a),
+                send_html=lambda *a: d.test_send_html(*a),
+                send_typing=lambda *a: d.test_send_typing(*a),
+            )
+        return sinks[chat_id]
+
+    d.sink_for = sink_for
+    return d
 
 
 class TestClaudeStreamResult:
@@ -192,7 +219,7 @@ class TestClaudeDispatcher:
             r.final_result = "response text"
             return r
 
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -214,12 +241,12 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert run_mock.call_count == 1
         kwargs = run_mock.call_args[1]
         # Verify the dispatcher passes the right arguments through to run_claude.
-        assert kwargs["token"] == "fake-token"
-        assert kwargs["chat_id"] == "123"
+        assert kwargs["sink"] is d.sink_for("123")
+        assert "token" not in kwargs and "chat_id" not in kwargs
         assert "hello" in kwargs["message"]
         assert kwargs["is_new"] is True  # state has no session_id
 
@@ -229,7 +256,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert state["session_id"] == "new-session"
 
     def test_increments_turn_count(self):
@@ -238,7 +265,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert state["turn_count"] == 1
 
     def test_does_not_increment_turn_on_interrupt(self):
@@ -256,7 +283,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         assert state["turn_count"] == 5
 
     def test_interrupt_does_not_trigger_failure_backoff(self):
@@ -275,7 +302,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         assert ft.consecutive_failure_count == 0
         assert ft.is_in_backoff() is False
 
@@ -290,17 +317,14 @@ class TestClaudeDispatcher:
             send_response_fn=send_resp,
             run_claude_fn=run_mock,
         )
-        d.send_to_claude("hello", "123")
+        d.send_to_claude("hello", d.sink_for("123"))
         # When gated, the message goes on the backoff queue as a
-        # (text, chat_id, consumed_paths, ack_message_ids) tuple.
-        # consumed_paths and ack_message_ids default to [].
+        # (text, sink, consumed_paths, ack_refs) tuple.
+        # consumed_paths and ack_refs default to [].
         assert len(d._backoff_queue) == 1
-        entry = d._backoff_queue[0]
-        queued_text, queued_chat, queued_paths, queued_ack_ids = (
-            d._unpack_entry(entry)
-        )
+        queued_text, queued_sink, queued_paths, queued_ack_ids = d._backoff_queue[0]
         assert queued_text == "hello"
-        assert queued_chat == "123"
+        assert queued_sink is d.sink_for("123")
         assert queued_paths == []
         assert queued_ack_ids == []
         # Claude must NOT have been invoked while gated.
@@ -314,12 +338,13 @@ class TestClaudeDispatcher:
         assert isinstance(d._backoff_queue, collections.deque)
         assert d._backoff_queue.maxlen == 20
         # Verify FIFO eviction at the cap.
+        sink = d.sink_for("123")
         for i in range(25):
-            d._backoff_queue.append((f"msg-{i}", "123"))
+            d._backoff_queue.append((f"msg-{i}", sink, [], []))
         assert len(d._backoff_queue) == 20
         # Oldest 5 evicted; first remaining should be msg-5.
-        assert d._backoff_queue[0] == ("msg-5", "123")
-        assert d._backoff_queue[-1] == ("msg-24", "123")
+        assert d._backoff_queue[0] == ("msg-5", sink, [], [])
+        assert d._backoff_queue[-1] == ("msg-24", sink, [], [])
 
     def test_backoff_drain_merges_queued_with_current(self):
         """When backoff clears, queued messages are concatenated with the
@@ -333,13 +358,13 @@ class TestClaudeDispatcher:
         r.session_id = "s"
         run_mock.return_value = r
         d = self._make_dispatcher(failure_tracker=ft, run_claude_fn=run_mock)
-        d._backoff_queue.append(("earlier message", "123"))
-        d._backoff_queue.append(("middle message", "123"))
+        d._backoff_queue.append(("earlier message", d.sink_for("123"), [], []))
+        d._backoff_queue.append(("middle message", d.sink_for("123"), [], []))
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("current message", "123")
+            d.send_to_claude("current message", d.sink_for("123"))
         # Queue drained.
         assert len(d._backoff_queue) == 0
         sent_text = run_mock.call_args[1]["message"]
@@ -378,7 +403,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert call_count[0] == 2
         # First call resumed the old session.
         assert calls_seen[0]["is_new"] is False
@@ -411,7 +436,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         # Only one call — no fallback attempt.
         assert call_count[0] == 1
         # Session state preserved (not reset).
@@ -431,7 +456,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         assert ft.consecutive_failure_count == 1
 
     def test_records_success_on_good_result(self):
@@ -441,7 +466,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         assert ft.consecutive_failure_count == 0
 
     def test_context_warning_sent(self):
@@ -451,7 +476,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=75.0):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         context_calls = [
             c for c in send_resp.call_args_list
             if "context is at" in str(c) and "75" in str(c)
@@ -469,7 +494,7 @@ class TestClaudeDispatcher:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=55.0):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         context_calls = [
             c for c in send_resp.call_args_list
             if "context is at" in str(c)
@@ -486,7 +511,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""), \
              patch("time.sleep") as mock_sleep:
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         # Verify sleep was called and the duration is bounded by RATE_LIMIT_SECONDS.
         assert mock_sleep.called
         # First call to time.sleep is the rate-limit one.
@@ -503,7 +528,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""), \
              patch("time.sleep") as mock_sleep:
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         mock_sleep.assert_not_called()
 
     def test_inject_history_on_new_session(self):
@@ -518,7 +543,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value="history here"):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         call_kwargs = run_mock.call_args[1]
         assert "history here" in call_kwargs["message"]
 
@@ -534,7 +559,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history") as mock_hist:
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         mock_hist.assert_not_called()
 
     def test_failure_alert_fired_at_threshold(self):
@@ -557,7 +582,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         alert_calls = [
             c for c in send_resp.call_args_list
             if "Claude is unavailable" in str(c)
@@ -569,7 +594,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         alert_calls_2 = [
             c for c in send_resp.call_args_list
             if "Claude is unavailable" in str(c)
@@ -593,7 +618,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         # session_id stays put on failure.
         assert state["session_id"] == "existing-good-id"
 
@@ -612,7 +637,7 @@ class TestClaudeDispatcher:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
             # Must not raise — exception is swallowed and recorded as failure.
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         assert ft.consecutive_failure_count == 1
 
 
@@ -630,7 +655,7 @@ class TestFinalizeInterruptedMessage:
         state = {"session_id": "s", "turn_count": 0}
         ft = ClaudeFailureTracker()
         hook = MagicMock()
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -651,13 +676,15 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html", send_html_mock):
-            d._finalize_response(result, "123")
+             patch.object(d, "test_send_html", send_html_mock):
+            d._finalize_response(result, d.sink_for("123"))
         paused_calls = [
             c for c in send_html_mock.call_args_list
             if "Paused" in str(c)
         ]
         assert len(paused_calls) == 1
+        # Exact wire bytes: the sink renders the notice as italic HTML.
+        assert paused_calls[0] == call("fake-token", "123", "<i>(Paused.)</i>")
 
     def test_finalize_sends_paused_with_streamed_text(self):
         """interrupted=True with streamed_text -> paused message sent."""
@@ -669,8 +696,8 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html", send_html_mock):
-            d._finalize_response(result, "123")
+             patch.object(d, "test_send_html", send_html_mock):
+            d._finalize_response(result, d.sink_for("123"))
         paused_calls = [
             c for c in send_html_mock.call_args_list
             if "Paused" in str(c)
@@ -679,7 +706,7 @@ class TestFinalizeInterruptedMessage:
 
     def test_finalize_routes_paused_through_live_sender(self):
         """When a live sender exists, (Paused.) goes through its ORDERED queue
-        (sender.status), NOT a direct send_html — so it lands behind the
+        (sender.notice), NOT a direct send_html — so it lands behind the
         interrupted turn's still-draining bubbles. Reverting the dispatcher to a
         direct send_html must fail this test."""
         import landline.claude as claude_mod
@@ -692,18 +719,18 @@ class TestFinalizeInterruptedMessage:
         result.interrupted = True
         result.streamed_text = "partial"
         with claude_mod._senders_lock:
-            claude_mod._senders["123"] = live_sender
+            claude_mod._senders["telegram:123"] = live_sender
         try:
             with patch("landline.claude.dispatch.save_state"), \
                  patch("landline.claude.dispatch.log_conversation"), \
                  patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-                 patch("landline.claude.dispatch.send_html", send_html_mock):
-                d._finalize_response(result, "123")
+                 patch.object(d, "test_send_html", send_html_mock):
+                d._finalize_response(result, d.sink_for("123"))
         finally:
             with claude_mod._senders_lock:
-                claude_mod._senders.pop("123", None)
+                claude_mod._senders.pop("telegram:123", None)
         paused_status = [
-            c for c in live_sender.status.call_args_list if "Paused" in str(c)
+            c for c in live_sender.notice.call_args_list if "Paused" in str(c)
         ]
         assert len(paused_status) == 1, "Paused must route through the live sender"
         assert not any(
@@ -721,7 +748,7 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d._finalize_response(result, "123")
+            d._finalize_response(result, d.sink_for("123"))
         assert clear_mock.call_count == 1
 
     def test_finalize_does_not_clear_pause_flag_on_natural_completion(self):
@@ -737,7 +764,7 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d._finalize_response(result, "123")
+            d._finalize_response(result, d.sink_for("123"))
         clear_mock.assert_not_called()
 
     def test_finalize_paused_safe_when_clear_pause_fn_is_none(self):
@@ -752,8 +779,8 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html", send_html_mock):
-            d._finalize_response(result, "123")  # must not raise
+             patch.object(d, "test_send_html", send_html_mock):
+            d._finalize_response(result, d.sink_for("123"))  # must not raise
         paused_calls = [
             c for c in send_html_mock.call_args_list
             if "Paused" in str(c)
@@ -771,7 +798,7 @@ class TestFinalizeInterruptedMessage:
         """
         from landline.claude.failure_tracker import ClaudeFailureTracker
         clear_mock = MagicMock()
-        d = ClaudeDispatcher(
+        d = _build_dispatcher(
             token="fake-token",
             state={"session_id": "s", "turn_count": 0},
             failure_tracker=ClaudeFailureTracker(),
@@ -790,8 +817,8 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html"):
-            d._finalize_response(result, "123")
+             patch.object(d, "test_send_html"):
+            d._finalize_response(result, d.sink_for("123"))
         assert clear_mock.call_count == 1
 
     def test_finalize_no_paused_message_on_natural_completion(self):
@@ -805,7 +832,7 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d._finalize_response(result, "123")
+            d._finalize_response(result, d.sink_for("123"))
         paused_calls = [
             c for c in send_resp.call_args_list
             if "Paused" in str(c)
@@ -822,7 +849,7 @@ class TestFinalizeInterruptedMessage:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d._finalize_response(result, "123")
+            d._finalize_response(result, d.sink_for("123"))
         assert d._state["turn_count"] == 7
 
 
@@ -847,7 +874,7 @@ class TestInjectCommitUnderBackoff:
             r.final_result = "ok"
             return r
 
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -871,16 +898,14 @@ class TestInjectCommitUnderBackoff:
         path_b = tmp_path / "b.json"
         path_a.write_text("{}")
         path_b.write_text("{}")
-        d.send_to_claude("hello", "123", consumed_paths=[path_a, path_b])
+        d.send_to_claude("hello", d.sink_for("123"), consumed_paths=[path_a, path_b])
 
         # Files MUST survive.
         assert path_a.exists()
         assert path_b.exists()
         # They are on the backoff tuple.
         assert len(d._backoff_queue) == 1
-        _t, _c, queued_paths, _ack_ids = d._unpack_entry(
-            d._backoff_queue[0]
-        )
+        _t, _c, queued_paths, _ack_ids = d._backoff_queue[0]
         assert queued_paths == [path_a, path_b]
 
     def test_paths_committed_after_drain_and_dispatch(self, tmp_path):
@@ -895,7 +920,7 @@ class TestInjectCommitUnderBackoff:
 
         path_earlier = tmp_path / "earlier.json"
         path_earlier.write_text("{}")
-        d.send_to_claude("earlier", "123", consumed_paths=[path_earlier])
+        d.send_to_claude("earlier", d.sink_for("123"), consumed_paths=[path_earlier])
         # Earlier file still exists (gated).
         assert path_earlier.exists()
 
@@ -910,7 +935,7 @@ class TestInjectCommitUnderBackoff:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("current", "123", consumed_paths=[path_current])
+            d.send_to_claude("current", d.sink_for("123"), consumed_paths=[path_current])
 
         # Both files are now committed (unlinked).
         assert not path_earlier.exists()
@@ -928,7 +953,7 @@ class TestInjectCommitUnderBackoff:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hi", "123", consumed_paths=[path])
+            d.send_to_claude("hi", d.sink_for("123"), consumed_paths=[path])
         assert not path.exists()
 
     def test_no_paths_no_commit_call(self, tmp_path):
@@ -941,15 +966,13 @@ class TestInjectCommitUnderBackoff:
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""), \
              patch("landline.claude.dispatch.commit_inject_queue") as mock_commit:
-            d.send_to_claude("hi", "123")
+            d.send_to_claude("hi", d.sink_for("123"))
         mock_commit.assert_not_called()
 
 
 class TestBackoffQueueCrossChat:
-    """The backoff drain must drain ONLY entries matching the current
-    chat_id. Cross-chat entries are left queued. Today only one chat is
-    allowlisted, so in practice the drain is full — but the guard is cheap
-    insurance against any future multi-chat scenario.
+    """The backoff drain must drain ONLY entries whose sink matches the
+    current sink's conversation_key. Other conversations are left queued.
     """
 
     def _make_dispatcher(self, failure_tracker=None, run_claude_fn=None):
@@ -965,7 +988,7 @@ class TestBackoffQueueCrossChat:
             r.final_result = "ok"
             return r
 
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -989,15 +1012,19 @@ class TestBackoffQueueCrossChat:
         r.streamed_text = "ok"
         run_mock.return_value = r
         d = self._make_dispatcher(failure_tracker=ft, run_claude_fn=run_mock)
-        d._backoff_queue.append(("from chat A", "AAA", []))
-        d._backoff_queue.append(("from chat B", "BBB", []))
-        d._backoff_queue.append(("also from chat A", "AAA", []))
+        d._backoff_queue.append(("from chat A", d.sink_for("AAA"), [], []))
+        d._backoff_queue.append(("from chat B", d.sink_for("BBB"), [], []))
+        # A distinct sink object for the same conversation still matches by key.
+        d._backoff_queue.append((
+            "also from chat A",
+            make_telegram_sink("fake-token", "AAA"), [], [],
+        ))
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("now from A", "AAA")
+            d.send_to_claude("now from A", d.sink_for("AAA"))
         sent_text = run_mock.call_args[1]["message"]
         # Both AAA entries merged with the current text.
         assert "from chat A" in sent_text
@@ -1006,35 +1033,9 @@ class TestBackoffQueueCrossChat:
         # The BBB entry stayed on the queue.
         assert "from chat B" not in sent_text
         assert len(d._backoff_queue) == 1
-        leftover_text, leftover_chat, _, _ = d._unpack_entry(
-            d._backoff_queue[0]
-        )
+        leftover_text, leftover_sink, _, _ = d._backoff_queue[0]
         assert leftover_text == "from chat B"
-        assert leftover_chat == "BBB"
-
-    def test_drain_handles_legacy_two_tuple_entries(self):
-        """Backward-compat: hand-populated 2-tuple entries (no paths slot)
-        normalise cleanly via _unpack_entry."""
-        from landline.claude.failure_tracker import ClaudeFailureTracker
-        ft = ClaudeFailureTracker()
-        ft.next_attempt_allowed_at_epoch = 0.0
-        run_mock = MagicMock()
-        r = ClaudeStreamResult()
-        r.session_id = "s"
-        r.streamed_text = "ok"
-        run_mock.return_value = r
-        d = self._make_dispatcher(failure_tracker=ft, run_claude_fn=run_mock)
-        # Legacy shape — pre-fix queue entries had no paths slot.
-        d._backoff_queue.append(("legacy text", "AAA"))
-        with patch("landline.claude.dispatch.save_state"), \
-             patch("landline.claude.dispatch.log_conversation"), \
-             patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.read_recent_conversation_history",
-                   return_value=""):
-            d.send_to_claude("current", "AAA")
-        sent_text = run_mock.call_args[1]["message"]
-        assert "legacy text" in sent_text
-        assert "current" in sent_text
+        assert leftover_sink.conversation_id == "BBB"
 
 
 class TestSessionIdSingleSource:
@@ -1059,7 +1060,7 @@ class TestSessionIdSingleSource:
             r.final_result = "response text"
             return r
 
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -1125,7 +1126,7 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
 
         # Two calls happened.
         assert call_count[0] == 2
@@ -1174,8 +1175,8 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""), \
-             patch("landline.claude.dispatch.send_html"):
-            d.send_to_claude("hi", "123")
+             patch.object(d, "test_send_html"):
+            d.send_to_claude("hi", d.sink_for("123"))
         # Exactly one run_claude call — no stale retry triggered.
         assert call_count[0] == 1
         # pc.set_session_id was NOT called to clear on the interrupted path.
@@ -1214,7 +1215,7 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         # The seed populated pc BEFORE run_claude was called; the
         # _invoke_with_stale_retry path then read pc.get_session_id() and
         # passed "stale-sid" through to run_claude.
@@ -1252,7 +1253,7 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         # Up to the moment run_claude was first called, the seed helper
         # had not written to pc (nothing to seed).
         assert seed_calls_before_run == []
@@ -1279,7 +1280,7 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert pc._sid == "new-sid"
         assert state["session_id"] == "new-sid"
 
@@ -1313,10 +1314,10 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("first", "123")
+            d.send_to_claude("first", d.sink_for("123"))
             assert d._pc_seeded is True
             seed_call_count_after_first = get_pc_mock.call_count
-            d.send_to_claude("second", "123")
+            d.send_to_claude("second", d.sink_for("123"))
         # First call: fresh session.
         assert calls_seen[0]["is_new"] is True
         assert calls_seen[0]["session_id"] is None
@@ -1352,7 +1353,7 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         # pc.set_session_id was never called with "state-sid" — seed bailed out.
         seed_overwrites = [
             c for c in pc.set_session_id.call_args_list
@@ -1381,8 +1382,8 @@ class TestSessionIdSingleSource:
              patch("landline.claude.dispatch.save_state", save_state_mock), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html"):
-            d._finalize_response(result, "123")
+             patch.object(d, "test_send_html"):
+            d._finalize_response(result, d.sink_for("123"))
         # save_state was called with state dict mirroring pc.get_session_id().
         assert save_state_mock.called
         saved_dict = save_state_mock.call_args[0][0]
@@ -1392,7 +1393,7 @@ class TestSessionIdSingleSource:
 
 
 class TestTryEnqueueOrSendCallers:
-    """E5 canaries — each dispatcher call site that used the 4-line
+    """Canaries — each dispatcher call site that used the 4-line
     try_enqueue_chat_notice + fallback dance MUST now use the single helper
     ``landline.claude.try_enqueue_or_send``. Reverting any one site to the bool
     pattern silently mis-routes notices; these canaries catch that revert.
@@ -1405,7 +1406,7 @@ class TestTryEnqueueOrSendCallers:
         state = state or {"session_id": "s", "turn_count": 0}
         ft = ClaudeFailureTracker()
         hook = MagicMock()
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -1428,12 +1429,10 @@ class TestTryEnqueueOrSendCallers:
              patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None):
-            d._finalize_response(result, "123")
+            d._finalize_response(result, d.sink_for("123"))
         assert helper_mock.call_count == 1
-        call_kwargs = helper_mock.call_args.kwargs
-        assert call_kwargs.get("html") is not None
-        assert "Paused" in str(call_kwargs.get("html"))
-        assert callable(call_kwargs.get("direct_fn"))
+        assert helper_mock.call_args.args == (d.sink_for("123"),)
+        assert helper_mock.call_args.kwargs == {"notice": "(Paused.)"}
 
     def test_context_warning_uses_try_enqueue_or_send(self):
         """The context-warning branch must call landline.claude.try_enqueue_or_send
@@ -1449,14 +1448,14 @@ class TestTryEnqueueOrSendCallers:
              patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=75.0):
-            d._finalize_response(result, "123")
+            d._finalize_response(result, d.sink_for("123"))
         # 75% crosses the 70 threshold; expect exactly one helper call.
         warning_calls = [
             c for c in helper_mock.call_args_list
             if c.kwargs.get("text") and "context is at" in str(c.kwargs.get("text"))
         ]
         assert len(warning_calls) == 1
-        assert callable(warning_calls[0].kwargs.get("direct_fn"))
+        assert warning_calls[0].args == (d.sink_for("123"),)
 
     def test_still_working_uses_try_enqueue_or_send(self):
         """The escalating notifier's first tick must route through
@@ -1469,31 +1468,32 @@ class TestTryEnqueueOrSendCallers:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.claude.dispatch.STILL_WORKING_NOTICE_SCHEDULE_SECONDS",
                    (0.01, 60.0, 300.0)):
-            notifier = d._start_still_working_notifier("123")
+            notifier = d._start_still_working_notifier(d.sink_for("123"))
             # Give the notifier thread a beat to fire the first tick.
             time.sleep(0.08)
             notifier.cancel()
 
         assert helper_mock.call_count >= 1
         first_call = helper_mock.call_args_list[0]
-        assert first_call.kwargs.get("html") is not None
-        assert "Still working" in str(first_call.kwargs.get("html"))
-        assert callable(first_call.kwargs.get("direct_fn"))
+        assert first_call.args == (d.sink_for("123"),)
+        assert "Still working" in str(first_call.kwargs.get("notice"))
 
     def test_still_working_escalates_messages(self):
-        """F11: the notifier walks the full schedule and fires escalating
+        """The notifier walks the full schedule and fires escalating
         messages — first "Still working", then "taking longer than usual",
         then "silent for a while". Cancel stops further ticks cleanly."""
         helper_mock = MagicMock()
         d = self._make_dispatcher()
 
-        # Compressed schedule. Wait ~5x the last offset so thread-startup
-        # jitter doesn't cost us the last fire.
+        # Compressed schedule. Poll for the three fires (3 s deadline) rather
+        # than a fixed sleep, so a loaded machine can't miss the last one.
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.claude.dispatch.STILL_WORKING_NOTICE_SCHEDULE_SECONDS",
                    (0.05, 0.15, 0.30)):
-            notifier = d._start_still_working_notifier("123")
-            time.sleep(0.6)
+            notifier = d._start_still_working_notifier(d.sink_for("123"))
+            deadline = time.time() + 3.0
+            while helper_mock.call_count < 3 and time.time() < deadline:
+                time.sleep(0.02)
             notifier.cancel()
 
         # At least three fires (the schedule) — the notifier may also have
@@ -1502,14 +1502,14 @@ class TestTryEnqueueOrSendCallers:
             "expected >=3 escalating fires, got %d" % helper_mock.call_count
         )
         messages = [
-            str(c.kwargs.get("html")) for c in helper_mock.call_args_list
+            str(c.kwargs.get("notice")) for c in helper_mock.call_args_list
         ]
         assert "Still working" in messages[0]
         assert "taking longer than usual" in messages[1]
         assert "silent for a while" in messages[2]
 
     def test_still_working_cancel_stops_further_ticks(self):
-        """F11: after cancel() the notifier thread must exit — no further
+        """After cancel() the notifier thread must exit — no further
         chat notices fire, and the thread completes so it does not leak."""
         helper_mock = MagicMock()
         d = self._make_dispatcher()
@@ -1517,7 +1517,7 @@ class TestTryEnqueueOrSendCallers:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.claude.dispatch.STILL_WORKING_NOTICE_SCHEDULE_SECONDS",
                    (0.02, 0.04, 0.06)):
-            notifier = d._start_still_working_notifier("123")
+            notifier = d._start_still_working_notifier(d.sink_for("123"))
             notifier.cancel()
             # Give the thread time to observe the cancel and exit.
             time.sleep(0.15)
@@ -1677,7 +1677,7 @@ class TestPrunedResumeRetryIntegration:
     def _make_dispatcher(self, state, run_claude_fn):
         ft = ClaudeFailureTracker()
         hook = MagicMock()
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -1756,7 +1756,7 @@ class TestPrunedResumeRetryIntegration:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello after pruning", "123")
+            d.send_to_claude("hello after pruning", d.sink_for("123"))
 
         # Retry happened.
         assert call_count[0] == 2
@@ -1798,7 +1798,7 @@ class TestPrunedResumeRetryIntegration:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("mid-session turn", "123")
+            d.send_to_claude("mid-session turn", d.sink_for("123"))
 
         # Exactly one call — no retry, because the mid-session shape must
         # not be classified as pruned-resume.
@@ -1845,7 +1845,7 @@ class TestPrunedResumeRetryIntegration:
         pc = self._fake_pc()
         pc._sid = "still-valid-sid"
         ft = ClaudeFailureTracker()
-        d = ClaudeDispatcher(
+        d = _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ft,
@@ -1865,7 +1865,7 @@ class TestPrunedResumeRetryIntegration:
              patch(
                  "landline.runtime.notifications.send_health_alert", return_value=True,
              ) as mock_alert:
-            d.send_to_claude("test turn during auth outage", "123")
+            d.send_to_claude("test turn during auth outage", d.sink_for("123"))
 
         # Exactly ONE run_claude call — no fresh-session retry.
         assert call_count[0] == 1
@@ -1910,7 +1910,7 @@ class TestClaudeAuthExpiryAlert:
 
     def _make_dispatcher(self, failure_tracker=None):
         ft = failure_tracker or ClaudeFailureTracker()
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state={"session_id": None, "turn_count": 0},
             failure_tracker=ft,
@@ -1961,7 +1961,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
         assert mock_alert.call_count == 1
         _, kwargs = mock_alert.call_args
         assert kwargs.get("subject") == "claude-auth-expired"
@@ -1978,7 +1978,7 @@ class TestClaudeAuthExpiryAlert:
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
             for _ in range(5):
-                d._record_outcome(self._auth_failure_result(), "123")
+                d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
         assert mock_alert.call_count == 1
 
     def test_auth_expiry_alert_latch_resets_on_success(self):
@@ -1997,7 +1997,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert mock_alert.call_count == 1
             assert d._auth_alert_sent is True
             first_alert_at = d._last_auth_alert_at
@@ -2005,9 +2005,9 @@ class TestClaudeAuthExpiryAlert:
             # A rapid success then failure inside the 6h floor MUST NOT
             # re-fire — this is the exact fail→success→fail spam pattern
             # the floor exists to block.
-            d._record_outcome(self._success_result(), "123")
+            d._record_outcome(self._success_result(), d.sink_for("123"))
             assert d._auth_alert_sent is False
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert mock_alert.call_count == 1, (
                 "second alert fired within the 6h floor — floor is not "
                 "gating latch-reset spam"
@@ -2026,7 +2026,7 @@ class TestClaudeAuthExpiryAlert:
                 - daemon_config.CLAUDE_AUTH_ALERT_MIN_INTERVAL_SECONDS
                 - 10
             )
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert mock_alert.call_count == 2
             assert d._auth_alert_sent is True
 
@@ -2040,7 +2040,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
-            d._record_outcome(self._auth_failure_result(stderr_tail), "123")
+            d._record_outcome(self._auth_failure_result(stderr_tail), d.sink_for("123"))
         assert mock_alert.call_count == 1, (
             f"marker {marker!r} did not fire the alert"
         )
@@ -2055,7 +2055,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
-            d._record_outcome(result, "123")
+            d._record_outcome(result, d.sink_for("123"))
         mock_alert.assert_not_called()
         assert d._auth_alert_sent is False
         # Failure tracker still recorded the failure — the two paths are
@@ -2072,10 +2072,10 @@ class TestClaudeAuthExpiryAlert:
             side_effect=RuntimeError("imsg broke"),
         ) as mock_alert:
             # Must not raise.
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert d._auth_alert_sent is False
             # Next failure retries because the latch is still False.
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert mock_alert.call_count == 2
 
     def test_auth_expiry_alert_not_latched_when_send_returns_false(self):
@@ -2086,7 +2086,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=False,
         ):
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
         assert d._auth_alert_sent is False
         assert d._last_auth_alert_at == 0.0
 
@@ -2129,7 +2129,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
-            d._record_outcome(result, "123")
+            d._record_outcome(result, d.sink_for("123"))
         mock_alert.assert_not_called()
         assert d._auth_alert_sent is False
 
@@ -2147,7 +2147,7 @@ class TestClaudeAuthExpiryAlert:
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
             # Fire the first alert normally.
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert mock_alert.call_count == 1
             assert d._auth_alert_sent is True
             first_alert_at = d._last_auth_alert_at
@@ -2159,7 +2159,7 @@ class TestClaudeAuthExpiryAlert:
             d._auth_alert_sent = False
 
             # Now try to fire again immediately (well within 6h).
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
             assert mock_alert.call_count == 1, (
                 "second alert fired within the 6h time floor — the floor "
                 "is being skipped when _auth_alert_sent is False"
@@ -2178,7 +2178,7 @@ class TestClaudeAuthExpiryAlert:
         with patch(
             "landline.runtime.notifications.send_health_alert", return_value=True,
         ) as mock_alert:
-            d._record_outcome(self._auth_failure_result(), "123")
+            d._record_outcome(self._auth_failure_result(), d.sink_for("123"))
         # Auth alert did fire on the very first turn.
         mock_alert.assert_called_once()
         # But the failure_tracker's Claude-unavailable Telegram alert must
@@ -2205,7 +2205,7 @@ class TestReactionCompletionAcks:
         state = state if state is not None else {
             "session_id": "s", "turn_count": 0,
         }
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ClaudeFailureTracker(),
@@ -2217,37 +2217,37 @@ class TestReactionCompletionAcks:
         )
 
     def test_send_to_claude_stashes_ack_ids(self):
-        """The ``ack_message_ids`` kwarg lands on the instance so
+        """The ``ack_refs`` kwarg lands on the instance so
         _finalize_response can consume it. Regression against a future
         rename that silently drops the kwarg."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = ["stale"]
-        d._pending_ack_chat_id = "stale"
+        d._pending_ack_refs = ["stale"]
+        d._pending_ack_sink = d.sink_for("stale")
         # Force early return so we don't run the full call — the entry
         # stash lines run BEFORE the seed/gate/invoke path.
         with patch.object(d, "_seed_pc_session_from_state_once", side_effect=RuntimeError("stop")):
             with pytest.raises(RuntimeError):
                 d.send_to_claude(
-                    "hi", "chat-1", ack_message_ids=[11, 22, 33],
+                    "hi", d.sink_for("chat-1"), ack_refs=["11", "22", "33"],
                 )
-        assert d._pending_ack_message_ids == [11, 22, 33]
-        assert d._pending_ack_chat_id == "chat-1"
+        assert d._pending_ack_refs == ["11", "22", "33"]
+        assert d._pending_ack_sink is d.sink_for("chat-1")
 
     def test_send_to_claude_default_ack_ids_are_empty(self):
-        """Callers that don't pass ack_message_ids get an empty stash
+        """Callers that don't pass ack_refs get an empty stash
         (not a leaked list from a previous call)."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = [1, 2, 3]  # stale
+        d._pending_ack_refs = ["1", "2", "3"]  # stale
         with patch.object(d, "_seed_pc_session_from_state_once", side_effect=RuntimeError("stop")):
             with pytest.raises(RuntimeError):
-                d.send_to_claude("hi", "chat-1")
-        assert d._pending_ack_message_ids == []
+                d.send_to_claude("hi", d.sink_for("chat-1"))
+        assert d._pending_ack_refs == []
 
     def test_finalize_fires_done_reaction_on_success(self):
         from landline.config import REACTION_DONE_EMOJI
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = [101, 202]
-        d._pending_ack_chat_id = "chat-1"
+        d._pending_ack_refs = ["101", "202"]
+        d._pending_ack_sink = d.sink_for("chat-1")
         result = ClaudeStreamResult()
         result.streamed_text = "hello back"
         result.final_result = "hello back"
@@ -2256,7 +2256,7 @@ class TestReactionCompletionAcks:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_batch.assert_called_once()
         args = mock_batch.call_args[0]
         # (token, chat_id, message_ids, emoji)
@@ -2269,53 +2269,53 @@ class TestReactionCompletionAcks:
         """Interrupted → leave 👀 as the persistent "you paused this"
         cue. NO 👌 fired."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = [101]
-        d._pending_ack_chat_id = "chat-1"
+        d._pending_ack_refs = ["101"]
+        d._pending_ack_sink = d.sink_for("chat-1")
         result = ClaudeStreamResult()
         result.interrupted = True
         result.streamed_text = "partial"
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html"), \
+             patch.object(d, "test_send_html"), \
              patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_batch.assert_not_called()
 
     def test_finalize_skips_done_reaction_on_error(self):
         """Failed turn (not interrupted) → NO 👌; leave 👀 so the user
         knows nothing landed."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = [101]
-        d._pending_ack_chat_id = "chat-1"
+        d._pending_ack_refs = ["101"]
+        d._pending_ack_sink = d.sink_for("chat-1")
         result = ClaudeStreamResult()
         result.error = "something broke"
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_batch.assert_not_called()
 
     def test_finalize_skips_done_reaction_on_empty_result(self):
         """Empty result (no content, no error, not interrupted) is also
         NOT a success — no 👌."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = [101]
-        d._pending_ack_chat_id = "chat-1"
+        d._pending_ack_refs = ["101"]
+        d._pending_ack_sink = d.sink_for("chat-1")
         result = ClaudeStreamResult()  # no content, no error
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_batch.assert_not_called()
 
     def test_finalize_skips_done_reaction_when_no_pending_ids(self):
         """No ids stashed → no 👌 (nothing to react to)."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = []
-        d._pending_ack_chat_id = "chat-1"
+        d._pending_ack_refs = []
+        d._pending_ack_sink = d.sink_for("chat-1")
         result = ClaudeStreamResult()
         result.streamed_text = "hi"
         result.final_result = "hi"
@@ -2323,7 +2323,7 @@ class TestReactionCompletionAcks:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_batch.assert_not_called()
 
     def test_finalize_survives_reactions_raising(self):
@@ -2331,8 +2331,8 @@ class TestReactionCompletionAcks:
         path — save_state/log_conversation already ran, and the caller
         of finalize must return normally."""
         d = self._make_dispatcher()
-        d._pending_ack_message_ids = [101]
-        d._pending_ack_chat_id = "chat-1"
+        d._pending_ack_refs = ["101"]
+        d._pending_ack_sink = d.sink_for("chat-1")
         result = ClaudeStreamResult()
         result.streamed_text = "hi"
         result.final_result = "hi"
@@ -2345,7 +2345,7 @@ class TestReactionCompletionAcks:
                  side_effect=RuntimeError("nope"),
              ):
             # Must not raise.
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         # save_state and log_conversation still ran (before the reaction
         # dispatch attempt).
         assert mock_save.called
@@ -2377,7 +2377,7 @@ class TestReactionCompletionAcks:
         r.session_id = "s"
         run_mock.return_value = r
 
-        d = ClaudeDispatcher(
+        d = _build_dispatcher(
             token="fake-token",
             state={"session_id": "s", "turn_count": 0},
             failure_tracker=ft,
@@ -2389,8 +2389,8 @@ class TestReactionCompletionAcks:
         )
 
         # Step 1: gated call while backoff active. m1 goes on the queue
-        # with its ack_message_ids=[11].
-        d.send_to_claude("m1", "chat-1", ack_message_ids=[11])
+        # with its ack_refs=["11"].
+        d.send_to_claude("m1", d.sink_for("chat-1"), ack_refs=["11"])
         assert len(d._backoff_queue) == 1
         run_mock.assert_not_called()
 
@@ -2409,7 +2409,7 @@ class TestReactionCompletionAcks:
              patch(
                  "landline.transport.telegram.reactions.set_reactions_batch_async",
              ) as mock_batch:
-            d.send_to_claude("m2", "chat-1", ack_message_ids=[22])
+            d.send_to_claude("m2", d.sink_for("chat-1"), ack_refs=["22"])
 
         # Both messages merged into one Claude call.
         sent_text = run_mock.call_args[1]["message"]
@@ -2432,12 +2432,12 @@ class TestReactionCompletionAcks:
 
     def test_gated_call_stashes_ack_ids_on_queue_tuple(self):
         """Direct-observation pin: when gated, the queue tuple's 4th slot
-        holds the ack_message_ids so a later drain can find them."""
+        holds the ack_refs so a later drain can find them."""
         from landline.claude.failure_tracker import ClaudeFailureTracker
         ft = ClaudeFailureTracker()
         ft.next_attempt_allowed_at_epoch = time.time() + 1000
         ft.consecutive_failure_count = 5
-        d = ClaudeDispatcher(
+        d = _build_dispatcher(
             token="fake-token",
             state={"session_id": "s", "turn_count": 0},
             failure_tracker=ft,
@@ -2447,10 +2447,10 @@ class TestReactionCompletionAcks:
             send_typing_fn=MagicMock(),
             pause_flag=PauseFlag(),
         )
-        d.send_to_claude("m1", "chat-1", ack_message_ids=[7, 8, 9])
+        d.send_to_claude("m1", d.sink_for("chat-1"), ack_refs=["7", "8", "9"])
         assert len(d._backoff_queue) == 1
-        _, _, _, queued_ack_ids = d._unpack_entry(d._backoff_queue[0])
-        assert queued_ack_ids == [7, 8, 9]
+        _, _, _, queued_ack_refs = d._backoff_queue[0]
+        assert queued_ack_refs == ["7", "8", "9"]
 
 
 class TestUsageStatsRecording:
@@ -2470,7 +2470,7 @@ class TestUsageStatsRecording:
         state = state if state is not None else {
             "session_id": "s", "turn_count": 0,
         }
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state=state,
             failure_tracker=ClaudeFailureTracker(),
@@ -2495,7 +2495,7 @@ class TestUsageStatsRecording:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.runtime.usage_stats.record_turn") as mock_record:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_record.assert_called_once()
         kwargs = mock_record.call_args.kwargs
         assert kwargs["dispatched"] is True
@@ -2512,9 +2512,9 @@ class TestUsageStatsRecording:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.claude.dispatch.send_html"), \
+             patch.object(d, "test_send_html"), \
              patch("landline.runtime.usage_stats.record_turn") as mock_record:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_record.assert_not_called()
 
     def test_error_result_does_not_record_turn(self):
@@ -2525,7 +2525,7 @@ class TestUsageStatsRecording:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.runtime.usage_stats.record_turn") as mock_record:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_record.assert_not_called()
 
     def test_empty_result_does_not_record_turn(self):
@@ -2535,7 +2535,7 @@ class TestUsageStatsRecording:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.runtime.usage_stats.record_turn") as mock_record:
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         mock_record.assert_not_called()
 
     def test_record_turn_raising_does_not_propagate(self):
@@ -2554,7 +2554,7 @@ class TestUsageStatsRecording:
                  side_effect=RuntimeError("io simulated"),
              ):
             # Must not raise.
-            d._finalize_response(result, "chat-1")
+            d._finalize_response(result, d.sink_for("chat-1"))
         # save_state ran BEFORE the record_turn attempt, so it must have
         # fired regardless.
         assert mock_save.called
@@ -2587,7 +2587,7 @@ class TestPreExistingPauseReAnchor:
     """
 
     def _make_dispatcher(self, run_claude_fn, pause_flag):
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state={"session_id": None, "turn_count": 0},
             failure_tracker=ClaudeFailureTracker(),
@@ -2628,7 +2628,7 @@ class TestPreExistingPauseReAnchor:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("please transcribe this", "123")
+            d.send_to_claude("please transcribe this", d.sink_for("123"))
         # The pre-existing pause was honored at the new generation.
         assert interrupt_observations == [True], (
             "pre-existing pause was stranded at the old generation — "
@@ -2691,7 +2691,7 @@ class TestPreExistingPauseReAnchor:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         # No spurious interrupt.
         assert interrupt_observations == [False]
         assert pf.is_set() is False
@@ -2714,7 +2714,7 @@ class TestFailedTurnUserNotice:
     def _make_dispatcher(self, failure_tracker=None, run_claude_fn=None,
                          send_response_fn=None):
         ft = failure_tracker or ClaudeFailureTracker()
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state={"session_id": "sess-1", "turn_count": 0},
             failure_tracker=ft,
@@ -2751,13 +2751,13 @@ class TestFailedTurnUserNotice:
         d = self._make_dispatcher(send_response_fn=send_response)
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(self._silence_kill_result(seconds=600), "123")
+            d._record_outcome(self._silence_kill_result(seconds=600), d.sink_for("123"))
         texts = self._notice_texts(helper_mock)
         assert len(texts) == 1
         assert "10 minutes" in texts[0]
         assert "resend" in texts[0].lower()
         assert "—" not in texts[0]
-        assert callable(helper_mock.call_args.kwargs.get("direct_fn"))
+        assert helper_mock.call_args.args == (d.sink_for("123"),)
         # Not the 10th failure: the direct-send threshold alert stays quiet.
         send_response.assert_not_called()
 
@@ -2767,7 +2767,7 @@ class TestFailedTurnUserNotice:
         d = self._make_dispatcher()
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(self._silence_kill_result(seconds=3600), "123")
+            d._record_outcome(self._silence_kill_result(seconds=3600), d.sink_for("123"))
         assert "60 minutes" in self._notice_texts(helper_mock)[0]
 
     def test_silence_kill_minutes_fall_back_to_config_timeout(self):
@@ -2775,7 +2775,7 @@ class TestFailedTurnUserNotice:
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch.object(daemon_config, "CLAUDE_TIMEOUT", 120):
-            d._record_outcome(self._silence_kill_result(seconds=None), "123")
+            d._record_outcome(self._silence_kill_result(seconds=None), d.sink_for("123"))
         assert "2 minutes" in self._notice_texts(helper_mock)[0]
 
     def test_silence_kill_notice_fires_on_every_kill(self):
@@ -2787,7 +2787,7 @@ class TestFailedTurnUserNotice:
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True):
             for _ in range(3):
-                d._record_outcome(self._silence_kill_result(), "123")
+                d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
         assert helper_mock.call_count == 3
 
     def test_silence_kill_does_not_trigger_fresh_session_retry(self):
@@ -2804,7 +2804,7 @@ class TestFailedTurnUserNotice:
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""), \
              patch(self._FINALIZE_PATCHES[0]), patch(self._FINALIZE_PATCHES[1]):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert run_mock.call_count == 1
         assert len(self._notice_texts(helper_mock)) == 1
         assert "10 minutes" in self._notice_texts(helper_mock)[0]
@@ -2815,7 +2815,7 @@ class TestFailedTurnUserNotice:
         d = self._make_dispatcher()
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(self._generic_failure_result(), "123")
+            d._record_outcome(self._generic_failure_result(), d.sink_for("123"))
         texts = self._notice_texts(helper_mock)
         assert len(texts) == 1
         assert "resend" in texts[0].lower()
@@ -2827,7 +2827,7 @@ class TestFailedTurnUserNotice:
         d = self._make_dispatcher()
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(self._generic_failure_result(notice_sent=True), "123")
+            d._record_outcome(self._generic_failure_result(notice_sent=True), d.sink_for("123"))
         helper_mock.assert_not_called()
 
     def test_invocation_exception_result_gets_notice(self):
@@ -2838,7 +2838,7 @@ class TestFailedTurnUserNotice:
         r.error = "invocation exception: boom"
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         assert helper_mock.call_count == 1
 
     def test_every_failed_turn_in_a_streak_gets_a_notice(self):
@@ -2848,7 +2848,7 @@ class TestFailedTurnUserNotice:
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
             for _ in range(4):
-                d._record_outcome(self._generic_failure_result(), "123")
+                d._record_outcome(self._generic_failure_result(), d.sink_for("123"))
         assert helper_mock.call_count == 4
 
     # ----- watchdog kill that ends in a shutdown-looking exit code -----
@@ -2867,7 +2867,7 @@ class TestFailedTurnUserNotice:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         texts = self._notice_texts(helper_mock)
         assert len(texts) == 1 and "10 minutes" in texts[0]
         assert mock_alert.call_count == 1
@@ -2879,7 +2879,7 @@ class TestFailedTurnUserNotice:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(self._generic_failure_result(exit_code=143), "123")
+            d._record_outcome(self._generic_failure_result(exit_code=143), d.sink_for("123"))
         helper_mock.assert_not_called()
         mock_alert.assert_not_called()
         assert d._failure_tracker.consecutive_failure_count == 0
@@ -2901,7 +2901,7 @@ class TestFailedTurnUserNotice:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         assert self._notice_texts(helper_mock) == [PARTIAL_FREEZE_NOTICE]
         assert "\u2014" not in PARTIAL_FREEZE_NOTICE
         assert mock_alert.call_count == 1
@@ -2916,7 +2916,7 @@ class TestFailedTurnUserNotice:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         helper_mock.assert_not_called()
         mock_alert.assert_not_called()
 
@@ -2928,7 +2928,7 @@ class TestFailedTurnUserNotice:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True):
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
 
     def test_second_consecutive_kill_on_same_session_adds_new_hint(self):
         from landline.claude.failure_notices import REPEATED_FREEZE_HINT
@@ -2962,7 +2962,7 @@ class TestFailedTurnUserNotice:
         helper_mock = MagicMock()
         self._record_kill(d, helper_mock)
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(self._generic_failure_result(), "123")
+            d._record_outcome(self._generic_failure_result(), d.sink_for("123"))
         self._record_kill(d, helper_mock)
         assert not any(t.endswith(REPEATED_FREEZE_HINT)
                        for t in self._notice_texts(helper_mock))
@@ -2994,7 +2994,7 @@ class TestFailedTurnUserNotice:
         self._record_kill(d, helper_mock)
         r = ClaudeStreamResult()
         r.interrupted = True
-        d._record_outcome(r, "123")
+        d._record_outcome(r, d.sink_for("123"))
         self._record_kill(d, helper_mock)
         assert self._notice_texts(helper_mock)[1].endswith(REPEATED_FREEZE_HINT)
 
@@ -3006,7 +3006,7 @@ class TestFailedTurnUserNotice:
         r.interrupted = True
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         helper_mock.assert_not_called()
 
     @pytest.mark.parametrize("exit_code", [143, 130, -15, -2])
@@ -3014,7 +3014,7 @@ class TestFailedTurnUserNotice:
         d = self._make_dispatcher()
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(self._generic_failure_result(exit_code=exit_code), "123")
+            d._record_outcome(self._generic_failure_result(exit_code=exit_code), d.sink_for("123"))
         helper_mock.assert_not_called()
 
     def test_success_sends_nothing(self):
@@ -3024,7 +3024,7 @@ class TestFailedTurnUserNotice:
         r.final_result = "fine"
         helper_mock = MagicMock()
         with patch("landline.claude.try_enqueue_or_send", helper_mock):
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         helper_mock.assert_not_called()
 
     # ----- interaction with the threshold alert -----
@@ -3039,11 +3039,11 @@ class TestFailedTurnUserNotice:
         with patch("landline.claude.try_enqueue_or_send", helper_mock), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True):
-            d._record_outcome(self._generic_failure_result(), "123")
+            d._record_outcome(self._generic_failure_result(), d.sink_for("123"))
             assert helper_mock.call_count == 1
             send_response.assert_not_called()
             # Second failure hits alert_threshold=2.
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
         assert helper_mock.call_count == 1, "per-turn notice must yield to the alert"
         assert send_response.call_count == 1
         assert "unavailable" in send_response.call_args.args[2]
@@ -3052,7 +3052,7 @@ class TestFailedTurnUserNotice:
         d = self._make_dispatcher()
         with patch("landline.claude.try_enqueue_or_send",
                    MagicMock(side_effect=RuntimeError("telegram down"))):
-            d._record_outcome(self._generic_failure_result(), "123")
+            d._record_outcome(self._generic_failure_result(), d.sink_for("123"))
         assert d._failure_tracker.consecutive_failure_count == 1
 
     # ----- still-working notifier ordering -----
@@ -3063,7 +3063,7 @@ class TestFailedTurnUserNotice:
         events = []
 
         class _RecordingNotifier:
-            def __init__(self, chat_id, token, schedule):
+            def __init__(self, sink, schedule):
                 pass
 
             def start(self):
@@ -3072,7 +3072,7 @@ class TestFailedTurnUserNotice:
             def cancel(self):
                 events.append("cancel")
 
-        def _record_notice(chat_id, **kwargs):
+        def _record_notice(sink, **kwargs):
             events.append("notice")
 
         run_mock = MagicMock(return_value=self._silence_kill_result())
@@ -3085,7 +3085,7 @@ class TestFailedTurnUserNotice:
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""), \
              patch(self._FINALIZE_PATCHES[0]), patch(self._FINALIZE_PATCHES[1]):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", d.sink_for("123"))
         assert events == ["start", "cancel", "notice"]
 
 
@@ -3095,7 +3095,7 @@ class TestSilenceKillHealthAlert:
     storm must not page them every ten minutes."""
 
     def _make_dispatcher(self):
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state={"session_id": "sess-1", "turn_count": 0},
             failure_tracker=ClaudeFailureTracker(),
@@ -3119,8 +3119,8 @@ class TestSilenceKillHealthAlert:
         with patch("landline.claude.try_enqueue_or_send", MagicMock()), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(self._silence_kill_result(), "123")
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
         assert mock_alert.call_count == 1
         kwargs = mock_alert.call_args.kwargs
         assert kwargs["subject"] == "claude-silence-kill"
@@ -3133,11 +3133,11 @@ class TestSilenceKillHealthAlert:
         with patch("landline.claude.try_enqueue_or_send", MagicMock()), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
             d._last_silence_kill_alert_at -= (
                 daemon_config.CLAUDE_SILENCE_KILL_ALERT_MIN_INTERVAL_SECONDS + 1
             )
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
         assert mock_alert.call_count == 2
 
     def test_floor_not_armed_when_alert_did_not_start(self):
@@ -3147,9 +3147,9 @@ class TestSilenceKillHealthAlert:
         with patch("landline.claude.try_enqueue_or_send", MagicMock()), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=False) as mock_alert:
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
             assert d._last_silence_kill_alert_at == 0.0
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
         assert mock_alert.call_count == 2
 
     def test_generic_failure_does_not_fire_it(self):
@@ -3159,7 +3159,7 @@ class TestSilenceKillHealthAlert:
         with patch("landline.claude.try_enqueue_or_send", MagicMock()), \
              patch("landline.runtime.notifications.send_health_alert",
                    return_value=True) as mock_alert:
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         mock_alert.assert_not_called()
 
     def test_alert_exception_never_breaks_finalize(self):
@@ -3167,7 +3167,7 @@ class TestSilenceKillHealthAlert:
         with patch("landline.claude.try_enqueue_or_send", MagicMock()), \
              patch("landline.runtime.notifications.send_health_alert",
                    side_effect=RuntimeError("osascript exploded")):
-            d._record_outcome(self._silence_kill_result(), "123")
+            d._record_outcome(self._silence_kill_result(), d.sink_for("123"))
         assert d._failure_tracker.consecutive_failure_count == 1
 
 
@@ -3176,7 +3176,7 @@ class TestResumeFallbackObservability:
     log (exit code, num_turns, duration, stderr tail) and never message text."""
 
     def _make_dispatcher(self, run_claude_fn):
-        return ClaudeDispatcher(
+        return _build_dispatcher(
             token="fake-token",
             state={"session_id": "old-session", "turn_count": 3},
             failure_tracker=ClaudeFailureTracker(),
@@ -3210,7 +3210,7 @@ class TestResumeFallbackObservability:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            d.send_to_claude(secret, "123")
+            d.send_to_claude(secret, d.sink_for("123"))
         lines = [c.args[0] for c in mock_log.mock_calls if c.args]
         trigger = [l for l in lines if "--resume fallback trigger" in l]
         assert len(trigger) == 1
@@ -3230,7 +3230,7 @@ class TestResumeFallbackObservability:
         with patch("landline.claude.dispatch.log") as mock_log, \
              patch("landline.claude.try_enqueue_or_send", MagicMock()), \
              patch("landline.runtime.notifications.send_health_alert", return_value=True):
-            d._record_outcome(r, "123")
+            d._record_outcome(r, d.sink_for("123"))
         lines = [c.args[0] for c in mock_log.mock_calls if c.args]
         kill_lines = [l for l in lines if l.startswith("silence-kill result:")]
         assert len(kill_lines) == 1

@@ -2,7 +2,9 @@
 
 - Rate-limit + drain backoff queue → gate on failure backoff → invoke with
   stale/pruned-resume retry → finalize (outcome / paused notice / session-id
-  reconcile / usage stats / completion 👌 / context threshold warn).
+  reconcile / usage stats / completion ack / context threshold warn).
+- Every user-visible output goes through the turn's ``Sink``; notices that
+  must land behind the turn's bubbles go through ``try_enqueue_or_send``.
 - Session-id ordering: pc updated BEFORE state, state mirrored BEFORE save;
   see docs/ARCHITECTURE.md "Session id — single source of truth".
 """
@@ -34,13 +36,11 @@ from landline.runtime.state import (
     read_recent_conversation_history,
     save_state,
 )
-from landline.transport.telegram import send_html
 from landline.claude.types import ClaudeStreamResult
-from landline.transport.telegram.fmt import italic
+from landline.transport.base import AckState
 
-# Re-imported so ``patch("landline.claude.dispatch.<pred>")`` and existing
-# ``from landline.claude.dispatch import <pred>`` sites keep resolving after
-# predicates moved to ``landline.claude.predicates``.
+# Imported here (not only in predicates) so ``patch("landline.claude.dispatch.<name>")``
+# intercepts the dispatcher's calls.
 from landline.claude.predicates import (  # noqa: F401
     is_result_successful,
     looks_like_stale_session,
@@ -59,23 +59,17 @@ class ClaudeDispatcher:
 
     def __init__(
         self,
-        token: str,
         state: Dict[str, Any],
         failure_tracker: Any,
         shutdown_hook: Any,
         run_claude_fn: Callable[..., ClaudeStreamResult],
-        send_response_fn: Callable[[str, str, str], None],
-        send_typing_fn: Callable[[str, str], None],
         pause_flag: Any = None,
         clear_pause_fn: Optional[Callable[[], None]] = None,
     ) -> None:
-        self._token = token
         self._state = state
         self._failure_tracker = failure_tracker
         self._shutdown_hook = shutdown_hook
         self._run_claude = run_claude_fn
-        self._send_response = send_response_fn
-        self._send_typing = send_typing_fn
         # Sole interrupt mechanism. Orchestrator always wires one; direct-
         # constructing tests must pass one too.
         self._pause_flag = pause_flag
@@ -100,17 +94,17 @@ class ClaudeDispatcher:
         # From the 2nd kill the freeze notice adds the /new hint.
         self._consecutive_silence_kills: int = 0
         self._silence_kill_session_id: Optional[str] = None
-        # Per-call scratch for the message_ids that earned 👀 at classify time;
-        # _finalize_response fires 👌 on the same ids on a successful turn.
-        self._pending_ack_message_ids: List[int] = []
-        self._pending_ack_chat_id: str = ""
+        # Per-call scratch for the ack refs that got RECEIVED at classify time;
+        # _finalize_response acks them DONE on a successful turn.
+        self._pending_ack_refs: List[str] = []
+        self._pending_ack_sink: Any = None
 
     def send_to_claude(
         self,
         text: str,
-        chat_id: str,
+        sink: Any,
         consumed_paths: Optional[List[Path]] = None,
-        ack_message_ids: Optional[List[int]] = None,
+        ack_refs: Optional[List[str]] = None,
     ) -> bool:
         """Top-level dispatch — rate limit, backoff gate, invoke, finalize.
 
@@ -119,10 +113,10 @@ class ClaudeDispatcher:
                 context. Committed (unlinked) only AFTER a real Claude call —
                 never on the gated/queued path, so a daemon death mid-backoff
                 doesn't drop reports on the floor.
-            ack_message_ids: Telegram message_ids 👀'd at classify time.
-                Stashed for ``_finalize_response`` to fire 👌 on a successful
-                turn. Reset at entry; on backoff-queue path they ride the
-                queue tuple so a later drain still fires 👌.
+            ack_refs: inbound refs acked RECEIVED at classify time. Stashed
+                for ``_finalize_response`` to ack DONE on a successful turn.
+                Reset at entry; on the backoff-queue path they ride the queue
+                tuple so a later drain still acks them.
 
         Returns:
             True if the call reached ``_invoke_claude_call`` (watchdog +
@@ -131,27 +125,27 @@ class ClaudeDispatcher:
             Caller uses this to decide whether a deferred /pause is stranded
             — see ``orchestrator._inject_and_dispatch``.
         """
-        self._pending_ack_message_ids = list(ack_message_ids or [])
-        self._pending_ack_chat_id = chat_id
+        self._pending_ack_refs = list(ack_refs or [])
+        self._pending_ack_sink = sink
         self._seed_pc_session_from_state_once()
         accumulated_paths: List[Path] = list(consumed_paths or [])
-        text, drained_paths, drained_ack_ids = (
-            self._apply_rate_limit_and_drain_backoff(text, chat_id)
+        text, drained_paths, drained_ack_refs = (
+            self._apply_rate_limit_and_drain_backoff(text, sink)
         )
         accumulated_paths.extend(drained_paths)
-        # Drained-queue entries were 👀'd when originally queued; their 👌
-        # fires on THIS finalize. Prepend so ordering matches [queued 1..N, current].
-        if drained_ack_ids:
-            self._pending_ack_message_ids = (
-                list(drained_ack_ids) + self._pending_ack_message_ids
+        # Drained-queue entries were acked RECEIVED when originally queued;
+        # their DONE fires on THIS finalize. Prepend: [queued 1..N, current].
+        if drained_ack_refs:
+            self._pending_ack_refs = (
+                list(drained_ack_refs) + self._pending_ack_refs
             )
         if self._gate_if_in_backoff(
-            text, chat_id, accumulated_paths,
-            list(self._pending_ack_message_ids),
+            text, sink, accumulated_paths,
+            list(self._pending_ack_refs),
         ):
             return False
-        result = self._invoke_with_stale_retry(text, chat_id)
-        self._finalize_response(result, chat_id)
+        result = self._invoke_with_stale_retry(text, sink)
+        self._finalize_response(result, sink)
         # Commit AFTER finalize: the stdin write happened even on error/
         # interrupt, so we don't want to re-inject next turn. Don't re-raise
         # commit failures — a transient failure would re-prepend reports
@@ -167,41 +161,38 @@ class ClaudeDispatcher:
         return True
 
     def _apply_rate_limit_and_drain_backoff(
-        self, text: str, chat_id: str,
-    ) -> Tuple[str, List[Path], List[int]]:
+        self, text: str, sink: Any,
+    ) -> Tuple[str, List[Path], List[str]]:
         """Enforce min spacing between calls; drain queued messages from a prior
         backoff period into the current text.
 
-        Only entries matching ``chat_id`` are drained — cross-chat entries
-        stay queued (only one chat is allowlisted today, but the guard is
-        cheap insurance).
+        Only entries for ``sink``'s conversation (matched by
+        ``conversation_key``) are drained; other conversations stay queued.
 
         Returns:
-            (merged_text, inherited_inject_paths, inherited_ack_ids).
-            Caller extends ``_pending_ack_message_ids`` with the ack ids so
-            👌 fires on all drained messages at the successful finalize.
+            (merged_text, inherited_inject_paths, inherited_ack_refs).
+            Caller extends ``_pending_ack_refs`` so every drained message is
+            acked DONE at the successful finalize.
         """
         elapsed_since_last_process = time.time() - self.last_process_time
         if elapsed_since_last_process < RATE_LIMIT_SECONDS:
             time.sleep(RATE_LIMIT_SECONDS - elapsed_since_last_process)
 
         drained_paths: List[Path] = []
-        drained_ack_ids: List[int] = []
+        drained_ack_refs: List[str] = []
         if self._backoff_queue and not self._failure_tracker.is_in_backoff():
             kept: collections.deque = collections.deque(
                 maxlen=self._backoff_queue.maxlen,
             )
             queued_texts: List[str] = []
             for entry in self._backoff_queue:
-                queued_text, queued_chat, queued_paths, queued_ack_ids = (
-                    self._unpack_entry(entry)
-                )
-                if queued_chat != chat_id:
+                queued_text, queued_sink, queued_paths, queued_ack_refs = entry
+                if queued_sink.conversation_key != sink.conversation_key:
                     kept.append(entry)
                     continue
                 queued_texts.append(queued_text)
                 drained_paths.extend(queued_paths)
-                drained_ack_ids.extend(queued_ack_ids)
+                drained_ack_refs.extend(queued_ack_refs)
             self._backoff_queue = kept
             if kept:
                 log(
@@ -219,22 +210,22 @@ class ClaudeDispatcher:
                         f"[queued message {i+1}]\n{t}"
                         for i, t in enumerate(queued_texts)
                     )
-        return text, drained_paths, drained_ack_ids
+        return text, drained_paths, drained_ack_refs
 
     def _gate_if_in_backoff(
         self,
         text: str,
-        chat_id: str,
+        sink: Any,
         consumed_paths: List[Path],
-        ack_message_ids: Optional[List[int]] = None,
+        ack_refs: Optional[List[str]] = None,
     ) -> bool:
         """Queue + notify if Claude is in failure backoff; return True if gated.
 
+        - Queue entry: ``(text, sink, consumed_paths, ack_refs)``.
         - ``consumed_paths`` ride the queue tuple → committed only when the
           message is finally dispatched.
-        - ``ack_message_ids`` also ride the queue so a later drain fires 👌
-          on every message that earned 👀 during the outage (preserves the
-          "every 👀 gets a matching 👌 on success" invariant).
+        - ``ack_refs`` also ride the queue so a later drain acks DONE every
+          message that got RECEIVED during the outage.
         """
         if not self._failure_tracker.is_in_backoff():
             return False
@@ -249,8 +240,7 @@ class ClaudeDispatcher:
             f"remaining) — queueing message for retry"
         )
         try:
-            self._send_response(
-                self._token, chat_id,
+            sink.send_text(
                 f"(Got your message. Claude is temporarily unavailable "
                 f"— will auto-retry in ~{remaining_backoff_seconds}s.)",
             )
@@ -258,46 +248,28 @@ class ClaudeDispatcher:
             log(f"Failed to send backoff notice: {backoff_notify_error}")
 
         self._backoff_queue.append((
-            text, chat_id,
+            text, sink,
             list(consumed_paths),
-            list(ack_message_ids or []),
+            list(ack_refs or []),
         ))
         self.last_process_time = time.time()
         return True
 
-    @staticmethod
-    def _unpack_entry(
-        entry: Tuple,
-    ) -> Tuple[str, str, List[Path], List[int]]:
-        """Normalise a backoff-queue entry to (text, chat_id, paths, ack_ids).
-
-        Canonical shape is the 4-tuple; older 2/3-tuple shapes may appear in
-        tests / hand-populated state. Normalising here keeps callers branch-free.
-        """
-        if len(entry) == 2:
-            text, chat_id = entry
-            return text, chat_id, [], []
-        if len(entry) == 3:
-            text, chat_id, paths = entry
-            return text, chat_id, list(paths or []), []
-        text, chat_id, paths, ack_ids = entry
-        return text, chat_id, list(paths or []), list(ack_ids or [])
-
     def _invoke_with_stale_retry(
-        self, text: str, chat_id: str,
+        self, text: str, sink: Any,
     ) -> ClaudeStreamResult:
         """Invoke Claude with history injection; retry on stale/pruned-resume.
 
         Falls back to a fresh session with history context if --resume
         produces no output or the pruned-resume shape.
         """
-        self._send_typing(self._token, chat_id)
+        sink.send_typing()
 
         from landline.claude import _get_persistent_claude
         pc = _get_persistent_claude()
         current_session_id = pc.get_session_id()
         is_new_session = current_session_id is None
-        notifier = self._start_still_working_notifier(chat_id)
+        notifier = self._start_still_working_notifier(sink)
 
         # try/finally: notifier is ALWAYS cancelled — else a raised
         # exception leaks its thread → spurious "(Still working...)" message
@@ -305,7 +277,7 @@ class ClaudeDispatcher:
         try:
             effective_text = self._inject_history(text, is_new_session)
             result = self._invoke_claude_call(
-                effective_text, chat_id, current_session_id,
+                effective_text, sink, current_session_id,
                 is_new=is_new_session,
                 suppress_empty=(not is_new_session),
             )
@@ -320,14 +292,14 @@ class ClaudeDispatcher:
                         "--resume fallback trigger: stale=%s pruned=%s %s"
                         % (stale, pruned, result.summary_for_log())
                     )
-                    result = self._retry_with_fresh_session(text, chat_id)
+                    result = self._retry_with_fresh_session(text, sink)
 
             return result
         finally:
             notifier.cancel()
 
     def _retry_with_fresh_session(
-        self, text: str, chat_id: str,
+        self, text: str, sink: Any,
     ) -> ClaudeStreamResult:
         """Reset session state and retry with a fresh session.
 
@@ -337,9 +309,7 @@ class ClaudeDispatcher:
         pc = _get_persistent_claude()
         stale_display = (pc.get_session_id() or "")[:12]
         log(f"--resume failed for session {stale_display}... — falling back to fresh")
-        self._send_response(
-            self._token, chat_id, "(Previous session expired, starting fresh.)",
-        )
+        sink.send_text("(Previous session expired, starting fresh.)")
         pc.set_session_id(None)
         self._state["session_id"] = None
         self._state["turn_count"] = 0
@@ -348,7 +318,7 @@ class ClaudeDispatcher:
 
         effective_text = self._inject_history(text, is_new=True)
         return self._invoke_claude_call(
-            effective_text, chat_id, None, is_new=True, suppress_empty=False,
+            effective_text, sink, None, is_new=True, suppress_empty=False,
         )
 
     def _inject_history(self, text: str, is_new: bool) -> str:
@@ -362,36 +332,30 @@ class ClaudeDispatcher:
         return text
 
     def _finalize_response(
-        self, result: ClaudeStreamResult, chat_id: str,
+        self, result: ClaudeStreamResult, sink: Any,
     ) -> None:
         """Record outcome, persist session, log conversation, notify context.
 
         - Call order below IS the finalize contract — do NOT reorder.
         - Session-id ordering (pc → state → save) lives in ``_reconcile_session_id``.
         """
-        self._record_outcome(result, chat_id)
-        self._route_paused_notice(result, chat_id)
+        self._record_outcome(result, sink)
+        self._route_paused_notice(result, sink)
         self._reconcile_session_id(result)
         self._record_usage_stats_from(result)
         self._fire_completion_reactions(result)
-        self._warn_context_threshold(chat_id)
+        self._warn_context_threshold(sink)
         self.last_process_time = time.time()
 
     def _route_paused_notice(
-        self, result: ClaudeStreamResult, chat_id: str,
+        self, result: ClaudeStreamResult, sink: Any,
     ) -> None:
         """Enqueue "(Paused.)" behind the interrupted turn's draining bubbles."""
         if result.interrupted:
-            # Route via the chat's ordered queue so "(Paused.)" lands AFTER
-            # draining bubbles. Direct-send fallback if there's no live sender.
-            # Lazy facade import (test patch surface + breaks circular).
+            # Direct-send fallback if there's no live sender. Lazy facade
+            # import (test patch surface + breaks circular).
             from landline.claude import try_enqueue_or_send
-            token = self._token
-            try_enqueue_or_send(
-                chat_id,
-                html=italic("(Paused.)"),
-                direct_fn=lambda body: send_html(token, chat_id, body),
-            )
+            try_enqueue_or_send(sink, notice="(Paused.)")
             if self._clear_pause_fn is not None:
                 self._clear_pause_fn()
 
@@ -449,26 +413,21 @@ class ClaudeDispatcher:
             log_conversation(AGENT_NAME, snippet)
 
     def _fire_completion_reactions(self, result: ClaudeStreamResult) -> None:
-        """Fire completion 👌 batch on the ids 👀'd at classify time.
+        """Ack DONE (Telegram 👌) the refs acked RECEIVED at classify time.
 
-        Successful turns only. Interrupted → leave 👀 as a persistent "you
-        paused this" visual. Failed → leave 👀 so the user knows nothing
-        landed. Fire-and-forget with an outer try/except so a future
-        raising refactor of reactions can never corrupt finalize.
+        Successful turns only. Interrupted → leave RECEIVED as a persistent
+        "you paused this" visual. Failed → leave it so the user knows nothing
+        landed. Outer try/except so a raising sink can never corrupt finalize.
         """
         if (
             not result.interrupted
             and is_result_successful(result)
-            and self._pending_ack_message_ids
-            and self._pending_ack_chat_id
+            and self._pending_ack_refs
+            and self._pending_ack_sink is not None
         ):
             try:
-                from landline.transport.telegram import reactions
-                reactions.set_reactions_batch_async(
-                    self._token,
-                    self._pending_ack_chat_id,
-                    list(self._pending_ack_message_ids),
-                    config.REACTION_DONE_EMOJI,
+                self._pending_ack_sink.ack(
+                    list(self._pending_ack_refs), AckState.DONE,
                 )
             except Exception as reaction_error:
                 log(
@@ -476,7 +435,7 @@ class ClaudeDispatcher:
                     "continues): %s" % reaction_error
                 )
 
-    def _warn_context_threshold(self, chat_id: str) -> None:
+    def _warn_context_threshold(self, sink: Any) -> None:
         """Send the one-shot context-usage heads-up on threshold crossing."""
         last_warned = self._state.get("_context_warned_at", 0)
         next_thresholds = [t for t in CONTEXT_WARN_THRESHOLDS if t > last_warned]
@@ -494,13 +453,7 @@ class ClaudeDispatcher:
                         f"*Heads up: context is at {pct:.0f}% of 1M window. "
                         "Send /new if you want a fresh start.*"
                     )
-                    token = self._token
-                    send_response = self._send_response
-                    try_enqueue_or_send(
-                        chat_id,
-                        text=warning,
-                        direct_fn=lambda body: send_response(token, chat_id, body),
-                    )
+                    try_enqueue_or_send(sink, text=warning)
 
     def _seed_pc_session_from_state_once(self) -> None:
         """Lazy one-time seed of PersistentClaude from the state dict.
@@ -528,7 +481,7 @@ class ClaudeDispatcher:
     def _invoke_claude_call(
         self,
         text: str,
-        chat_id: str,
+        sink: Any,
         session_id: Optional[str],
         is_new: bool,
         suppress_empty: bool,
@@ -560,8 +513,7 @@ class ClaudeDispatcher:
 
         try:
             return self._run_claude(
-                token=self._token,
-                chat_id=chat_id,
+                sink=sink,
                 message=text,
                 session_id=session_id,
                 is_new=is_new,
@@ -576,7 +528,7 @@ class ClaudeDispatcher:
             failure_result.error = f"invocation exception: {invocation_error}"
             return failure_result
 
-    def _record_outcome(self, result: ClaudeStreamResult, chat_id: str) -> None:
+    def _record_outcome(self, result: ClaudeStreamResult, sink: Any) -> None:
         """Update the failure tracker and tell the user about a failed turn.
 
         Failure-notice policy (one in-band line per failed turn, at most):
@@ -613,7 +565,7 @@ class ClaudeDispatcher:
             if result.killed_by_silence_watchdog:
                 # Ordered behind the partial bubbles so it reads as a tail.
                 self._enqueue_turn_notice(
-                    chat_id, partial_freeze_notice_text(repeated_freeze),
+                    sink, partial_freeze_notice_text(repeated_freeze),
                 )
                 self._maybe_send_silence_kill_alert(result)
             return
@@ -641,15 +593,14 @@ class ClaudeDispatcher:
         if self._failure_tracker.should_send_alert_now():
             self._failure_tracker.mark_alert_sent()
             try:
-                self._send_response(
-                    self._token, chat_id,
+                sink.send_text(
                     "Claude is unavailable right now — message me again "
                     "later and I'll retry then.",
                 )
             except Exception as alert_error:
                 log(f"Failed to send Claude-unavailable alert: {alert_error}")
         else:
-            self._notify_user_of_failed_turn(result, chat_id, repeated_freeze)
+            self._notify_user_of_failed_turn(result, sink, repeated_freeze)
 
         if result.killed_by_silence_watchdog:
             self._maybe_send_silence_kill_alert(result)
@@ -686,7 +637,7 @@ class ClaudeDispatcher:
         return self._consecutive_silence_kills >= 2
 
     def _notify_user_of_failed_turn(
-        self, result: ClaudeStreamResult, chat_id: str,
+        self, result: ClaudeStreamResult, sink: Any,
         repeated_freeze: bool = False,
     ) -> None:
         """Enqueue the per-turn failure line chosen by ``failed_turn_notice_text``.
@@ -697,22 +648,17 @@ class ClaudeDispatcher:
         notice = failed_turn_notice_text(result, repeated_freeze)
         if notice is None:
             return
-        self._enqueue_turn_notice(chat_id, notice)
+        self._enqueue_turn_notice(sink, notice)
         if result.killed_by_silence_watchdog:
             log("Sent silence-kill freeze notice to user")
 
-    def _enqueue_turn_notice(self, chat_id: str, notice: str) -> None:
-        """Route one daemon notice through the chat's ordered queue (direct-send
-        fallback when no live sender exists). Never raises into finalize."""
+    def _enqueue_turn_notice(self, sink: Any, notice: str) -> None:
+        """Route one markdown notice through the conversation's ordered queue
+        (direct-send fallback when no live sender exists). Never raises into
+        finalize."""
         try:
             from landline.claude import try_enqueue_or_send
-            token = self._token
-            send_response = self._send_response
-            try_enqueue_or_send(
-                chat_id,
-                text=notice,
-                direct_fn=lambda body: send_response(token, chat_id, body),
-            )
+            try_enqueue_or_send(sink, text=notice)
         except Exception as notice_error:
             log(f"Failed to send turn notice: {notice_error}")
 
@@ -782,22 +728,16 @@ class ClaudeDispatcher:
         except Exception as alert_error:
             log(f"Auth-expiry alert failed to dispatch: {alert_error}")
 
-    def _start_still_working_notifier(self, chat_id: str) -> "_StillWorkingNotifier":
+    def _start_still_working_notifier(self, sink: Any) -> "_StillWorkingNotifier":
         """Fire escalating "still working…" notices on the schedule in
-        ``STILL_WORKING_NOTICE_SCHEDULE_SECONDS`` (F11).
+        ``STILL_WORKING_NOTICE_SCHEDULE_SECONDS``.
 
-        The last interval repeats until ``cancel()`` is called on turn
-        completion — the previous one-shot 60s Timer left long hangs
-        completely silent for the operator with no cue to send ``/pause``.
-
-        Named for what it starts: the real dispatch watchdog is
-        ``landline.claude.streaming``'s watchdog thread (which interrupts
-        the subprocess on ``/pause``). This helper only fires the
-        "(Still working…)" chat notices, so it's a notifier, not a watchdog.
+        - The last interval repeats until ``cancel()`` on turn completion, so
+          a long hang always gives the operator a cue to send ``/pause``.
+        - Notices only; the subprocess watchdog lives in ``landline.claude.streaming``.
         """
         notifier = _StillWorkingNotifier(
-            chat_id=chat_id,
-            token=self._token,
+            sink=sink,
             schedule=STILL_WORKING_NOTICE_SCHEDULE_SECONDS,
         )
         notifier.start()
@@ -814,18 +754,14 @@ _STILL_WORKING_MESSAGES = (
 
 
 class _StillWorkingNotifier:
-    """Fire escalating chat notices on a schedule of elapsed seconds.
+    """Fire escalating notices on a schedule of elapsed seconds.
 
-    Drop-in replacement for the old ``threading.Timer`` — same ``cancel()``
-    contract, but the helper thread walks the whole schedule and keeps
-    repeating the last interval until cancelled. The previous one-shot
-    Timer left multi-hour hangs completely silent for the operator.
+    The helper thread walks the whole schedule, then keeps repeating the
+    last interval with the last message until ``cancel()``.
     """
 
-    def __init__(self, chat_id: str, token: str,
-                 schedule: Tuple[float, ...]) -> None:
-        self._chat_id = chat_id
-        self._token = token
+    def __init__(self, sink: Any, schedule: Tuple[float, ...]) -> None:
+        self._sink = sink
         # Copy so a mid-turn config mutation can't reshape a running schedule.
         self._schedule: Tuple[float, ...] = tuple(schedule)
         self._done = threading.Event()
@@ -882,12 +818,6 @@ class _StillWorkingNotifier:
             # ordered queue so it doesn't race ahead. Direct fallback when
             # no live sender exists.
             from landline.claude import try_enqueue_or_send
-            token = self._token
-            chat_id = self._chat_id
-            try_enqueue_or_send(
-                chat_id,
-                html=italic(message),
-                direct_fn=lambda body: send_html(token, chat_id, body),
-            )
+            try_enqueue_or_send(self._sink, notice=message)
         except Exception:
             pass

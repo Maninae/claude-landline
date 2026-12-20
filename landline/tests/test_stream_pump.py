@@ -17,6 +17,7 @@ import unittest
 from unittest.mock import patch
 
 from landline.claude.pump import StreamPump, TurnHandle, get_or_create_pump
+from landline.tests.sink_helpers import make_telegram_sink
 
 
 # ---------------------------------------------------------------------------
@@ -318,8 +319,7 @@ class TestUnsolicitedTurn(_PumpTestCase):
         idle_sender = _FakeSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             self.proc.stdout.feed_event(_notification_event())
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(
@@ -335,8 +335,7 @@ class TestUnsolicitedTurn(_PumpTestCase):
         idle_sender = _FakeSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(_result_event("only in result"))
 
@@ -373,8 +372,7 @@ class TestDesyncRegression(_PumpTestCase):
         idle_sender = _FakeSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
 
             # Turn A (dispatched, e.g. "Subagent go do it")
             sender_a = _FakeSender()
@@ -463,8 +461,7 @@ class TestPumpLifecycle(_PumpTestCase):
         idle_sender = _FakeSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(_assistant_text("m1", "later block"))
             self.proc.stdout.feed_event(_result_event("later block"))
@@ -511,8 +508,7 @@ class TestH1BackToBackRaceRegression(_PumpTestCase):
                    return_value=chat_sender):
             # Same per-chat sender for the turn and the idle route — exactly
             # like production, where the registry is chat-keyed.
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             handle = TurnHandle()
             self.pump.register_turn(handle, chat_sender)
 
@@ -580,9 +576,8 @@ class TestStreamingIntegrationRegression(unittest.TestCase):
                  patch("landline.claude._get_or_create_sender",
                        return_value=sender):
                 result_a = run_claude_streaming(
-                    token="tok", chat_id="chatA", message="A",
+                    sink=make_telegram_sink("tok", "chatA"), message="A",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
                 )
                 self.assertEqual(result_a.streamed_text, "A' reply")
 
@@ -598,9 +593,8 @@ class TestStreamingIntegrationRegression(unittest.TestCase):
                 )
 
                 result_b = run_claude_streaming(
-                    token="tok", chat_id="chatA", message="B",
+                    sink=make_telegram_sink("tok", "chatA"), message="B",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
                 )
                 # THE regression assertion: B gets B', not the background
                 # turn's leftovers.
@@ -753,8 +747,7 @@ class TestUsageCapture(_PumpTestCase):
         with patch("landline.claude._get_or_create_sender",
                    return_value=chat_sender), \
              patch("landline.runtime.usage_stats.record_turn") as mock_record:
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
 
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(_assistant_text("mBG", "background"))
@@ -792,8 +785,7 @@ class TestUsageCapture(_PumpTestCase):
                    return_value=chat_sender), \
              patch("landline.runtime.usage_stats.record_turn",
                    side_effect=RuntimeError("io simulated")):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
 
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(_assistant_text("mBG", "background"))
@@ -832,8 +824,7 @@ class TestUsageCapture(_PumpTestCase):
                        return_value=chat_sender), \
                  patch("landline.runtime.usage_stats.record_turn",
                        side_effect=stuck_record):
-                self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                         lambda *a: None)
+                self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
 
                 # 1) Feed an unsolicited turn — that triggers the stuck
                 # record_turn call. If record_turn is called on the pump
@@ -980,8 +971,7 @@ class TestOwnedProgressClock(_PumpTestCase):
         idle_sender = _FakeSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             sender = _FakeSender()
             handle = TurnHandle()
             self.pump.register_turn(handle, sender)
@@ -1004,8 +994,7 @@ class TestOwnedProgressClock(_PumpTestCase):
             proc = _FakeProc()
             pump = StreamPump(proc)
             try:
-                pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                    lambda *a: None)
+                pump.set_idle_route(make_telegram_sink("tok", "chat1"))
                 sender = _FakeSender()
                 handle = TurnHandle()
                 pump.register_turn(handle, sender)
@@ -1116,8 +1105,7 @@ class TestF24EventErrorSurfacesOnHandle(_PumpTestCase):
         idle_sender = _FirstTextRaisingSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             # Unsolicited turn — no register_turn call precedes this.
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(_assistant_text("bg", "boom"))
@@ -1152,8 +1140,7 @@ class TestF24EventErrorSurfacesOnHandle(_PumpTestCase):
         idle_sender = _FirstTextRaisingSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             # Open unsolicited block U (init only) and let the reader consume
             # it — U is now the open block, handle=None, _pending still None.
             self.proc.stdout.feed_event(_init_event())
@@ -1235,8 +1222,7 @@ class TestZeroTurnNotificationResult(_PumpTestCase):
         idle_sender = _FakeSender()
         with patch("landline.claude._get_or_create_sender",
                    return_value=idle_sender):
-            self.pump.set_idle_route("chat1", "tok", lambda *a: None,
-                                     lambda *a: None)
+            self.pump.set_idle_route(make_telegram_sink("tok", "chat1"))
             self.proc.stdout.feed_event(_notification_event())
             self.proc.stdout.feed_event(_init_event())
             self.proc.stdout.feed_event(_zero_turn_result())

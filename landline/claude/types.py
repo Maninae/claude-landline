@@ -4,8 +4,7 @@
   `ClaudeStreamResult`) and `landline.claude.dispatch` (consumes it).
 - Keep this module a LEAF: do not import from the rest of `landline.claude` here.
 - Predicates that read a `ClaudeStreamResult` (`is_result_successful`,
-  `looks_like_stale_session`) live in `landline.claude.dispatch` — dispatcher
-  policy, not type structure.
+  `looks_like_stale_session`, ...) live in `landline.claude.predicates`.
 """
 
 from typing import Any, Dict, Optional

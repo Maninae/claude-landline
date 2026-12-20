@@ -19,7 +19,7 @@ completions: subagents, `run_in_background` Bash).
   All text is delivered either way; the burst self-heals. Do NOT counter with
   task-notification counting — a miscount orphans a dispatched turn (hang),
   strictly worse than cosmetic skew.
-- Watchdog is DUAL-CLOCK (F1, Sep 2026 hang-hardening):
+- Watchdog is DUAL-CLOCK:
   * ``last_active`` — bumped by ``_touch()`` on EVERY parsed event, any
     block. Wide by design: measures PIPE LIVENESS. Scoping it to the owned
     block would let a >CLAUDE_TIMEOUT background turn kill a healthy process
@@ -43,7 +43,7 @@ import json
 import threading
 import time
 import weakref
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set
 
 from landline.runtime.logging import log
 from landline.claude.tool_status import _extract_text_blocks, _format_tool_status
@@ -80,7 +80,7 @@ class TurnHandle:
         # bumped on EVERY event while this handle is pending so the caller's
         # CLAUDE_TIMEOUT pipe-liveness watchdog keeps working unchanged.
         self.last_active: List[float] = [time.time()]
-        # F1: owned-progress clock — bumped ONLY on this handle's own content
+        # Owned-progress clock: bumped ONLY on this handle's own content
         # (assistant text delta / its own tool_use / its own tool_result),
         # never on background/heartbeat events. Streaming's watchdog kills
         # the process when this clock exceeds
@@ -131,9 +131,8 @@ class StreamPump:
         self._lock = threading.Lock()
         self._pending: Optional[TurnHandle] = None
         self._pending_sender: Optional[Any] = None
-        # (chat_id, token, text_send_fn, status_send_fn) for unsolicited
-        # blocks; refreshed on every dispatched turn.
-        self._idle_route: Optional[Tuple[str, str, Callable, Callable]] = None
+        # Sink for unsolicited blocks; refreshed on every dispatched turn.
+        self._idle_route: Optional[Any] = None
         self._read_error: Optional[str] = None
         self._init_anomaly_logged = False
         self._thread = threading.Thread(
@@ -147,12 +146,11 @@ class StreamPump:
     def alive(self) -> bool:
         return self._thread.is_alive()
 
-    def set_idle_route(self, chat_id: str, token: str,
-                       text_send_fn: Callable, status_send_fn: Callable) -> None:
-        """Remember how to reach the chat so unsolicited blocks (background
-        task completions) can be delivered while no turn is in flight."""
+    def set_idle_route(self, sink: Any) -> None:
+        """Remember the last dispatched conversation so unsolicited blocks
+        (background task completions) reach it while no turn is in flight."""
         with self._lock:
-            self._idle_route = (chat_id, token, text_send_fn, status_send_fn)
+            self._idle_route = sink
 
     def register_turn(self, handle: TurnHandle, sender: Any) -> None:
         """Register the upcoming dispatched turn.
@@ -203,23 +201,13 @@ class StreamPump:
                 except Exception as event_error:
                     # One malformed event must not kill the process's only
                     # reader — the sole-reader invariant is load-bearing, so
-                    # we log-and-continue here rather than propagate. F24:
-                    # ALSO attach a diagnostic to the currently-pending
-                    # dispatched handle so the turn does not return as
-                    # silent success — the handle still completes normally
-                    # on result / EOF (sole completion lives in
-                    # ``_close_block`` / ``_complete_pending``; re-routing
-                    # completion here caused a past desync bug). Streaming
-                    # surfaces ``handle.error`` as ``result.error`` so the
-                    # dispatcher takes the failure branch. First error wins
-                    # — a later handler raise on the same turn is logged
-                    # but does not overwrite the diagnostic. Scope the stamp to
-                    # the RAISING block's OWN handle, and only when that is the
-                    # current dispatched turn: otherwise an unsolicited block
-                    # that raises mid-interleave (registered after it opened,
-                    # its result not yet seen) would leak its error onto a
-                    # newly-registered dispatched handle it has nothing to do
-                    # with (review F24 cross-attribution gap).
+                    # we log-and-continue here rather than propagate.
+                    # - Stamp the error (first wins) on the RAISING block's own
+                    #   handle, only if it is the current dispatched turn, so
+                    #   the turn fails instead of returning silent success and
+                    #   an unsolicited block never leaks onto a new handle.
+                    # - Completion still happens only in ``_close_block`` /
+                    #   ``_complete_pending``; completing here caused a desync.
                     log("StreamPump event error on %r: %s"
                         % (event.get("type"), event_error))
                     with self._lock:
@@ -313,7 +301,7 @@ class StreamPump:
             # Tool-result messages come back as ``user`` events with a
             # ``content`` array containing ``{"type": "tool_result", ...}``
             # items. When the pending dispatched turn's own tool_result
-            # arrives, treat it as OWNED progress (F1) so the owned-silence
+            # arrives, treat it as OWNED progress so the owned-silence
             # watchdog resets even if no assistant text has streamed yet.
             if block is not None and block.handle is not None:
                 self._maybe_bump_owned_on_tool_result(block, event)
@@ -375,20 +363,17 @@ class StreamPump:
             return _Block(handle, sender)
         return _Block(None, self._idle_sender(idle_route))
 
-    def _idle_sender(self, idle_route: Optional[Tuple]) -> Optional[Any]:
+    def _idle_sender(self, idle_route: Optional[Any]) -> Optional[Any]:
         if idle_route is None:
             # No dispatched turn has ever run on this process; not reachable
             # in practice (fresh process emits no events pre-first-message).
             log("StreamPump: unsolicited turn before any dispatched turn — "
                 "no chat route yet, text will be dropped")
             return None
-        chat_id, token, text_send_fn, status_send_fn = idle_route
         # Late import through the facade — the canonical patch surface.
         from landline import claude as _claude_facade
         try:
-            return _claude_facade._get_or_create_sender(
-                chat_id, token, text_send_fn, status_send_fn,
-            )
+            return _claude_facade._get_or_create_sender(idle_route)
         except Exception as sender_error:
             log(f"StreamPump: could not create idle sender: {sender_error}")
             return None
@@ -415,11 +400,11 @@ class StreamPump:
                 tool_id = content_block.get("id", "")
                 if tool_id and tool_id not in block.seen_tool_ids:
                     block.seen_tool_ids.add(tool_id)
-                    # F1: a fresh tool_use from the dispatched turn is owned
+                    # A fresh tool_use from the dispatched turn is owned
                     # progress even before its result comes back.
                     self._bump_owned_if_pending(handle)
                     status = _format_tool_status(content_block)
-                    if status:
+                    if status is not None:
                         sender.status(status)
 
         event_text = _extract_text_blocks(msg_obj.get("content", []))
@@ -436,7 +421,7 @@ class StreamPump:
             block.routed_any_text = True
             if handle is not None:
                 handle.streamed_parts.append(delta)
-                # F1: assistant text delta is the canonical owned-progress signal.
+                # Assistant text delta is the canonical owned-progress signal.
                 self._bump_owned_if_pending(handle)
 
     def _close_block(self, block: Optional[_Block],

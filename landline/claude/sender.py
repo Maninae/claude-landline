@@ -1,20 +1,22 @@
 """Unified streaming sender for Claude's response pipeline.
 
-- One worker thread per chat pulls (type, content) entries off a single
-  ordered queue and fans them to text (markdown→HTML) or status (pre-built
-  HTML) transport.
-- Senders are long-lived (one per chat, daemon's life) — created and managed
-  by ``sender_registry``. See docs/ARCHITECTURE.md § StreamSender.
+- One worker thread per conversation pulls (type, content) entries off a
+  single ordered queue and fans them to the sink: text as markdown
+  (``sink.send_text``), status-bucket entries as structured ``StatusLine``s
+  (``sink.send_status``). The sink owns all rendering.
+- Senders are long-lived (one per conversation, daemon's life), created and
+  managed by ``landline.claude.registry``. See docs/ARCHITECTURE.md § StreamSender.
 """
 
+import dataclasses
 import queue
 import threading
 import time
-from typing import Callable, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, Union
 
 from landline.config import AGENT_NAME, STATUS_BUFFER_WINDOW, STREAM_BUFFER_WINDOW
 from landline.runtime.logging import log
-from landline.claude.tool_status import _format_repeated_status
+from landline.transport.base import NoticeLevel, StatusKind, StatusLine
 
 
 # One ordered (tag, payload) queue preserves text-vs-status ordering as
@@ -24,7 +26,7 @@ _ENTRY_STATUS = "status"
 _ENTRY_FLUSH = "flush"   # message boundary (new assistant turn)
 _ENTRY_STOP = "stop"     # shutdown signal
 
-_StreamEntry = Tuple[str, Optional[str]]
+_StreamEntry = Tuple[str, Optional[Union[str, StatusLine]]]
 
 # Worker idle-poll cadence — cap on queue-get timeout when no deadlines pend.
 _IDLE_POLL_SECONDS = 0.5
@@ -37,20 +39,25 @@ _SHUTDOWN_DRAIN_TIMEOUT = 2.0
 _QUEUE_HIGH_WATER = 1000
 
 
+def _status_char_count(line: StatusLine) -> int:
+    """Visible size of a status entry, for the dropped-on-closed-sender tally."""
+    return len(line.label) + len(line.code or "")
+
+
 class StreamSender:
     """Unified streaming sender for Claude's response pipeline.
 
-    One worker + one ordered queue per chat guarantees Telegram receives
-    messages in the exact order the reader enqueued them — no cross-thread
-    synchronization needed.
+    One worker + one ordered queue per conversation guarantees the backend
+    receives messages in the exact order the reader enqueued them, with no
+    cross-thread synchronization.
 
     - TEXT deltas coalesce for up to ``text_window`` seconds, emit as one
-      markdown message via ``text_send_fn``.
-    - STATUS lines batch for up to ``status_window`` seconds; identical
-      consecutive lines collapse with "(N times)"; emit as HTML via
-      ``status_send_fn``.
+      markdown message via ``sink.send_text``.
+    - STATUS entries (tool lines and queued notices) batch for up to
+      ``status_window`` seconds; identical consecutive entries collapse into
+      one with ``repeat_count``; emit via ``sink.send_status``.
     - TYPE TRANSITIONS (TEXT after STATUS, or vice versa) flush the previous
-      bucket first — that guarantees ordering at the Telegram level.
+      bucket first, which guarantees ordering on the wire.
     - FLUSH marks an assistant-turn boundary (flush both buckets; restart
       coalescing). STOP drains everything and exits.
     """
@@ -59,15 +66,11 @@ class StreamSender:
     # fallback notice via iMessage; ``_fallback_sent`` prevents looping.
     _EMIT_FAILURE_THRESHOLD = 3
 
-    def __init__(self, token: str, chat_id: str,
-                 text_send_fn: Callable[[str, str, str], None],
-                 status_send_fn: Callable[[str, str, str], None],
+    def __init__(self, sink: Any,
                  text_window: float = STREAM_BUFFER_WINDOW,
                  status_window: float = STATUS_BUFFER_WINDOW) -> None:
-        self.token = token
-        self.chat_id = chat_id
-        self._text_send_fn = text_send_fn
-        self._status_send_fn = status_send_fn
+        self.sink = sink
+        self.chat_id = sink.conversation_id
         self._text_window = text_window
         self._status_window = status_window
         self.q: "queue.Queue[_StreamEntry]" = queue.Queue()
@@ -81,20 +84,15 @@ class StreamSender:
         self._fallback_sent = False
         # One-shot latch for the queue-depth warning (see _note_queue_depth).
         self._queue_high_water_logged = False
-        # F23: byte-counted drop tracking for producers that raced ``close()``.
-        # Silent drops on a closed sender used to leave nothing in the log —
-        # a shutdown-time bug shape (a late unsolicited turn's tail vanishes)
-        # was invisible. Now the FIRST drop after close emits one log line
-        # (latched via ``_drop_log_emitted``); the counters keep accumulating
-        # and ``close()`` logs a final tally after the drain returns. Same
-        # one-shot-then-tally shape as ``_queue_high_water_logged``.
+        # Producers that race close() drop: the first drop logs once
+        # (latched), close() logs the final tally after its drain.
         self._dropped_text_bytes = 0
         self._dropped_status_bytes = 0
         self._drop_log_emitted = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
-    # Lifecycle introspection — used by the per-chat sender registry.
+    # Lifecycle introspection — used by the sender registry.
 
     @property
     def is_closed(self) -> bool:
@@ -119,10 +117,8 @@ class StreamSender:
                 self.q.put((_ENTRY_TEXT, delta))
                 self._note_queue_depth()
                 return
-            # Closed sender — drop. close() runs only at shutdown; a
-            # synchronous emit here would race the daemon-thread final
-            # drain (documented invariant — do NOT try to emit here).
-            # F23: count + latch-log so a burst is visible instead of silent.
+            # Closed sender: drop. A synchronous emit here would race the
+            # worker's final shutdown drain, so never emit from a producer.
             self._dropped_text_bytes += len(delta)
             emit_log = not self._drop_log_emitted
             if emit_log:
@@ -130,23 +126,28 @@ class StreamSender:
         if emit_log:
             self._log_first_drop()
 
-    def status(self, line: str) -> None:
-        """Queue a tool-status line (pre-formatted HTML) for batched HTML send."""
-        if not line:
+    def status(self, line: Optional[StatusLine]) -> None:
+        """Queue a status-bucket entry for batched send."""
+        if line is None:
             return
         with self._close_lock:
             if not self._closed:
                 self.q.put((_ENTRY_STATUS, line))
                 self._note_queue_depth()
                 return
-            # Closed sender — drop. See .text() for rationale. F23 tracks
-            # dropped-status bytes on the same latch as dropped-text bytes.
-            self._dropped_status_bytes += len(line)
+            # Closed sender: drop (see .text()).
+            self._dropped_status_bytes += _status_char_count(line)
             emit_log = not self._drop_log_emitted
             if emit_log:
                 self._drop_log_emitted = True
         if emit_log:
             self._log_first_drop()
+
+    def notice(self, text: str, level: NoticeLevel = NoticeLevel.INFO) -> None:
+        """Queue a daemon notice in the status bucket, ordered behind the turn."""
+        if not text:
+            return
+        self.status(StatusLine(StatusKind.NOTICE, label=text, level=level))
 
     def _log_first_drop(self) -> None:
         """Emit the ONE post-close drop log line. Called outside ``_close_lock``.
@@ -174,7 +175,7 @@ class StreamSender:
     def _note_queue_depth(self) -> None:
         """Log once past the high-water mark; latch resets below half (hysteresis).
 
-        Makes a Telegram-delivery backlog or a runaway emit loop observable
+        Makes a delivery backlog or a runaway emit loop observable
         instead of silently growing toward OOM. qsize is O(1).
         """
         depth = self.q.qsize()
@@ -218,9 +219,8 @@ class StreamSender:
             # Clean exit — drain any leftover producer-side entries on this
             # thread so nothing is lost during the in-time shutdown path.
             self._drain_remaining()
-        # F23: final drop tally, AFTER the drain window closes so producers
-        # that raced close() have had their counter increment recorded. Quiet
-        # chats stay quiet — zero-drop closes log nothing.
+        # Final tally after the drain so racing producers are counted;
+        # zero-drop closes log nothing.
         if self._dropped_text_bytes or self._dropped_status_bytes:
             log(
                 "StreamSender.close: final drop tally for chat %s — "
@@ -239,18 +239,18 @@ class StreamSender:
         if not buf:
             return
         try:
-            self._text_send_fn(self.token, self.chat_id, "".join(buf))
+            self.sink.send_text("".join(buf))
             self._record_emit_success()
         except Exception as e:
             log(f"StreamSender text send error: {e}")
             self._record_emit_failure(e)
 
-    def _emit_status(self, lines: List[str]) -> None:
+    def _emit_status(self, lines: List[StatusLine]) -> None:
         # Defense-in-depth — see _emit_text.
         if not lines:
             return
         try:
-            self._status_send_fn(self.token, self.chat_id, "\n".join(lines))
+            self.sink.send_status(lines)
             self._record_emit_success()
         except Exception as e:
             log(f"StreamSender status send error: {e}")
@@ -266,8 +266,8 @@ class StreamSender:
         fallback notice via iMessage.
 
         Guarded by ``_fallback_sent`` so we never loop; if the fallback itself
-        fails, log and give up. Route via iMessage (not ``_text_send_fn`` —
-        which just failed n times); see docs/ARCHITECTURE.md.
+        fails, log and give up. Route via iMessage (not the sink, which just
+        failed n times); see docs/ARCHITECTURE.md.
         """
         self._consecutive_emit_failures += 1
         if (
@@ -324,7 +324,7 @@ class StreamSender:
                 if entry_type == _ENTRY_TEXT:
                     self._handle_text(state, content or "")
                 elif entry_type == _ENTRY_STATUS:
-                    self._handle_status(state, content or "")
+                    self._handle_status(state, content)
                 elif entry_type == _ENTRY_FLUSH:
                     self._flush_status(state)
                     self._flush_text(state)
@@ -346,30 +346,18 @@ class StreamSender:
             self._flush_status(state)
 
     def _handle_text(self, state: "_StreamSenderState", delta: str) -> None:
-        # Text-after-status → flush status FIRST so status lines hit Telegram
-        # before the text that references them. Single worker + single HTTP
-        # stream: order of _emit_* calls is what Telegram observes.
+        # Text-after-status → flush status FIRST so status lines reach the
+        # wire before the text that references them. Single worker: the
+        # order of _emit_* calls is the order the backend observes.
         self._flush_status(state)
         state.text_buf.append(delta)
         if state.text_deadline is None:
             state.text_deadline = time.time() + self._text_window
 
-    def _handle_status(self, state: "_StreamSenderState", line: str) -> None:
+    def _handle_status(self, state: "_StreamSenderState", line: StatusLine) -> None:
         # Symmetric: status-after-text flushes text first.
         self._flush_text(state)
-        # Status collapsing ("(N times)") does NOT span text boundaries —
-        # _handle_text flushes held_status, so identical status lines
-        # bookending a text reply show twice (correct: the text in between
-        # makes them feel like distinct events).
-        if line == state.held_status:
-            state.held_count += 1
-        else:
-            if state.held_status is not None:
-                state.status_batch.append(
-                    _format_repeated_status(state.held_status, state.held_count)
-                )
-            state.held_status = line
-            state.held_count = 1
+        _hold_status(state, line)
         if state.status_deadline is None:
             state.status_deadline = time.time() + self._status_window
 
@@ -383,12 +371,7 @@ class StreamSender:
         self._emit_text(buf)
 
     def _flush_status(self, state: "_StreamSenderState") -> None:
-        if state.held_status is not None:
-            state.status_batch.append(
-                _format_repeated_status(state.held_status, state.held_count)
-            )
-            state.held_status = None
-            state.held_count = 0
+        _release_held_status(state)
         if not state.status_batch:
             state.status_deadline = None
             return
@@ -414,16 +397,7 @@ class StreamSender:
                     state.text_buf.append(content or "")
                 elif entry_type == _ENTRY_STATUS:
                     self._flush_text(state)
-                    line = content or ""
-                    if line == state.held_status:
-                        state.held_count += 1
-                    else:
-                        if state.held_status is not None:
-                            state.status_batch.append(
-                                _format_repeated_status(state.held_status, state.held_count)
-                            )
-                        state.held_status = line
-                        state.held_count = 1
+                    _hold_status(state, content)
                 elif entry_type == _ENTRY_FLUSH:
                     self._flush_status(state)
                     self._flush_text(state)
@@ -437,6 +411,32 @@ class StreamSender:
             pass
         self._flush_status(state)
         self._flush_text(state)
+
+
+def _hold_status(state: "_StreamSenderState", line: StatusLine) -> None:
+    """Collapse ``line`` into the held entry when identical, else push the held one.
+
+    Collapsing never spans a text boundary: ``_handle_text`` flushes the held
+    entry, so identical lines bookending a text reply show twice (the text in
+    between makes them distinct events).
+    """
+    if state.held_status is not None and line.same_content(state.held_status):
+        state.held_count += 1
+        return
+    _release_held_status(state)
+    state.held_status = line
+    state.held_count = 1
+
+
+def _release_held_status(state: "_StreamSenderState") -> None:
+    """Move the held entry, stamped with its repeat count, into the batch."""
+    if state.held_status is None:
+        return
+    state.status_batch.append(
+        dataclasses.replace(state.held_status, repeat_count=state.held_count)
+    )
+    state.held_status = None
+    state.held_count = 0
 
 
 class _StreamSenderState:
@@ -458,7 +458,7 @@ class _StreamSenderState:
     def __init__(self) -> None:
         self.text_buf: List[str] = []
         self.text_deadline: Optional[float] = None
-        self.status_batch: List[str] = []
-        self.held_status: Optional[str] = None
+        self.status_batch: List[StatusLine] = []
+        self.held_status: Optional[StatusLine] = None
         self.held_count: int = 0
         self.status_deadline: Optional[float] = None

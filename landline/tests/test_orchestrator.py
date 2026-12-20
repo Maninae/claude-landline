@@ -371,7 +371,7 @@ class TestProcessUpdateBatch:
         mocks["run_claude"].assert_called_once()
         kwargs = mocks["run_claude"].call_args.kwargs
         assert "hello Claude" in kwargs["message"]
-        assert kwargs["chat_id"] == FAKE_CHAT_ID
+        assert kwargs["sink"].conversation_id == FAKE_CHAT_ID
         assert daemon.state["last_update_id"] == 9
 
     def test_inject_prefix_prepended_before_text(self):
@@ -2474,9 +2474,9 @@ class TestReactionAcksPerBatchState:
              patch("landline.runtime.batch_classifier.reactions.set_reaction_async"):
             daemon._process_update_batch(updates)
         mock_send.assert_called_once()
-        ack_ids = mock_send.call_args.kwargs["ack_message_ids"]
+        ack_ids = mock_send.call_args.kwargs["ack_refs"]
         # message_id = update_id * 10 in make_telegram_update.
-        assert ack_ids == [7000, 7010, 7020]
+        assert ack_ids == ["7000", "7010", "7020"]
 
     def test_full_batch_fires_ack_and_done_on_success(self):
         """End-to-end: three text messages → 3 × 👀 at classify + one 👌
@@ -2593,12 +2593,12 @@ class TestAckPartitioningAcrossMediaTypes:
 
         # Two dispatches: photo, then text.
         assert mock_send.call_count == 2
-        photo_ack = mock_send.call_args_list[0].kwargs["ack_message_ids"]
-        text_ack = mock_send.call_args_list[1].kwargs["ack_message_ids"]
-        assert photo_ack == [1010], (
+        photo_ack = mock_send.call_args_list[0].kwargs["ack_refs"]
+        text_ack = mock_send.call_args_list[1].kwargs["ack_refs"]
+        assert photo_ack == ["1010"], (
             "photo dispatch must ack ONLY the photo mid, not the text mid"
         )
-        assert text_ack == [1020], (
+        assert text_ack == ["1020"], (
             "text dispatch must ack ONLY the text mid, not the photo mid"
         )
 
@@ -2645,8 +2645,8 @@ class TestAckPartitioningAcrossMediaTypes:
             daemon._process_update_batch(docs)
 
         assert mock_send.call_count == 3
-        acks = [c.kwargs["ack_message_ids"] for c in mock_send.call_args_list]
-        assert acks == [[2010], [2020], [2030]], (
+        acks = [c.kwargs["ack_refs"] for c in mock_send.call_args_list]
+        assert acks == [["2010"], ["2020"], ["2030"]], (
             "each doc dispatch must ack ONLY its own mid — no "
             "cross-pollination across the batch"
         )
@@ -2699,7 +2699,7 @@ class TestAckPartitioningAcrossMediaTypes:
         # Voice never dispatched (early return on transcribe failure).
         # Only text dispatch fires, acking ONLY the text mid.
         assert mock_send.call_count == 1
-        assert mock_send.call_args_list[0].kwargs["ack_message_ids"] == [3020], (
+        assert mock_send.call_args_list[0].kwargs["ack_refs"] == ["3020"], (
             "failed-voice mid must NOT leak into the text dispatch's ack list"
         )
 

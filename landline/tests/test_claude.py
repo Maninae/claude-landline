@@ -21,6 +21,8 @@ from landline.claude import (
     ClaudeStreamShutdownHook,
     PersistentClaude,
 )
+from landline.tests.sink_helpers import make_telegram_sink, raw_status
+from landline.transport.telegram.sink import render_status_line
 
 
 @pytest.fixture(autouse=True)
@@ -130,9 +132,7 @@ def _make_sender(text_window: float = 0.05, status_window: float = 0.05,
                  recorder=None) -> StreamSender:
     rec = recorder or _Recorder()
     sender = StreamSender(
-        "token", "123",
-        text_send_fn=rec.text,
-        status_send_fn=rec.status,
+        make_telegram_sink("token", "123", send_response=rec.text, send_html=rec.status),
         text_window=text_window,
         status_window=status_window,
     )
@@ -311,21 +311,21 @@ class TestSenderRegistry:
 
     def test_same_sender_returned_across_turns(self):
         text_fn, status_fn = self._make_fns()
-        s1 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
-        s2 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s1 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
+        s2 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         assert s1 is s2, "sender must be long-lived, not recreated per turn"
 
     def test_distinct_senders_per_chat(self):
         text_fn, status_fn = self._make_fns()
-        a = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
-        b = _get_or_create_sender("chatB", "tok", text_fn, status_fn)
+        a = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
+        b = _get_or_create_sender(make_telegram_sink("tok", "chatB", text_fn, status_fn))
         assert a is not b
 
     def test_recreates_after_close(self):
         text_fn, status_fn = self._make_fns()
-        s1 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s1 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         s1.close(timeout=2.0)
-        s2 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s2 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         assert s2 is not s1
         assert not s2.is_closed
 
@@ -333,11 +333,11 @@ class TestSenderRegistry:
         """A long-lived sender whose worker thread died must be replaced —
         otherwise it would silently swallow every future bubble."""
         text_fn, status_fn = self._make_fns()
-        s1 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s1 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         # Simulate a dead worker without going through close().
         s1._thread.join(timeout=0)  # no-op; thread is alive
         with patch.object(type(s1), "worker_alive", property(lambda self: False)):
-            s2 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+            s2 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         assert s2 is not s1
         s1.close(timeout=2.0)
 
@@ -346,14 +346,14 @@ class TestSenderRegistry:
         with entries still queued, the count must be logged so silent loss is
         observable in the logs (not buried in a silent swap)."""
         text_fn, status_fn = self._make_fns()
-        s1 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s1 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         # Stuff some entries directly onto the queue so qsize > 0 at replace.
         s1.q.put((claude_mod._ENTRY_TEXT, "bubble-1"))
         s1.q.put((claude_mod._ENTRY_TEXT, "bubble-2"))
-        s1.q.put((claude_mod._ENTRY_STATUS, "tool"))
+        s1.q.put((claude_mod._ENTRY_STATUS, raw_status("tool")))
         with patch.object(type(s1), "worker_alive", property(lambda self: False)), \
              patch("landline.claude.log") as mock_log:
-            s2 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+            s2 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         assert s2 is not s1
         # The replacement was logged with the drop count.
         log_lines = [c.args[0] for c in mock_log.call_args_list]
@@ -367,12 +367,12 @@ class TestSenderRegistry:
         """If the dead worker's queue was empty, the log should NOT claim
         entries were dropped — the simpler 'recreating' line is used."""
         text_fn, status_fn = self._make_fns()
-        s1 = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s1 = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         # Queue is empty (a freshly-created sender hasn't seen any traffic).
         assert s1.q.qsize() == 0
         with patch.object(type(s1), "worker_alive", property(lambda self: False)), \
              patch("landline.claude.log") as mock_log:
-            _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+            _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         log_lines = [c.args[0] for c in mock_log.call_args_list]
         assert any("recreating" in line for line in log_lines)
         assert not any("dropping" in line for line in log_lines), (
@@ -384,7 +384,7 @@ class TestSenderRegistry:
         """flush() is a boundary marker, not a teardown — the worker stays
         alive and usable for the next turn."""
         text_fn, status_fn = self._make_fns()
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         s.text("turn 1")
         s.flush()
         time.sleep(0.05)
@@ -410,9 +410,9 @@ class TestSenderRegistry:
             with lock:
                 order.append(("status", body))
 
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         # Turn 1: status then text, flush boundary, Turn 2: text.
-        s.status("s1")
+        s.status(raw_status("s1"))
         s.text("t1")
         s.flush()
         s.text("t2")
@@ -423,8 +423,8 @@ class TestSenderRegistry:
 
     def test_close_all_senders_drains_and_clears(self):
         text_fn, status_fn = self._make_fns()
-        _get_or_create_sender("chatA", "tok", text_fn, status_fn)
-        _get_or_create_sender("chatB", "tok", text_fn, status_fn)
+        _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
+        _get_or_create_sender(make_telegram_sink("tok", "chatB", text_fn, status_fn))
         _close_all_senders(timeout=2.0)
         with claude_mod._senders_lock:
             assert claude_mod._senders == {}
@@ -436,32 +436,32 @@ class TestTryEnqueueChatNotice:
 
     def test_routes_html_through_live_sender(self):
         text_fn, status_fn = self._fns()
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
-        assert try_enqueue_chat_notice("chatA", html="<i>(Paused.)</i>") is True
+        s = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
+        assert try_enqueue_chat_notice(make_telegram_sink("tok", "chatA"), notice="(Paused.)") is True
         s.close(timeout=2.0)
-        # HTML notice goes out via the status transport (pre-built HTML).
+        # The notice goes out via the status transport, rendered italic.
         bodies = [c.args[2] for c in status_fn.call_args_list]
-        assert any("(Paused.)" in b for b in bodies)
+        assert "<i>(Paused.)</i>" in bodies
         text_fn.assert_not_called()
 
     def test_routes_text_through_live_sender(self):
         text_fn, status_fn = self._fns()
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
-        assert try_enqueue_chat_notice("chatA", text="heads up") is True
+        s = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
+        assert try_enqueue_chat_notice(make_telegram_sink("tok", "chatA"), text="heads up") is True
         s.close(timeout=2.0)
         bodies = [c.args[2] for c in text_fn.call_args_list]
         assert any("heads up" in b for b in bodies)
 
     def test_returns_false_when_no_sender(self):
         """No live sender (e.g. silent mode) => caller must fall back."""
-        assert try_enqueue_chat_notice("ghost-chat", html="<i>x</i>") is False
-        assert try_enqueue_chat_notice("ghost-chat", text="y") is False
+        assert try_enqueue_chat_notice(make_telegram_sink("tok", "ghost-chat"), notice="x") is False
+        assert try_enqueue_chat_notice(make_telegram_sink("tok", "ghost-chat"), text="y") is False
 
     def test_returns_false_when_sender_closed(self):
         text_fn, status_fn = self._fns()
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        s = _get_or_create_sender(make_telegram_sink("tok", "chatA", text_fn, status_fn))
         s.close(timeout=2.0)
-        assert try_enqueue_chat_notice("chatA", text="y") is False
+        assert try_enqueue_chat_notice(make_telegram_sink("tok", "chatA"), text="y") is False
 
     def test_notice_ordered_after_turn_bubbles(self):
         """A notice routed through the queue lands AFTER the turn's bubbles."""
@@ -472,11 +472,11 @@ class TestTryEnqueueChatNotice:
             with lock:
                 order.append(body)
 
-        s = _get_or_create_sender("chatA", "tok", MagicMock(), status_fn)
-        s.status("bubble-1")
-        s.status("bubble-2")
+        s = _get_or_create_sender(make_telegram_sink("tok", "chatA", MagicMock(), status_fn))
+        s.status(raw_status("bubble-1"))
+        s.status(raw_status("bubble-2"))
         s.flush()
-        try_enqueue_chat_notice("chatA", html="(Paused.)")
+        try_enqueue_chat_notice(make_telegram_sink("tok", "chatA"), notice="(Paused.)")
         s.close(timeout=3.0)
         joined = " | ".join(order)
         assert joined.index("bubble-1") < joined.index("(Paused.)")
@@ -484,15 +484,15 @@ class TestTryEnqueueChatNotice:
 
     def test_rejects_both_or_neither(self):
         with pytest.raises(ValueError):
-            try_enqueue_chat_notice("chatA")
+            try_enqueue_chat_notice(make_telegram_sink("tok", "chatA"))
         with pytest.raises(ValueError):
-            try_enqueue_chat_notice("chatA", html="x", text="y")
+            try_enqueue_chat_notice(make_telegram_sink("tok", "chatA"), notice="x", text="y")
 
 
 class TestTryEnqueueOrSend:
-    """E5 — ``try_enqueue_or_send`` collapses the queue-then-fallback dance
-    into one helper. If a live sender exists, it routes through the queue;
-    otherwise it calls ``direct_fn(body)``."""
+    """``try_enqueue_or_send`` collapses the queue-then-fallback dance into
+    one helper. If a live sender exists, it routes through the queue;
+    otherwise it sends directly via ``sink.send_notice`` / ``sink.send_text``."""
 
     def _fns(self):
         return (MagicMock(), MagicMock())
@@ -500,50 +500,56 @@ class TestTryEnqueueOrSend:
     def test_uses_queue_when_live_sender_exists(self):
         from landline.claude.registry import try_enqueue_or_send
         text_fn, status_fn = self._fns()
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
-        direct = MagicMock()
-        try_enqueue_or_send("chatA", html="<i>x</i>", direct_fn=direct)
+        sink = make_telegram_sink("tok", "chatA", text_fn, status_fn)
+        s = _get_or_create_sender(sink)
+        direct_sink = make_telegram_sink("tok", "chatA")
+        try_enqueue_or_send(direct_sink, notice="x")
         s.close(timeout=2.0)
-        # HTML body went out via the status transport (pre-built HTML).
+        # The notice went out via the live sender's status transport, rendered italic.
         bodies = [c.args[2] for c in status_fn.call_args_list]
         assert any("<i>x</i>" in b for b in bodies)
-        direct.assert_not_called()
+        direct_sink._send_html.assert_not_called()
+        direct_sink._send_response.assert_not_called()
 
-    def test_falls_back_to_direct_fn_when_no_sender(self):
+    def test_falls_back_to_send_text_when_no_sender(self):
         from landline.claude.registry import try_enqueue_or_send
-        direct = MagicMock()
-        try_enqueue_or_send("ghost-chat", text="y", direct_fn=direct)
-        direct.assert_called_once_with("y")
+        sink = make_telegram_sink("tok", "ghost-chat")
+        try_enqueue_or_send(sink, text="y")
+        sink._send_response.assert_called_once_with("tok", "ghost-chat", "y")
+        sink._send_html.assert_not_called()
 
     def test_falls_back_when_sender_closed(self):
         from landline.claude.registry import try_enqueue_or_send
         text_fn, status_fn = self._fns()
-        s = _get_or_create_sender("chatA", "tok", text_fn, status_fn)
+        sink = make_telegram_sink("tok", "chatA", text_fn, status_fn)
+        s = _get_or_create_sender(sink)
         s.close(timeout=2.0)
-        direct = MagicMock()
-        try_enqueue_or_send("chatA", text="z", direct_fn=direct)
-        direct.assert_called_once_with("z")
+        text_fn.reset_mock()
+        try_enqueue_or_send(sink, text="z")
+        text_fn.assert_called_once_with("tok", "chatA", "z")
 
     def test_rejects_both_or_neither_via_validation(self):
         from landline.claude.registry import try_enqueue_or_send
-        direct = MagicMock()
+        sink = make_telegram_sink("tok", "chatA")
         with pytest.raises(ValueError):
-            try_enqueue_or_send("chatA", direct_fn=direct)
+            try_enqueue_or_send(sink)
         with pytest.raises(ValueError):
-            try_enqueue_or_send("chatA", html="x", text="y", direct_fn=direct)
-        direct.assert_not_called()
+            try_enqueue_or_send(sink, notice="x", text="y")
+        sink._send_response.assert_not_called()
+        sink._send_html.assert_not_called()
 
-    def test_direct_fn_receives_html_body_unchanged(self):
+    def test_direct_notice_sent_as_italic_html(self):
         from landline.claude.registry import try_enqueue_or_send
-        direct = MagicMock()
-        try_enqueue_or_send("ghost-chat", html="<i>(Paused.)</i>", direct_fn=direct)
-        direct.assert_called_once_with("<i>(Paused.)</i>")
+        sink = make_telegram_sink("tok", "ghost-chat")
+        try_enqueue_or_send(sink, notice="(Paused.)")
+        sink._send_html.assert_called_once_with("tok", "ghost-chat", "<i>(Paused.)</i>")
+        sink._send_response.assert_not_called()
 
-    def test_direct_fn_receives_text_body_unchanged(self):
+    def test_direct_text_body_unchanged(self):
         from landline.claude.registry import try_enqueue_or_send
-        direct = MagicMock()
-        try_enqueue_or_send("ghost-chat", text="heads up", direct_fn=direct)
-        direct.assert_called_once_with("heads up")
+        sink = make_telegram_sink("tok", "ghost-chat")
+        try_enqueue_or_send(sink, text="heads up")
+        sink._send_response.assert_called_once_with("tok", "ghost-chat", "heads up")
 
 
 class TestStreamingEmptyResponseUsesTryEnqueueOrSend:
@@ -572,16 +578,15 @@ class TestStreamingEmptyResponseUsesTryEnqueueOrSend:
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()), \
              patch("landline.claude.try_enqueue_or_send", helper_mock):
             run_claude_streaming(
-                token="tok", chat_id="chatX", message="hi",
+                sink=make_telegram_sink("tok", "chatX"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
         # Exit-code branch fires with "Claude returned no response".
         assert helper_mock.call_count == 1
         call_kwargs = helper_mock.call_args.kwargs
         assert call_kwargs.get("text") is not None
         assert "no response" in str(call_kwargs.get("text"))
-        assert callable(call_kwargs.get("direct_fn"))
+        assert helper_mock.call_args.args[0].conversation_id == "chatX"
 
     def test_empty_response_clean_exit_routes_through_try_enqueue_or_send(self):
         """Clean exit (0) with no content triggers the empty-response branch."""
@@ -591,14 +596,13 @@ class TestStreamingEmptyResponseUsesTryEnqueueOrSend:
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()), \
              patch("landline.claude.try_enqueue_or_send", helper_mock):
             run_claude_streaming(
-                token="tok", chat_id="chatX", message="hi",
+                sink=make_telegram_sink("tok", "chatX"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
         assert helper_mock.call_count == 1
         call_kwargs = helper_mock.call_args.kwargs
         assert call_kwargs.get("text") == "(Empty response from Claude.)"
-        assert callable(call_kwargs.get("direct_fn"))
+        assert helper_mock.call_args.args[0].conversation_id == "chatX"
 
 
 class TestWorkerResilience:
@@ -613,7 +617,7 @@ class TestWorkerResilience:
                 raise RuntimeError("transport blew up")
             sent.append(body)
 
-        s = StreamSender("tok", "chatA", flaky_text, MagicMock())
+        s = StreamSender(make_telegram_sink("tok", "chatA", flaky_text, MagicMock()))
         s.text("boom")          # raises inside emit (caught by _emit_text) ...
         s.flush()               # force it out alone (no coalescing with "after")
         time.sleep(0.05)
@@ -631,7 +635,7 @@ class TestWorkerResilience:
         def status_fn(token, chat_id, body):
             sent.append(body)
 
-        s = StreamSender("tok", "chatA", MagicMock(), status_fn)
+        s = StreamSender(make_telegram_sink("tok", "chatA", MagicMock(), status_fn))
         # Poison _handle_status (called DIRECTLY by the worker loop) so the first
         # status entry raises inside _run — not inside the already-guarded
         # _emit_*. The worker must log-and-continue, surviving for the next entry.
@@ -644,9 +648,9 @@ class TestWorkerResilience:
             return real_handle_status(state, line)
 
         s._handle_status = poisoned
-        s.status("first")   # poisoned -> raises inside the worker loop, caught
+        s.status(raw_status("first"))   # poisoned -> raises inside the worker loop, caught
         time.sleep(0.05)
-        s.status("second")  # worker survived; this one gets through
+        s.status(raw_status("second"))  # worker survived; this one gets through
         s.close(timeout=2.0)
         assert "second" in sent
         assert "first" not in sent  # poisoned entry dropped, not retried
@@ -684,9 +688,8 @@ class TestRunClaudeStreamingLifecycle:
         with patch("landline.claude._get_persistent_claude", return_value=fake_pc), \
              patch("landline.claude._get_or_create_sender", return_value=mock_sender):
             run_claude_streaming(
-                token="tok", chat_id="chatA", message="hi",
+                sink=make_telegram_sink("tok", "chatA"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
 
         mock_sender.flush.assert_called()      # turn boundary marked ...
@@ -704,12 +707,11 @@ class TestRunClaudeStreamingLifecycle:
              patch("landline.transport.telegram.send_response"), \
              patch("landline.transport.telegram.send_html"):
             run_claude_streaming(
-                token="tok", chat_id="chatLive", message="hi",
+                sink=make_telegram_sink("tok", "chatLive"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
             with claude_mod._senders_lock:
-                sender = claude_mod._senders.get("chatLive")
+                sender = claude_mod._senders.get("telegram:chatLive")
             assert sender is not None
             assert not sender.is_closed   # flush(), not close()
             assert sender.worker_alive
@@ -767,10 +769,8 @@ class TestRunClaudeStreamingLifecycle:
                  patch("landline.claude._get_or_create_sender",
                        return_value=mock_sender):
                 result = run_claude_streaming(
-                    token="tok", chat_id="chatA", message="hi",
+                    sink=make_telegram_sink("tok", "chatA"), message="hi",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(),
-                    send_typing_fn=MagicMock(),
                 )
         finally:
             proc.stdout.close()
@@ -990,6 +990,14 @@ class TestShortenPath:
 
 
 class TestFormatToolStatus:
+    """Assertions run on the Telegram rendering of each StatusLine, which must
+    match the HTML the formatter produced before it returned structured lines."""
+
+    @staticmethod
+    def _render(block):
+        line = _format_tool_status(block)
+        return None if line is None else render_status_line(line)
+
     def _ws(self, tail: str) -> str:
         """Build an absolute path under the current test WORKSPACE. Keeps
         every fixture host-agnostic and consistent with the tool_status
@@ -1004,7 +1012,7 @@ class TestFormatToolStatus:
         emoji-decorated branches remain."""
         cmd = self._ws("bin/my-tool arg1 arg2")
         block = {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert result is not None
         assert "language-Shell" in result
         assert "my-tool arg1 arg2" in result
@@ -1014,93 +1022,108 @@ class TestFormatToolStatus:
 
     def test_bash_generic(self):
         block = {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-Shell" in result
         assert "git status" in result
 
     def test_bash_long_command_truncated(self):
         long_cmd = "python3 " + "x" * 200
         block = {"type": "tool_use", "name": "Bash", "input": {"command": long_cmd}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "…" in result
         assert result.endswith("</code></pre>")
 
     def test_bash_empty_command(self):
         block = {"type": "tool_use", "name": "Bash", "input": {"command": ""}}
-        assert _format_tool_status(block) is None
+        assert self._render(block) is None
 
     def test_read_skill(self):
         block = {"type": "tool_use", "name": "Read",
                  "input": {"file_path": self._ws("skills/some-skill/SKILL.md")}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-📖 Skill" in result
         assert "some-skill" in result
 
     def test_read_memory(self):
         block = {"type": "tool_use", "name": "Read",
                  "input": {"file_path": self._ws("memory/daily/2026-06-05.md")}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-📂 Read" in result
         assert "memory/daily/2026-06-05.md" in result
 
     def test_read_image(self):
         block = {"type": "tool_use", "name": "Read",
                  "input": {"file_path": self._ws("cache/telegram_images/photo.jpg")}}
-        assert _format_tool_status(block) == "🖼 Reading image"
+        assert self._render(block) == "🖼 Reading image"
 
     def test_read_other_file_suppressed(self):
         block = {"type": "tool_use", "name": "Read",
                  "input": {"file_path": self._ws("landline/claude.py")}}
-        assert _format_tool_status(block) is None
+        assert self._render(block) is None
 
     def test_agent(self):
         block = {"type": "tool_use", "name": "Agent",
                  "input": {"description": "Research background reading", "prompt": "..."}}
-        assert _format_tool_status(block) == '🔀 Subagent: "Research background reading"'
+        assert self._render(block) == '🔀 Subagent: "Research background reading"'
 
     def test_agent_no_description(self):
         block = {"type": "tool_use", "name": "Agent", "input": {"prompt": "do stuff"}}
-        assert _format_tool_status(block) == "🔀 Subagent launched"
+        assert self._render(block) == "🔀 Subagent launched"
 
     def test_skill(self):
         block = {"type": "tool_use", "name": "Skill", "input": {"skill": "last30days"}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-⚡ Skill" in result
         assert "/last30days" in result
 
     def test_edit(self):
         block = {"type": "tool_use", "name": "Edit",
                  "input": {"file_path": self._ws("memory/people/example.md")}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-✏️ Edit" in result
         assert "memory/people/example.md" in result
 
     def test_write(self):
         block = {"type": "tool_use", "name": "Write",
                  "input": {"file_path": self._ws("memory/people/example.md")}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-📝 Write" in result
         assert "memory/people/example.md" in result
 
     def test_web_search(self):
         block = {"type": "tool_use", "name": "WebSearch",
                  "input": {"query": "baby milestones 0-3 months"}}
-        result = _format_tool_status(block)
+        result = self._render(block)
         assert "language-🌐 Search" in result
         assert "baby milestones 0-3 months" in result
 
     def test_web_fetch(self):
         block = {"type": "tool_use", "name": "WebFetch",
                  "input": {"url": "https://www.mayoclinic.org/infant-development"}}
-        assert _format_tool_status(block) == "🌐 www.mayoclinic.org"
+        assert self._render(block) == "🌐 www.mayoclinic.org"
+
+    def test_returns_structured_tool_lines(self):
+        from landline.transport.base import StatusKind, StatusLine
+        bash = _format_tool_status(
+            {"type": "tool_use", "name": "Bash", "input": {"command": "git status"}})
+        assert bash == StatusLine(StatusKind.TOOL, label="Shell", code="git status")
+        image = _format_tool_status(
+            {"type": "tool_use", "name": "Read",
+             "input": {"file_path": self._ws("cache/x.png")}})
+        assert image == StatusLine(StatusKind.TOOL, label="🖼 Reading image")
+
+    def test_bash_command_html_escaped_in_render(self):
+        block = {"type": "tool_use", "name": "Bash", "input": {"command": "a < b && c"}}
+        assert self._render(block) == (
+            '<pre><code class="language-Shell">a &lt; b &amp;&amp; c</code></pre>')
 
     def test_unknown_tool_suppressed(self):
         block = {"type": "tool_use", "name": "SomeRandomTool", "input": {}}
-        assert _format_tool_status(block) is None
+        assert self._render(block) is None
 
     def test_no_input_dict(self):
         block = {"type": "tool_use", "name": "Bash", "input": None}
-        assert _format_tool_status(block) is None
+        assert self._render(block) is None
 
 
 class TestStreamSenderStatus:
@@ -1108,8 +1131,8 @@ class TestStreamSenderStatus:
 
     def test_batches_rapid_lines(self):
         sender = _make_sender(status_window=0.1)
-        sender.status("line1")
-        sender.status("line2")
+        sender.status(raw_status("line1"))
+        sender.status(raw_status("line2"))
         time.sleep(0.6)
         sender.close()
         all_text = "\n".join(sender._recorder.texts_of("status"))
@@ -1119,7 +1142,7 @@ class TestStreamSenderStatus:
     def test_collapses_consecutive_identical(self):
         sender = _make_sender(status_window=0.1)
         for _ in range(4):
-            sender.status("edit file.py")
+            sender.status(raw_status("edit file.py"))
         time.sleep(0.6)
         sender.close()
         all_text = "\n".join(sender._recorder.texts_of("status"))
@@ -1128,10 +1151,10 @@ class TestStreamSenderStatus:
 
     def test_collapses_with_different_between(self):
         sender = _make_sender(status_window=0.1)
-        sender.status("edit a.py")
-        sender.status("edit a.py")
-        sender.status("bash cmd")
-        sender.status("edit b.py")
+        sender.status(raw_status("edit a.py"))
+        sender.status(raw_status("edit a.py"))
+        sender.status(raw_status("bash cmd"))
+        sender.status(raw_status("edit b.py"))
         time.sleep(0.6)
         sender.close()
         all_text = "\n".join(sender._recorder.texts_of("status"))
@@ -1141,16 +1164,17 @@ class TestStreamSenderStatus:
 
     def test_separate_batches_when_idle_between(self):
         sender = _make_sender(status_window=0.05)
-        sender.status("line1")
+        sender.status(raw_status("line1"))
         time.sleep(0.2)
-        sender.status("line2")
+        sender.status(raw_status("line2"))
         time.sleep(0.2)
         sender.close()
         assert len(sender._recorder.texts_of("status")) == 2
 
     def test_empty_status_ignored(self):
         sender = _make_sender(status_window=0.05)
-        sender.status("")
+        sender.status(None)
+        sender.notice("")
         time.sleep(0.15)
         sender.close()
         assert sender._recorder.calls == []
@@ -1159,11 +1183,11 @@ class TestStreamSenderStatus:
         rec = _Recorder()
         rec.status_raise = RuntimeError("network error")
         sender = _make_sender(status_window=0.05, recorder=rec)
-        sender.status("will fail")
+        sender.status(raw_status("will fail"))
         time.sleep(0.15)
         # Subsequent statuses still attempted after the failure.
         rec.status_raise = None
-        sender.status("recovered")
+        sender.status(raw_status("recovered"))
         time.sleep(0.15)
         sender.close()
         assert "recovered" in rec.joined("status")
@@ -1175,7 +1199,7 @@ class TestStreamSenderOrdering:
     def test_status_before_text_flushes_status_first(self):
         """STATUS then TEXT: the status batch must hit Telegram before text."""
         sender = _make_sender(text_window=0.5, status_window=0.5)
-        sender.status("running tool")
+        sender.status(raw_status("running tool"))
         sender.text("Done — here's the answer.")
         time.sleep(1.0)
         sender.close()
@@ -1189,7 +1213,7 @@ class TestStreamSenderOrdering:
         """TEXT then STATUS (e.g. partial reply then next tool call) keeps order."""
         sender = _make_sender(text_window=0.5, status_window=0.5)
         sender.text("Looking that up...")
-        sender.status("running tool")
+        sender.status(raw_status("running tool"))
         time.sleep(1.0)
         sender.close()
         kinds = sender._recorder.kinds()
@@ -1198,9 +1222,9 @@ class TestStreamSenderOrdering:
     def test_interleaved_status_text_status_text(self):
         """Alternating types: each transition forces a flush of the previous."""
         sender = _make_sender(text_window=0.5, status_window=0.5)
-        sender.status("tool A")
+        sender.status(raw_status("tool A"))
         sender.text("intermediate text")
-        sender.status("tool B")
+        sender.status(raw_status("tool B"))
         sender.text("final text")
         time.sleep(1.0)
         sender.close()
@@ -1215,7 +1239,7 @@ class TestStreamSenderOrdering:
         """A TEXT arriving immediately after STATUS must NOT wait for the
         status window — the transition forces a flush right away."""
         sender = _make_sender(text_window=1.0, status_window=1.0)
-        sender.status("tool start")
+        sender.status(raw_status("tool start"))
         # Send text well before either window would expire.
         time.sleep(0.05)
         sender.text("response")
@@ -1241,7 +1265,7 @@ class TestStreamSenderCloseRace:
     def test_close_immediately_after_status_drains_held(self):
         """The last held status (waiting to see if it repeats) must not be lost."""
         sender = _make_sender(status_window=0.5)
-        sender.status("only status")
+        sender.status(raw_status("only status"))
         sender.close()
         status_msgs = sender._recorder.texts_of("status")
         assert status_msgs == ["only status"]
@@ -1256,9 +1280,9 @@ class TestStreamSenderCloseRace:
 
     def test_close_drains_mixed_pending_entries_in_order(self):
         sender = _make_sender(text_window=0.5, status_window=0.5)
-        sender.status("s1")
+        sender.status(raw_status("s1"))
         sender.text("t1")
-        sender.status("s2")
+        sender.status(raw_status("s2"))
         sender.close()
         kinds = sender._recorder.kinds()
         # Both kinds present, in the order they were enqueued.
@@ -1282,7 +1306,7 @@ class TestStreamSenderCloseRace:
         sender = _make_sender(status_window=0.05)
         sender.close()
         pre = list(sender._recorder.calls)
-        sender.status("after close")
+        sender.status(raw_status("after close"))
         assert sender._recorder.calls == pre
 
     def test_drain_remaining_preserves_flush_boundary(self):
@@ -1309,7 +1333,7 @@ class TestStreamSenderCloseRace:
         """STATUS then TEXT during post-close drain must emit status first."""
         sender = _make_sender(text_window=10.0, status_window=10.0)
         sender._closed = True
-        sender.q.put(("status", "tool"))
+        sender.q.put(("status", raw_status("tool")))
         sender.q.put(("text", "reply"))
         sender._drain_remaining()
         kinds = sender._recorder.kinds()
@@ -1334,9 +1358,7 @@ class TestStreamSenderCloseRace:
             transport_calls.append(("status", text))
 
         sender = StreamSender(
-            "token", "123",
-            text_send_fn=blocking_text,
-            status_send_fn=status_noop,
+            make_telegram_sink("token", "123", blocking_text, status_noop),
             text_window=0.01,
             status_window=0.01,
         )
@@ -1448,9 +1470,7 @@ class TestStreamSenderEmitFailureTracking:
             calls.append(("status", text))
 
         sender = StreamSender(
-            "token", "123",
-            text_send_fn=text_fn,
-            status_send_fn=status_fn,
+            make_telegram_sink("token", "123", text_fn, status_fn),
             text_window=text_window,
             status_window=status_window,
         )
@@ -1548,14 +1568,12 @@ class TestStreamSenderEmitFailureTracking:
 
         with patch("landline.runtime.notifications.send_health_alert") as mock_alert:
             sender = StreamSender(
-                "token", "123",
-                text_send_fn=text_fn,
-                status_send_fn=status_fn,
+                make_telegram_sink("token", "123", text_fn, status_fn),
                 text_window=0.05,
                 status_window=0.05,
             )
             for i in range(threshold):
-                sender.status("tool-%d" % i)
+                sender.status(raw_status("tool-%d" % i))
                 sender.flush()
             sender.close(timeout=5.0)
         # Fallback dispatched via the async iMessage transport.
@@ -1565,10 +1583,9 @@ class TestStreamSenderEmitFailureTracking:
         """Regression: the failing text transport must NOT be used for the
         fallback notice.
 
-        The pre-fix code called ``self._text_send_fn`` a 4th time to deliver
-        the "some messages failed to deliver" alert — through the same
-        callable that had just failed 3 times in a row, so the alert
-        reliably never landed. The fix routes it to
+        Sending the "some messages failed to deliver" alert through the
+        same text path that just failed 3 times in a row would never land,
+        so it routes to
         ``landline.runtime.notifications.send_health_alert`` (async iMessage), which
         is independent of the Telegram transport.
         """
@@ -1585,9 +1602,7 @@ class TestStreamSenderEmitFailureTracking:
         chat_id = "chat-m7-regress"
         with patch("landline.runtime.notifications.send_health_alert") as mock_alert:
             sender = StreamSender(
-                "token", chat_id,
-                text_send_fn=text_fn,
-                status_send_fn=status_fn,
+                make_telegram_sink("token", chat_id, text_fn, status_fn),
                 text_window=0.05,
                 status_window=0.05,
             )
@@ -1614,10 +1629,10 @@ class TestStreamSenderEmitFailureTracking:
         assert isinstance(subject, str) and subject, (
             "subject must be a non-empty string; got %r" % (subject,)
         )
-        # (3) text_send_fn was called exactly THRESHOLD times for the
+        # (3) the text path was called exactly THRESHOLD times for the
         #     original payloads — NEVER a 4th time for the fallback body.
         assert len(text_calls) == threshold, (
-            "text_send_fn should have been called %d times (once per "
+            "the text path should have been called %d times (once per "
             "payload) but was called %d times: %r"
             % (threshold, len(text_calls), text_calls)
         )
@@ -1711,9 +1726,8 @@ class TestF1EventWaitResponsiveness:
         with patch("landline.claude._get_persistent_claude", return_value=fake_pc), \
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()):
             _rcs(
-                token="tok", chat_id="chatF1", message="hi",
+                sink=make_telegram_sink("tok", "chatF1"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
         elapsed = time.time() - start
         # Budget: well under the old 500 ms polling interval. Reverting
@@ -1825,9 +1839,8 @@ class TestF1EventWaitResponsiveness:
         with patch("landline.claude._get_persistent_claude", return_value=fake_pc), \
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()):
             _rcs(
-                token="tok", chat_id="chatF1", message="hi",
+                sink=make_telegram_sink("tok", "chatF1"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
                 interrupt_check=interrupt_check,
                 pause_flag=pf,
             )
@@ -1927,13 +1940,10 @@ class TestF1EventWaitResponsiveness:
         pf = PauseFlag()
         state: dict = {}
         d = ClaudeDispatcher(
-            token="tok",
             state=state,
             failure_tracker=ClaudeFailureTracker(),
             shutdown_hook=MagicMock(),
             run_claude_fn=spy_run,
-            send_response_fn=MagicMock(),
-            send_typing_fn=MagicMock(),
             pause_flag=pf,
         )
         with patch("landline.claude.dispatch.save_state"), \
@@ -1941,7 +1951,7 @@ class TestF1EventWaitResponsiveness:
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history",
                    return_value=""):
-            d.send_to_claude("hello", "123")
+            d.send_to_claude("hello", make_telegram_sink("tok", "123"))
 
         assert spy_run.call_count == 1
         kwargs = spy_run.call_args.kwargs
@@ -2041,10 +2051,8 @@ class TestF1OwnedSilenceWatchdog:
                 # Any-event clock cap is 60s (far away); owned-silence cap
                 # is 150ms so the watchdog must fire on owned-silence.
                 result = run_claude_streaming(
-                    token="tok", chat_id="chatOS", message="hi",
+                    sink=make_telegram_sink("tok", "chatOS"), message="hi",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(),
-                    send_typing_fn=MagicMock(),
                 )
         finally:
             proc.stdout.close()
@@ -2112,10 +2120,8 @@ class TestF1OwnedSilenceWatchdog:
                 # If we accidentally reintroduced an absolute ceiling
                 # on turn length, this test would fail.
                 result = run_claude_streaming(
-                    token="tok", chat_id="chatOP", message="hi",
+                    sink=make_telegram_sink("tok", "chatOP"), message="hi",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(),
-                    send_typing_fn=MagicMock(),
                 )
         finally:
             proc.stdout.close()
@@ -2201,10 +2207,8 @@ class TestF2WatchdogSafety:
                        side_effect=_thread_factory):
                 start = time.time()
                 result = run_claude_streaming(
-                    token="tok", chat_id="chatWD", message="hi",
+                    sink=make_telegram_sink("tok", "chatWD"), message="hi",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(),
-                    send_typing_fn=MagicMock(),
                 )
                 elapsed = time.time() - start
         finally:
@@ -2422,7 +2426,7 @@ class TestF23StreamSenderDropAfterClose:
         with patch("landline.claude.sender.log") as mock_log:
             sender.text("first-drop")   # 10 bytes
             sender.text("second-drop")  # 11 bytes, no additional log line
-            sender.status("stat-drop")  # 9 bytes  (status counter)
+            sender.status(raw_status("stat-drop"))  # 9 bytes  (status counter)
         assert sender.dropped_bytes == (21, 9), (
             "counters must include every dropped payload: got %r"
             % (sender.dropped_bytes,)
@@ -2456,7 +2460,7 @@ class TestF23StreamSenderDropAfterClose:
         sender.close(timeout=2.0)
         # Trip the counters post-close.
         sender.text("A")
-        sender.status("B")
+        sender.status(raw_status("B"))
         with patch("landline.claude.sender.log") as mock_log:
             # Second close is idempotent, so build a fresh sender to
             # exercise the tally on the SAME instance.
@@ -2557,9 +2561,8 @@ class TestSilenceWatchdogKillStamps:
                  patch.object(streaming_mod,
                               "CLAUDE_OWNED_SILENCE_TIMEOUT_SECONDS", owned_cap):
                 result = run_claude_streaming(
-                    token="tok", chat_id="chatKill", message="hi",
+                    sink=make_telegram_sink("tok", "chatKill"), message="hi",
                     session_id=None if is_new else "sess-1", is_new=is_new,
-                    send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
                 )
         finally:
             proc.stdout.close()
@@ -2627,9 +2630,8 @@ class TestSilenceWatchdogKillStamps:
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()), \
              patch("landline.claude.try_enqueue_or_send", MagicMock()):
             result = run_claude_streaming(
-                token="tok", chat_id="chatPlain", message="hi",
+                sink=make_telegram_sink("tok", "chatPlain"), message="hi",
                 session_id="sess-1", is_new=False,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
         assert result.killed_by_silence_watchdog is False
         assert result.silence_timeout_seconds is None
@@ -2659,11 +2661,10 @@ class TestStreamingFailureNoticeSentFlag:
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()), \
              patch("landline.claude.try_enqueue_or_send", helper_mock):
             result = run_claude_streaming(
-                token="tok", chat_id="chatFlag", message="hi",
+                sink=make_telegram_sink("tok", "chatFlag"), message="hi",
                 session_id=None if is_new else "sess-1", is_new=is_new,
                 # Mirrors the dispatcher: suppress on existing sessions only.
                 suppress_empty_response_notice=(not is_new),
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
         return result, helper_mock
 
@@ -2862,10 +2863,9 @@ class TestZeroTurnResultThroughStreaming:
              patch("landline.claude._get_or_create_sender", return_value=MagicMock()), \
              patch("landline.claude.try_enqueue_or_send", helper_mock):
             result = run_claude_streaming(
-                token="tok", chat_id="chatZ", message="ping",
+                sink=make_telegram_sink("tok", "chatZ"), message="ping",
                 session_id="sess-1", is_new=False,
                 suppress_empty_response_notice=True,
-                send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
             )
         assert result.final_result == "PONG"
         assert result.result_num_turns == 1
@@ -2907,9 +2907,8 @@ class TestZeroTurnResultThroughStreaming:
                  patch.object(streaming_mod, "CLAUDE_OWNED_SILENCE_TIMEOUT_SECONDS", 60):
                 t0 = time.time()
                 result = run_claude_streaming(
-                    token="tok", chat_id="chatZ2", message="ping",
+                    sink=make_telegram_sink("tok", "chatZ2"), message="ping",
                     session_id="sess-1", is_new=False,
-                    send_response_fn=MagicMock(), send_typing_fn=MagicMock(),
                 )
                 elapsed = time.time() - t0
         finally:
