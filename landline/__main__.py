@@ -12,9 +12,9 @@ import sys
 import time
 import traceback
 
-from landline.telegram import spool as outbound_spool
+from landline.transport.telegram import spool as outbound_spool
 from landline.claude import ClaudeStreamShutdownHook, run_claude_streaming
-from landline.telegram import send_response, send_typing
+from landline.transport.telegram import send_response, send_typing
 from landline.config import AGENT_NAME, FATAL_CRASH_PAUSE_SECONDS, STATE_FILE, WORKSPACE
 from landline.claude.failure_tracker import ClaudeFailureTracker
 from landline.runtime.guard import is_allowed, reject_message

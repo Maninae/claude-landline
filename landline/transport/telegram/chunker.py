@@ -368,7 +368,7 @@ def send_html(token: str, chat_id: str, html: str) -> None:
     degrade for a complex tag open at the only viable cut.
     """
     # Lazy import — transport imports from this module (cycle break).
-    from landline.telegram.transport import _send_with_retry
+    from landline.transport.telegram.transport import _send_with_retry
 
     if not html or not html.strip():
         return

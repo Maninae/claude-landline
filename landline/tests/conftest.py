@@ -167,7 +167,7 @@ def isolate_outbound_spool_dir(tmp_path, monkeypatch):
     """
     spool_dir = tmp_path / "telegram-outbound-spool"
     monkeypatch.setattr("landline.config.SPOOL_DIR", spool_dir)
-    monkeypatch.setattr("landline.telegram.spool.SPOOL_DIR", spool_dir)
+    monkeypatch.setattr("landline.transport.telegram.spool.SPOOL_DIR", spool_dir)
     yield
 
 
@@ -175,7 +175,7 @@ def pytest_configure(config):
     """Register custom markers used by the daemon test suite."""
     config.addinivalue_line(
         "markers",
-        "reactions_network: opt in to landline.telegram.reactions HTTP behaviour "
+        "reactions_network: opt in to landline.transport.telegram.reactions HTTP behaviour "
         "(default autouse fixture disables REACTION_ACKS_ENABLED for the "
         "whole suite to prevent real setMessageReaction POSTs to Telegram)."
     )

@@ -6,7 +6,7 @@
   from ``<WORKSPACE>/landline.json`` via ``_cfg``; see ``_ALLOWED_KEYS``.
 - Worker-loop / thread-internal tunables (e.g.
   ``landline.claude.sender._IDLE_POLL_SECONDS`` / ``_QUEUE_HIGH_WATER``,
-  ``landline.media.cache.*``, ``landline.telegram.chunker.*``) intentionally
+  ``landline.media.cache.*``, ``landline.transport.telegram.chunker.*``) intentionally
   stay local to keep this file scannable — move here only if a deployer
   would tune it from ``landline.json``.
 """

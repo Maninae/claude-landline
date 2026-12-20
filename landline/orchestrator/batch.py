@@ -18,7 +18,7 @@ from landline.config import (
     USER_NAME,
 )
 from landline.runtime.logging import log
-from landline.telegram import reactions
+from landline.transport.telegram import reactions
 
 # Late binding to daemon.py's namespace — see module docstring.
 from landline.orchestrator import daemon as _d

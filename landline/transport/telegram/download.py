@@ -2,7 +2,7 @@
 
 Separates photo/document download (byte-cap streaming, FS cleanup) from the
 transport's request/retry policy and the chunker. Callers reach this through
-``landline.telegram.download_file`` (re-export) so import paths keep working.
+``landline.transport.telegram.download_file`` (re-export) so import paths keep working.
 """
 
 import os
@@ -17,7 +17,7 @@ from landline.config import (
     TELEGRAM_IMAGE_DIR,
 )
 from landline.runtime.logging import log
-from landline.telegram.transport import telegram_api
+from landline.transport.telegram.transport import telegram_api
 
 
 # Path-traversal / control-char sanitizer. Module-level for direct test use.

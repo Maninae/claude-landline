@@ -141,7 +141,7 @@ class MediaCacheSweeper:
     this thread enforces the ``MEDIA_CACHE_RETENTION_HOURS`` policy on
     ``MEDIA_SWEEP_INTERVAL_SECONDS`` cadence.
 
-    Shape mirrors ``landline.telegram.spool.OutboundSpoolReplayer`` —
+    Shape mirrors ``landline.transport.telegram.spool.OutboundSpoolReplayer`` —
     ``Event``-driven wait for prompt shutdown, per-pass exceptions logged
     and swallowed so one bad FS call can't kill the thread and let caches
     grow unbounded.

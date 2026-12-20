@@ -11,7 +11,7 @@ import http.client
 import json
 import threading
 
-from landline.telegram.transport import telegram_api
+from landline.transport.telegram.transport import telegram_api
 
 
 _TELEGRAM_API_HOST = "api.telegram.org"

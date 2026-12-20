@@ -101,7 +101,7 @@ def run_claude_streaming(
     pause_flag: Optional[Any] = None,
 ) -> ClaudeStreamResult:
     """Send a message to the persistent Claude process and stream the response."""
-    from landline.telegram import send_response as default_send_response, send_typing as default_send_typing
+    from landline.transport.telegram import send_response as default_send_response, send_typing as default_send_typing
     # Late binding via the facade so tests patching
     # ``landline.claude._get_persistent_claude`` / ``_get_or_create_sender`` /
     # ``try_enqueue_chat_notice`` intercept these calls.
@@ -140,7 +140,7 @@ def run_claude_streaming(
     if is_new and pc.session_id:
         result.session_id = pc.session_id
 
-    from landline.telegram import send_html
+    from landline.transport.telegram import send_html
     # Long-lived, one per chat — see registry for cross-turn ordering.
     sender = _claude_facade._get_or_create_sender(chat_id, token, send_response, send_html)
 

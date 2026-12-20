@@ -335,7 +335,7 @@ consumer live in
 ## Telegram formatting pipeline
 
 Two sending paths — **never mix them.** The shared formatter
-(`landline/telegram/fmt.py`) is used by `landline/telegram/transport.py`
+(`landline/transport/telegram/fmt.py`) is used by `landline/transport/telegram/transport.py`
 and by any external out-of-band delivery script (via the
 `landline/telegram_fmt.py` compat shim).
 
@@ -427,8 +427,8 @@ tail. Every step catches a class of production outage that raw
 Config via env: `LANDLINE_WORKSPACE`, `LANDLINE_REPO`, `LANDLINE_PLIST`,
 `LANDLINE_LABEL` — all default to values that match the SETUP
 walkthrough (workspace `~/.landline`, plist
-`~/Library/LaunchAgents/com.landline.telegram-daemon.plist`, label
-`com.landline.telegram-daemon`), so a stock install runs
+`~/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist`, label
+`com.landline.transport.telegram-daemon`), so a stock install runs
 `./deploy/restart.sh` with no env vars.
 
 **Restarting from within the daemon's own Claude session: detach or die.**

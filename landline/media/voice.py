@@ -33,9 +33,9 @@ from landline.config import (
     WHISPER_MODEL_DIR,
 )
 from landline.runtime.logging import log
-from landline.telegram import reactions
+from landline.transport.telegram import reactions
 from landline.runtime.state import log_conversation
-from landline.telegram.download import _safe_basename
+from landline.transport.telegram.download import _safe_basename
 from landline.media.transcribe import transcribe_file
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only

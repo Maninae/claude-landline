@@ -701,8 +701,8 @@ class TestRunClaudeStreamingLifecycle:
         fake_pc = self._fake_pc_yielding([result_event])
 
         with patch("landline.claude._get_persistent_claude", return_value=fake_pc), \
-             patch("landline.telegram.send_response"), \
-             patch("landline.telegram.send_html"):
+             patch("landline.transport.telegram.send_response"), \
+             patch("landline.transport.telegram.send_html"):
             run_claude_streaming(
                 token="tok", chat_id="chatLive", message="hi",
                 session_id="sess-1", is_new=False,

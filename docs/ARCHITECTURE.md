@@ -50,7 +50,7 @@ built to keep those two streams from stepping on each other.
 The package is 41 focused modules across five subpackages (excluding
 `__init__.py` files and the `tests/` tree). Each subpackage groups one
 concern; `orchestrator/` is the coordinator. Two thin facade `__init__.py`
-modules (`landline.claude`, `landline.telegram`) exist to keep import paths
+modules (`landline.claude`, `landline.transport.telegram`) exist to keep import paths
 stable across internal refactors — always import from the subpackage
 facade, never the sub-module.
 
@@ -63,7 +63,7 @@ facade, never the sub-module.
 |---|---|
 | `__main__.py` | Entry point — PID flock, fatal-crash pause, top-level wiring |
 | `config.py` | Constants + `landline.json` loader — no side effects on import |
-| `telegram_fmt.py` | Three-line compat shim (`from landline.telegram.fmt import *`) for out-of-tree cron scripts |
+| `telegram_fmt.py` | Three-line compat shim (`from landline.transport.telegram.fmt import *`) for out-of-tree cron scripts |
 
 ### `orchestrator/` — daemon coordinator
 
@@ -455,7 +455,7 @@ send, and the underlying TCP connection can silently drop mid-flight.
 Losing a reply is worse than sending a duplicate — the operator can
 recognize a duplicate; a missing reply is invisible.
 
-`landline/telegram/transport.py` handles this with a persist-first
+`landline/transport/telegram/transport.py` handles this with a persist-first
 outbound spool:
 
 - Every chunk handed to `_send_with_retry` is written to disk at

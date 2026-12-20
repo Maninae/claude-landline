@@ -3,15 +3,15 @@
 Owns the request/response path: JSON payload build, 429/5xx retry with
 ``Retry-After`` honoring, markdown chunking, and ``send_response`` (HTML with
 plain-text fallback on 400). Tag-aware HTML chunker lives in
-``landline.telegram.chunker``.
+``landline.transport.telegram.chunker``.
 
 - ``_send_with_retry`` persist-first at entry, unlink on success, rename to
   ``pending`` on terminal failure; a background thread + startup pass replay
-  pending files (see ``landline.telegram.spool``).
+  pending files (see ``landline.transport.telegram.spool``).
 - ``sendMessage`` opens a fresh connection each call — deliberately no
   keep-alive pool. Telegram has no idempotency keys, so a stale-keep-alive
   dupe on a real message would double-send. (Typing indicators are pooled
-  in ``landline.telegram.typing`` because a duplicate typing is invisible.)
+  in ``landline.transport.telegram.typing`` because a duplicate typing is invisible.)
 """
 
 import json
@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
-from landline.telegram import spool as outbound_spool
+from landline.transport.telegram import spool as outbound_spool
 from landline.config import (
     POLL_TIMEOUT,
     SEND_MAX_ATTEMPTS,
@@ -28,9 +28,9 @@ from landline.config import (
     SEND_RETRY_AFTER_FALLBACK,
     SEND_RETRY_BACKOFF_SECONDS,
 )
-from landline.telegram.chunker import chunk_text
+from landline.transport.telegram.chunker import chunk_text
 from landline.runtime.logging import log
-from landline.telegram.fmt import md_to_telegram_html
+from landline.transport.telegram.fmt import md_to_telegram_html
 
 
 def telegram_api(token: str, method: str, payload: Optional[Dict] = None,

@@ -126,7 +126,7 @@ def try_enqueue_or_send(
 
     - `direct_fn` is a 1-arg body callable; callers bind their own transport
       (e.g. `functools.partial(send_html, token, chat_id)`) so this module
-      stays independent of `landline.telegram`.
+      stays independent of `landline.transport.telegram`.
     - Exactly one of `html`/`text` (delegated validation).
     """
     if try_enqueue_chat_notice(chat_id, html=html, text=text):

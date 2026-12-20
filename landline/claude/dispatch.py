@@ -34,9 +34,9 @@ from landline.runtime.state import (
     read_recent_conversation_history,
     save_state,
 )
-from landline.telegram import send_html
+from landline.transport.telegram import send_html
 from landline.claude.types import ClaudeStreamResult
-from landline.telegram.fmt import italic
+from landline.transport.telegram.fmt import italic
 
 # Re-imported so ``patch("landline.claude.dispatch.<pred>")`` and existing
 # ``from landline.claude.dispatch import <pred>`` sites keep resolving after
@@ -463,7 +463,7 @@ class ClaudeDispatcher:
             and self._pending_ack_chat_id
         ):
             try:
-                from landline.telegram import reactions
+                from landline.transport.telegram import reactions
                 reactions.set_reactions_batch_async(
                     self._token,
                     self._pending_ack_chat_id,

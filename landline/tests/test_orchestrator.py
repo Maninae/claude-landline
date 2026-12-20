@@ -2431,7 +2431,7 @@ class TestReactionAcksPerBatchState:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""), \
-             patch("landline.telegram.reactions.set_reactions_batch_async"):
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async"):
             daemon._process_update_batch([update])
         assert daemon._batch_ack_message_ids is None
 
@@ -2499,7 +2499,7 @@ class TestReactionAcksPerBatchState:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_done:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_done:
             daemon._process_update_batch(updates)
         # 👀 fired 3 times (once per accepted text message).
         assert mock_ack.call_count == 3
@@ -2737,7 +2737,7 @@ class TestRejectionPathsClearAck:
         ]
         with patch("landline.orchestrator.save_state"), \
              patch("landline.runtime.batch_classifier.reactions.set_reaction_async"), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             daemon._process_update_batch(updates)
         # message_id = update_id * 10 in make_telegram_update.
         # Batch-clear was called with the two text mids and emoji=None.
@@ -2762,7 +2762,7 @@ class TestRejectionPathsClearAck:
         upd = make_telegram_update(960, "correcthorsebatterystaple")
         with patch("landline.orchestrator.save_state"), \
              patch("landline.runtime.batch_classifier.reactions.set_reaction_async"), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             daemon._process_update_batch([upd])
         # 👀 cleared on the passphrase message_id (9600).
         assert any(
@@ -2780,7 +2780,7 @@ class TestRejectionPathsClearAck:
         with patch("landline.orchestrator.save_state"), \
              patch("landline.orchestrator.log_conversation"), \
              patch("landline.runtime.batch_classifier.reactions.set_reaction_async"), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch, \
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch, \
              patch("landline.orchestrator.download_file", return_value=None):
             daemon._process_update_batch([photo_upd])
         mocks["run_claude"].assert_not_called()
@@ -2926,7 +2926,7 @@ class TestRejectionPathsClearAck:
              patch("landline.runtime.batch_classifier.reactions.set_reaction_async"), \
              patch("landline.media.voice.reactions.set_reaction_async"), \
              patch("landline.media.document.reactions.set_reaction_async"), \
-             patch("landline.telegram.reactions.set_reactions_batch_async"), \
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async"), \
              patch("landline.orchestrator.download_file") as mock_dl:
             daemon._process_update_batch(
                 [photo_upd, voice_upd, doc_upd, text_upd]
@@ -2953,7 +2953,7 @@ class TestRejectionPathsClearAck:
         daemon._lock_manager._lock_state = "locked"
         with patch("landline.orchestrator.save_state"), \
              patch("landline.runtime.batch_classifier.reactions.set_reaction_async"), \
-             patch("landline.telegram.reactions.set_reactions_batch_async"):
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async"):
             daemon._process_update_batch(
                 [make_telegram_update(1300, "batch one")]
             )

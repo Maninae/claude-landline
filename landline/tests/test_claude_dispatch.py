@@ -2255,7 +2255,7 @@ class TestReactionCompletionAcks:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             d._finalize_response(result, "chat-1")
         mock_batch.assert_called_once()
         args = mock_batch.call_args[0]
@@ -2278,7 +2278,7 @@ class TestReactionCompletionAcks:
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.send_html"), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             d._finalize_response(result, "chat-1")
         mock_batch.assert_not_called()
 
@@ -2293,7 +2293,7 @@ class TestReactionCompletionAcks:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             d._finalize_response(result, "chat-1")
         mock_batch.assert_not_called()
 
@@ -2307,7 +2307,7 @@ class TestReactionCompletionAcks:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             d._finalize_response(result, "chat-1")
         mock_batch.assert_not_called()
 
@@ -2322,7 +2322,7 @@ class TestReactionCompletionAcks:
         with patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
-             patch("landline.telegram.reactions.set_reactions_batch_async") as mock_batch:
+             patch("landline.transport.telegram.reactions.set_reactions_batch_async") as mock_batch:
             d._finalize_response(result, "chat-1")
         mock_batch.assert_not_called()
 
@@ -2341,7 +2341,7 @@ class TestReactionCompletionAcks:
              patch("landline.claude.dispatch.log_conversation") as mock_logconv, \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch(
-                 "landline.telegram.reactions.set_reactions_batch_async",
+                 "landline.transport.telegram.reactions.set_reactions_batch_async",
                  side_effect=RuntimeError("nope"),
              ):
             # Must not raise.
@@ -2407,7 +2407,7 @@ class TestReactionCompletionAcks:
                  return_value="",
              ), \
              patch(
-                 "landline.telegram.reactions.set_reactions_batch_async",
+                 "landline.transport.telegram.reactions.set_reactions_batch_async",
              ) as mock_batch:
             d.send_to_claude("m2", "chat-1", ack_message_ids=[22])
 

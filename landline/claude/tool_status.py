@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from landline.config import WORKSPACE
-from landline.telegram.fmt import pre
+from landline.transport.telegram.fmt import pre
 
 
 def _extract_text_blocks(content: Any) -> str:

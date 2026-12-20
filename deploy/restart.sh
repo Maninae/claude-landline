@@ -17,9 +17,9 @@
 #   LANDLINE_REPO       path to this checkout — where landline/ lives
 #                       (default: this script's ../.. )
 #   LANDLINE_PLIST      launchd plist to boot
-#                       (default: $HOME/Library/LaunchAgents/com.landline.telegram-daemon.plist)
+#                       (default: $HOME/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist)
 #   LANDLINE_LABEL      launchd label
-#                       (default: com.landline.telegram-daemon)
+#                       (default: com.landline.transport.telegram-daemon)
 
 set -euo pipefail
 
@@ -29,8 +29,8 @@ _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 LANDLINE_WORKSPACE="${LANDLINE_WORKSPACE:-$HOME/.landline}"
 LANDLINE_REPO="${LANDLINE_REPO:-$(cd "$_SCRIPT_DIR/.." && pwd)}"
-LANDLINE_PLIST="${LANDLINE_PLIST:-$HOME/Library/LaunchAgents/com.landline.telegram-daemon.plist}"
-LANDLINE_LABEL="${LANDLINE_LABEL:-com.landline.telegram-daemon}"
+LANDLINE_PLIST="${LANDLINE_PLIST:-$HOME/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist}"
+LANDLINE_LABEL="${LANDLINE_LABEL:-com.landline.transport.telegram-daemon}"
 
 CONTINUATION_FILE="$LANDLINE_WORKSPACE/cache/restart-continuation.txt"
 UID_NUM=$(id -u)

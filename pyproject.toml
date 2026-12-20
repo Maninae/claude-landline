@@ -32,7 +32,7 @@ packages = [
     "landline",
     "landline.orchestrator",
     "landline.claude",
-    "landline.telegram",
+    "landline.transport.telegram",
     "landline.media",
     "landline.runtime",
 ]

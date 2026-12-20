@@ -23,7 +23,7 @@ from landline.runtime.batch_classifier import (
     extract_chat_id,
     extract_user_id,
 )
-from landline.telegram import download_file
+from landline.transport.telegram import download_file
 from landline.claude.dispatch import ClaudeDispatcher, ClaudeStreamResult
 from landline.runtime.commands import CommandRouter
 from landline import config
@@ -48,14 +48,14 @@ from landline.runtime.inject import drain_inject_queue
 from landline.runtime.lock import LockManager
 from landline.runtime.logging import log
 from landline.runtime.notifications import send_network_alert
-from landline.telegram.spool import OutboundSpoolReplayer
+from landline.transport.telegram.spool import OutboundSpoolReplayer
 from landline.claude.pause_flag import PauseFlag
 from landline.media.photo import dispatch_photo_group, process_photo_batch
-from landline.telegram.poller import BackgroundPoller
+from landline.transport.telegram.poller import BackgroundPoller
 from landline.media.voice import process_voice_batch
 from landline.runtime.security import keychain_get
 from landline.runtime.state import load_state, log_conversation, save_state
-from landline.telegram.transport import _send_chunk
+from landline.transport.telegram.transport import _send_chunk
 
 
 # Public surface for ``from landline.orchestrator import X`` and

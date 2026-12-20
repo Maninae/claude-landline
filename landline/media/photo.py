@@ -13,7 +13,7 @@ from typing import Dict, List, TYPE_CHECKING, Tuple
 
 from landline.config import TIMEZONE, TELEGRAM_FILE_SIZE_LIMIT, USER_NAME
 from landline.runtime.logging import log
-from landline.telegram import reactions
+from landline.transport.telegram import reactions
 from landline.runtime.state import log_conversation
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only
