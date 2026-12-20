@@ -148,7 +148,7 @@ class TestStatusText:
         PROFILE_NAME, this test's grep will flag it early."""
         import inspect
         from landline.runtime import commands as cmd_mod
-        from landline.runtime import guard as guard_mod
+        from landline.transport.telegram import guard as guard_mod
         from landline.runtime import security as sec_mod
         # PROFILE_NAME must not appear in the guard or security modules
         # at all — it's a display concern, not a security control.

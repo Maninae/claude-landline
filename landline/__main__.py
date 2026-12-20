@@ -1,4 +1,4 @@
-"""Entry point for the Landline Telegram daemon.
+"""Entry point for the Landline daemon.
 
 Usage: python3 -m landline (run from your agent workspace, or set LANDLINE_WORKSPACE)
 
@@ -12,15 +12,21 @@ import sys
 import time
 import traceback
 
-from landline.transport.telegram import spool as outbound_spool
 from landline.claude import ClaudeStreamShutdownHook, run_claude_streaming
-from landline.transport.telegram import send_response, send_typing
-from landline.config import AGENT_NAME, FATAL_CRASH_PAUSE_SECONDS, STATE_FILE, WORKSPACE
 from landline.claude.failure_tracker import ClaudeFailureTracker
-from landline.runtime.guard import is_allowed, reject_message
+from landline.config import (
+    AGENT_NAME,
+    FATAL_CRASH_PAUSE_SECONDS,
+    PRIMARY_TRANSPORT,
+    STATE_FILE,
+    TRANSPORTS,
+    WORKSPACE,
+)
+from landline.orchestrator import LandlineDaemon
 from landline.runtime.logging import log
-from landline.orchestrator import TelegramDaemon
 from landline.runtime.state import secure_daily_logs
+from landline.transport.base import TransportContext
+from landline.transport.registry import build_transports
 
 
 _PID_LOCK_FILE = WORKSPACE / "cache" / "telegram-daemon.pid"
@@ -81,6 +87,11 @@ def _pause_before_launchd_restart() -> None:
     time.sleep(FATAL_CRASH_PAUSE_SECONDS)
 
 
+def build_configured_transports(context: TransportContext) -> list:
+    """Transport factory for ``LandlineDaemon``: every backend in ``config.TRANSPORTS``."""
+    return build_transports(TRANSPORTS, context)
+
+
 def main() -> None:
     lock_fd = _acquire_singleton_lock()
     try:
@@ -92,32 +103,15 @@ def main() -> None:
 
         secure_daily_logs()
 
-        # Reclaim orphaned inflight spool files from a prior process (pid
-        # died with it) so the background replayer sees them as pending.
-        # Cheap dir scan + rename — no network I/O.
-        # Do NOT add a synchronous `replay_all` pass here; see
-        # ARCHITECTURE.md "Outbound spool" — it can block startup for
-        # tens of minutes when Telegram is unreachable. Background
-        # `OutboundSpoolReplayer` covers replay from `TelegramDaemon.run`.
-        outbound_spool.ensure_spool_dir()
-        reclaimed = outbound_spool.startup_reclaim_orphaned_inflight()
-        if reclaimed:
-            log(
-                f"Reclaimed {reclaimed} orphaned inflight spool file(s) "
-                f"from previous run"
-            )
-
         shutdown_hook = ClaudeStreamShutdownHook()
         failure_tracker = ClaudeFailureTracker()
 
-        daemon = TelegramDaemon(
+        daemon = LandlineDaemon(
             run_claude_fn=run_claude_streaming,
             shutdown_hook=shutdown_hook,
             failure_tracker=failure_tracker,
-            send_response_fn=send_response,
-            send_typing_fn=send_typing,
-            guard_fn=is_allowed,
-            reject_fn=reject_message,
+            transport_factory=build_configured_transports,
+            primary_transport=PRIMARY_TRANSPORT,
         )
         daemon.run()
     except KeyboardInterrupt:

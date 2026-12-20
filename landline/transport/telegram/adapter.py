@@ -16,7 +16,6 @@ outbound spool replayer.
 Python 3.9, stdlib only.
 """
 
-import importlib
 import sys
 import time
 from pathlib import Path
@@ -28,35 +27,23 @@ from landline.runtime.security import keychain_get
 from landline.transport.base import (
     InboundItem,
     MediaRef,
-    TransportCapabilities,
     TransportContext,
     TransportHooks,
 )
 from landline.transport.telegram import spool as outbound_spool
 from landline.transport.telegram.download import download_file
 from landline.transport.telegram.health import NetworkOutageLatch, swap_poller
+from landline.transport.telegram.capabilities import TELEGRAM_CAPABILITIES, TRANSPORT_NAME
 from landline.transport.telegram.parse import (
     ParseSkip,
-    TRANSPORT_NAME,
     extract_user_id,
     is_pause_text,
     parse_update,
 )
 from landline.transport.telegram.poller import BackgroundPoller
+from landline.transport.telegram.sink import TelegramSink
 from landline.transport.telegram.spool import OutboundSpoolReplayer
 from landline.transport.telegram.transport import _send_chunk
-
-TELEGRAM_CAPABILITIES = TransportCapabilities(
-    max_message_chars=4096,
-    markup="telegram_html",
-    renders_tables=False,
-    streams_deltas=False,
-    supports_ack_reactions=True,
-    can_send_media=False,
-    push_when_away=False,
-)
-
-SINK_MODULE = "landline.transport.telegram.sink"
 
 
 class TelegramTransport:
@@ -101,7 +88,7 @@ class TelegramTransport:
         self._hooks: Optional[TransportHooks] = None
         self._poller: Optional[Any] = None
         self._spool_replayer: Optional[OutboundSpoolReplayer] = None
-        self._sinks: Dict[str, Any] = {}
+        self._sinks: Dict[str, TelegramSink] = {}
         self._stopping = False
         # Poller self-heal: check rate limit + swap counter.
         self._poller_stale_check_last_at = 0.0
@@ -247,12 +234,11 @@ class TelegramTransport:
 
     # Outbound
 
-    def sink_for(self, conversation_id: str) -> Any:
+    def sink_for(self, conversation_id: str) -> TelegramSink:
         """Cached ``TelegramSink`` for ``conversation_id`` (one per chat)."""
         sink = self._sinks.get(conversation_id)
         if sink is None:
-            sink_module = importlib.import_module(SINK_MODULE)
-            sink = sink_module.TelegramSink(
+            sink = TelegramSink(
                 self.token, conversation_id,
                 self._send_response, self._send_html, self._send_typing,
             )

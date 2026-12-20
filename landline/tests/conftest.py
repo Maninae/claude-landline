@@ -72,17 +72,17 @@ def mock_keychain():
     """Globally replace keychain_get and keychain_get_status at every import site."""
     with patch("landline.runtime.security.keychain_get", side_effect=_fake_keychain_get), \
          patch("landline.runtime.security.keychain_get_status", side_effect=_fake_keychain_get_status), \
-         patch("landline.runtime.guard.keychain_get_status", side_effect=_fake_keychain_get_status), \
+         patch("landline.transport.telegram.guard.keychain_get_status", side_effect=_fake_keychain_get_status), \
          patch("landline.runtime.lock.keychain_get_status", side_effect=_fake_keychain_get_status), \
          patch("landline.runtime.notifications.keychain_get", side_effect=_fake_keychain_get), \
-         patch("landline.orchestrator.keychain_get", side_effect=_fake_keychain_get):
+         patch("landline.transport.telegram.adapter.keychain_get", side_effect=_fake_keychain_get):
         yield _fake_keychain_get
 
 
 @pytest.fixture(autouse=True)
 def reset_guard_cache():
     """Reset guard module cache between tests to prevent leakage."""
-    import landline.runtime.guard as g
+    import landline.transport.telegram.guard as g
     g._cached_allowed = None
     g._cached_at = 0.0
     yield
@@ -336,3 +336,82 @@ def make_telegram_update(
     if is_edit:
         message["edit_date"] = int(time.time())
     return {"update_id": update_id, "message": message}
+
+
+DEFAULT_TEST_STATE: Dict[str, Any] = {
+    "session_id": None,
+    "last_update_id": 0,
+    "turn_count": 0,
+    "failed_unlock_attempts": 0,
+    "unlock_lockout_until": 0.0,
+    "unlock_timestamp": 0.0,
+}
+
+
+def make_quiet_failure_tracker() -> MagicMock:
+    """A failure tracker that never gates or alerts."""
+    failure_tracker = MagicMock()
+    failure_tracker.is_in_backoff.return_value = False
+    failure_tracker.consecutive_failure_count = 0
+    failure_tracker.should_send_alert_now.return_value = False
+    return failure_tracker
+
+
+def make_telegram_daemon(
+    run_claude_fn: Callable[..., Any],
+    send_response_fn: Optional[Callable[..., Any]] = None,
+    send_typing_fn: Optional[Callable[..., Any]] = None,
+    send_html_fn: Optional[Callable[..., Any]] = None,
+    guard_fn: Optional[Callable[..., Any]] = None,
+    reject_fn: Optional[Callable[..., Any]] = None,
+    shutdown_hook: Any = None,
+    failure_tracker: Any = None,
+    poller_factory: Optional[Callable[..., Any]] = None,
+    initial_state: Optional[Dict[str, Any]] = None,
+):
+    """Build a ``LandlineDaemon`` with ONE real ``TelegramTransport`` wired to mocks.
+
+    State load/save and ``signal.signal`` are patched only during construction;
+    tests that want ``save_state`` silent keep patching
+    ``landline.orchestrator.daemon.save_state`` themselves.
+    """
+    from landline.orchestrator import LandlineDaemon
+    from landline.transport.telegram.adapter import TelegramTransport
+
+    def transport_factory(context):
+        return [TelegramTransport(
+            context,
+            send_response_fn=send_response_fn or MagicMock(),
+            send_typing_fn=send_typing_fn or MagicMock(),
+            send_html_fn=send_html_fn or MagicMock(),
+            guard_fn=guard_fn or MagicMock(return_value=True),
+            reject_fn=reject_fn or MagicMock(),
+            poller_factory=poller_factory,
+        )]
+
+    state = dict(DEFAULT_TEST_STATE if initial_state is None else initial_state)
+    with patch("landline.orchestrator.daemon.load_state", return_value=state), \
+         patch("landline.orchestrator.daemon.save_state"), \
+         patch("signal.signal"):
+        return LandlineDaemon(
+            run_claude_fn=run_claude_fn,
+            shutdown_hook=shutdown_hook or MagicMock(),
+            failure_tracker=failure_tracker or make_quiet_failure_tracker(),
+            transport_factory=transport_factory,
+            primary_transport="telegram",
+        )
+
+
+def telegram_transport_of(daemon):
+    """The daemon's ``TelegramTransport``."""
+    return daemon._transports["telegram"]
+
+
+def process_telegram_updates(daemon, updates: List[Dict[str, Any]]) -> None:
+    """Feed raw Telegram updates through the real parser, then one core batch.
+
+    Mirrors one main-loop iteration minus the overflow cap: transport-local
+    skips run in ``items_from_updates`` and are committed there.
+    """
+    items = telegram_transport_of(daemon).items_from_updates(updates)
+    daemon._process_item_batch(items)

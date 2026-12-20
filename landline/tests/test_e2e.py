@@ -19,9 +19,14 @@ import pytest
 from landline.claude.dispatch import ClaudeStreamResult
 from landline.config import AGENT_NAME
 from landline.runtime.lock import _normalize_passphrase
-from landline.orchestrator import TelegramDaemon
-
-from landline.tests.conftest import make_telegram_update, FAKE_CHAT_ID, FAKE_BOT_TOKEN
+from landline.tests.conftest import (
+    FAKE_BOT_TOKEN,
+    FAKE_CHAT_ID,
+    make_telegram_daemon,
+    make_telegram_update,
+    process_telegram_updates,
+    telegram_transport_of,
+)
 
 
 PASSPHRASE = "coconut pudding"
@@ -61,28 +66,12 @@ def _make_e2e_daemon():
 
     send_resp_mock = MagicMock(side_effect=track_send)
 
-    with patch("landline.orchestrator.keychain_get", side_effect=lambda s, **kw: keychain_map.get(s)), \
-         patch("landline.orchestrator.load_state", return_value={
-             "session_id": None,
-             "last_update_id": 0,
-             "turn_count": 0,
-             "failed_unlock_attempts": 0,
-             "unlock_lockout_until": 0.0,
-             "unlock_timestamp": 0.0,
-         }), \
-         patch("landline.orchestrator.save_state"), \
-         patch("landline.orchestrator.log_conversation"), \
-         patch("signal.signal"):
-        daemon = TelegramDaemon(
+    with patch("landline.transport.telegram.adapter.keychain_get", side_effect=lambda s, **kw: keychain_map.get(s)):
+        daemon = make_telegram_daemon(
             run_claude_fn=MagicMock(side_effect=mock_run_claude),
-            shutdown_hook=MagicMock(),
-            failure_tracker=ft,
             send_response_fn=send_resp_mock,
-            send_typing_fn=MagicMock(),
-            guard_fn=MagicMock(return_value=True),
-            reject_fn=MagicMock(),
+            failure_tracker=ft,
         )
-    daemon._send_buttons = lambda token, chat_id, text, buttons: send_resp_mock(token, chat_id, text)
 
     return daemon, sent_messages, call_count
 
@@ -96,9 +85,9 @@ class TestE2EConversationFlow:
             update_id[0] += 1
             return make_telegram_update(update_id[0], text)
 
-        with patch("landline.orchestrator.save_state"), \
-             patch("landline.orchestrator.log_conversation"), \
-             patch("landline.orchestrator.drain_inject_queue", return_value=("", [])), \
+        with patch("landline.orchestrator.daemon.save_state"), \
+             patch("landline.orchestrator.batch.log_conversation"), \
+             patch("landline.orchestrator.batch.drain_inject_queue", return_value=("", [])), \
              patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
@@ -108,41 +97,41 @@ class TestE2EConversationFlow:
 
             # Step 1: Text while locked -> LOCKED_HELP
             sent.clear()
-            daemon._process_update_batch([next_update("hello")])
+            process_telegram_updates(daemon, [next_update("hello")])
             assert any("passphrase" in m for m in sent), f"Expected LOCKED_HELP, got: {sent}"
 
             # Step 2: Wrong passphrase -> LOCKED_HELP (try_silent_unlock fails, falls through)
             sent.clear()
-            daemon._process_update_batch([next_update("wrong-pass")])
+            process_telegram_updates(daemon, [next_update("wrong-pass")])
             assert any("passphrase" in m.lower() for m in sent), f"Expected LOCKED_HELP, got: {sent}"
             assert daemon._lock_manager.is_locked
 
             # Step 3: Correct passphrase typed directly
             sent.clear()
-            daemon._process_update_batch([next_update(PASSPHRASE)])
+            process_telegram_updates(daemon, [next_update(PASSPHRASE)])
             assert any("Unlocked" in m for m in sent), f"Expected unlock, got: {sent}"
             assert not daemon._lock_manager.is_locked
 
             # Step 4: Text message -> Claude response
             sent.clear()
-            daemon._process_update_batch([next_update("What's the weather?")])
+            process_telegram_updates(daemon, [next_update("What's the weather?")])
             assert claude_calls[0] == 1
 
             # Step 5: /status
             sent.clear()
-            daemon._process_update_batch([next_update("/status")])
+            process_telegram_updates(daemon, [next_update("/status")])
             assert any(AGENT_NAME in m or "Lock" in m for m in sent), f"Expected status, got: {sent}"
 
             # Step 6: /new -> reset
             sent.clear()
-            daemon._process_update_batch([next_update("/new")])
+            process_telegram_updates(daemon, [next_update("/new")])
             assert any("locked" in m.lower() for m in sent), f"Expected reset, got: {sent}"
             assert daemon._lock_manager.is_locked
             assert daemon.state["session_id"] is None
 
             # Step 7: Text while locked again
             sent.clear()
-            daemon._process_update_batch([next_update("another message")])
+            process_telegram_updates(daemon, [next_update("another message")])
             assert any("passphrase" in m for m in sent), f"Expected LOCKED_HELP, got: {sent}"
 
     def test_multi_message_coalescing(self):
@@ -158,14 +147,14 @@ class TestE2EConversationFlow:
             make_telegram_update(3, "third message"),
         ]
 
-        with patch("landline.orchestrator.save_state"), \
-             patch("landline.orchestrator.log_conversation"), \
-             patch("landline.orchestrator.drain_inject_queue", return_value=("", [])), \
+        with patch("landline.orchestrator.daemon.save_state"), \
+             patch("landline.orchestrator.batch.log_conversation"), \
+             patch("landline.orchestrator.batch.drain_inject_queue", return_value=("", [])), \
              patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            daemon._process_update_batch(updates)
+            process_telegram_updates(daemon, updates)
 
         assert claude_calls[0] == 1
         coalesced = daemon._dispatcher._run_claude.call_args.kwargs["message"]
@@ -184,14 +173,14 @@ class TestE2EConversationFlow:
 
         update = make_telegram_update(1, "hi")
 
-        with patch("landline.orchestrator.save_state"), \
-             patch("landline.orchestrator.log_conversation"), \
-             patch("landline.orchestrator.drain_inject_queue", return_value=("[injected report: morning brief]", [])), \
+        with patch("landline.orchestrator.daemon.save_state"), \
+             patch("landline.orchestrator.batch.log_conversation"), \
+             patch("landline.orchestrator.batch.drain_inject_queue", return_value=("[injected report: morning brief]", [])), \
              patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
-            daemon._process_update_batch([update])
+            process_telegram_updates(daemon, [update])
 
         assert claude_calls[0] == 1
         message = daemon._dispatcher._run_claude.call_args.kwargs["message"]
@@ -235,19 +224,19 @@ class TestE2EConversationFlow:
 
         daemon._dispatcher._run_claude = MagicMock(side_effect=pause_aware_run_claude)
 
-        with patch("landline.orchestrator.save_state"), \
-             patch("landline.orchestrator.log_conversation"), \
-             patch("landline.orchestrator.drain_inject_queue", return_value=("", [])), \
+        with patch("landline.orchestrator.daemon.save_state"), \
+             patch("landline.orchestrator.batch.log_conversation"), \
+             patch("landline.orchestrator.batch.drain_inject_queue", return_value=("", [])), \
              patch("landline.claude.dispatch.save_state"), \
              patch("landline.claude.dispatch.log_conversation"), \
              patch("landline.claude.dispatch.get_context_percent", return_value=None), \
              patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""), \
-             patch("landline.orchestrator.daemon.send_html",
-                   side_effect=lambda t, c, text: sent.append(text)):
+             patch.object(telegram_transport_of(daemon), "_send_html",
+                          side_effect=lambda t, c, text: sent.append(text)):
             # Step A: the operator sends text, mock Claude returns interrupted=True
             # (as if a /pause had set the flag and the watchdog SIGINT'd it).
             daemon._pause_requested.set()
-            daemon._process_update_batch([make_telegram_update(1, "long task")])
+            process_telegram_updates(daemon, [make_telegram_update(1, "long task")])
 
             # Confirm paused message was sent on the interrupted finalize, and
             # the flag has been cleared.
@@ -258,7 +247,7 @@ class TestE2EConversationFlow:
 
             # Step B: the operator sends follow-up text — becomes the next turn.
             sent.clear()
-            daemon._process_update_batch([make_telegram_update(2, "now do this")])
+            process_telegram_updates(daemon, [make_telegram_update(2, "now do this")])
 
         assert invocation_count[0] == 2
         # Second call carried the new text, not a re-send of "long task".
@@ -285,35 +274,19 @@ class TestE2EConversationFlow:
         ft.is_in_backoff.return_value = False
         ft.consecutive_failure_count = 0
 
-        with patch("landline.orchestrator.keychain_get", side_effect=lambda s, **kw: {
-            "telegram-bot-token": FAKE_BOT_TOKEN,
-            "telegram-chat-id": FAKE_CHAT_ID,
-        }.get(s)), \
-             patch("landline.orchestrator.load_state", return_value={
-                 "session_id": None, "last_update_id": 0, "turn_count": 0,
-                 "failed_unlock_attempts": 0, "unlock_lockout_until": 0.0,
-                 "unlock_timestamp": 0.0,
-             }), \
-             patch("landline.orchestrator.save_state"), \
-             patch("signal.signal"):
-            daemon = TelegramDaemon(
-                run_claude_fn=run_claude,
-                shutdown_hook=MagicMock(),
-                failure_tracker=ft,
-                send_response_fn=MagicMock(),
-                send_typing_fn=MagicMock(),
-                guard_fn=guard,
-                reject_fn=reject,
-            )
+        daemon = make_telegram_daemon(
+            run_claude_fn=run_claude, failure_tracker=ft,
+            guard_fn=guard, reject_fn=reject,
+        )
 
         update = make_telegram_update(77, "hello", chat_id="999999")
-        with patch("landline.orchestrator.save_state"):
-            daemon._process_update_batch([update])
+        with patch("landline.orchestrator.daemon.save_state"):
+            process_telegram_updates(daemon, [update])
 
         # Guard now gets the sender's from.id (int); reject still targets the
         # chat surface (string).
         guard.assert_called_with(999999)
-        reject.assert_called_once_with(daemon.token, "999999")
+        reject.assert_called_once_with(FAKE_BOT_TOKEN, "999999")
         run_claude.assert_not_called()
         # Cursor advanced so we don't redeliver every poll.
         assert daemon.state["last_update_id"] == 77
@@ -337,8 +310,8 @@ class TestE2EConversationFlow:
         """Word-specific normalization removed — plural doesn't match singular hash."""
         daemon, sent, _ = _make_e2e_daemon()
 
-        with patch("landline.orchestrator.save_state"), \
-             patch("landline.orchestrator.log_conversation"), \
+        with patch("landline.orchestrator.daemon.save_state"), \
+             patch("landline.orchestrator.batch.log_conversation"), \
              patch("landline.runtime.lock.keychain_get", return_value=PASSPHRASE_HASH):
-            daemon._process_update_batch([make_telegram_update(1, "/unlock coconut puddings")])
+            process_telegram_updates(daemon, [make_telegram_update(1, "/unlock coconut puddings")])
             assert daemon._lock_manager.is_locked

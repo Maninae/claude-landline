@@ -1,137 +1,91 @@
-"""Photo handling — album grouping, download dispatch, Claude prompt assembly.
+"""Photo handling: album grouping, lazy fetch, Claude prompt assembly.
 
-- Photos sharing ``media_group_id`` are an album (one Telegram UI message,
-  many update deliveries); standalone photos dispatch independently.
-- State lives on the ``TelegramDaemon`` coordinator; helpers receive it as
-  the first arg and reuse its lock gate, dispatcher, send helpers, cursor.
-- Downloads route through ``landline.orchestrator.download_file`` so tests
-  patching that symbol keep working.
+- Photo items sharing ``media_group_id`` are an album (one UI message, many
+  inbound items) and dispatch as ONE turn; standalone photos dispatch alone.
+- Each item carries only the largest size (the transport picks it).
+- The lock gate runs BEFORE any fetch: a locked session must not leave jpegs
+  in the cache.
+- Talks to the daemon only through the core host API (``_check_lock_gate``,
+  ``_fetch_media``, ``_sink_for_item``, ``_commit_item``, ``_ack``,
+  ``_inject_and_dispatch``).
 """
 
-from datetime import datetime
-from typing import Dict, List, TYPE_CHECKING, Tuple
+from typing import Dict, List, Optional, TYPE_CHECKING
 
-from landline.config import TIMEZONE, TELEGRAM_FILE_SIZE_LIMIT, USER_NAME
+from landline.config import TELEGRAM_FILE_SIZE_LIMIT, USER_NAME
+from landline.media.common import clear_acks, file_timestamp
 from landline.runtime.logging import log
-from landline.transport.telegram import reactions
 from landline.runtime.state import log_conversation
+from landline.transport.base import InboundItem
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only
-    from landline.orchestrator import TelegramDaemon
+    from landline.orchestrator.daemon import LandlineDaemon
 
 
-def process_photo_batch(
-    daemon: "TelegramDaemon",
-    photo_updates: List[Tuple[Dict, int, str]],
-) -> None:
-    """Download photos, coalesce albums, and dispatch to Claude."""
-    # Photos with a shared media_group_id form an album; the rest dispatch alone.
-    groups: Dict[str, List[Tuple[Dict, int, str]]] = {}
-    standalone: List[Tuple[Dict, int, str]] = []
+def process_photo_batch(daemon: "LandlineDaemon", items: List[InboundItem]) -> None:
+    """Group photo items into albums and dispatch each group as one turn."""
+    groups: Dict[str, List[InboundItem]] = {}
+    standalone: List[InboundItem] = []
 
-    for message, update_id, chat_id in photo_updates:
-        media_group_id = message.get("media_group_id")
-        if media_group_id:
-            if media_group_id not in groups:
-                groups[media_group_id] = []
-            groups[media_group_id].append((message, update_id, chat_id))
+    for item in items:
+        if item.media_group_id:
+            groups.setdefault(item.media_group_id, []).append(item)
         else:
-            standalone.append((message, update_id, chat_id))
+            standalone.append(item)
 
-    for message, update_id, chat_id in standalone:
-        dispatch_photo_group(daemon, [message], [update_id], chat_id)
+    for item in standalone:
+        dispatch_photo_group(daemon, [item])
 
-    for media_group_id, group_items in groups.items():
-        messages = [item[0] for item in group_items]
-        update_ids = [item[1] for item in group_items]
-        chat_id = group_items[0][2]
-        dispatch_photo_group(daemon, messages, update_ids, chat_id)
+    for group_items in groups.values():
+        dispatch_photo_group(daemon, group_items)
 
 
-def _clear_group_acks(
-    daemon: "TelegramDaemon", chat_id: str, messages: List[Dict],
-) -> None:
-    """Clear the 👀 acks on every message in a group when the batch bails.
+def dispatch_photo_group(daemon: "LandlineDaemon", items: List[InboundItem]) -> None:
+    """Fetch one or more photos and send them to Claude as file paths.
 
-    Called on lock-gate rejection or all-downloads-fail so the 👀 never
-    lingers without a matching 👌. Mirrors ``voice._clear_ack`` /
-    ``document._clear_ack``.
+    - Oversized photos are skipped; the first non-empty caption wins.
+    - Every fetch failing: CLEAR acks, commit all, then the retry notice.
     """
-    clear_ids: List[int] = [
-        m.get("message_id")
-        for m in messages
-        if isinstance(m.get("message_id"), int)
-    ]
-    if clear_ids:
-        reactions.set_reactions_batch_async(
-            daemon.token, chat_id, clear_ids, None,
-        )
-
-
-def dispatch_photo_group(
-    daemon: "TelegramDaemon",
-    messages: List[Dict],
-    update_ids: List[int],
-    chat_id: str,
-) -> None:
-    """Download one or more photos and send them to Claude as file paths."""
-    # Lock BEFORE any downloads — locked session must not leave jpegs in cache.
-    if daemon._check_lock_gate(chat_id, update_ids):
-        _clear_group_acks(daemon, chat_id, messages)
+    if daemon._check_lock_gate(items):
+        clear_acks(daemon, items)
         return
 
-    # Late import so ``landline.orchestrator.download_file`` test patches apply.
-    from landline import orchestrator as _orch
-
     downloaded_paths: List[str] = []
-    caption = None  # first non-empty caption wins
+    caption: Optional[str] = None
 
-    for message in messages:
-        photos = message.get("photo", [])
-        if not photos:
+    for item in items:
+        if not item.media:
             continue
-
-        # Largest photo is last in the array.
-        largest = photos[-1]
-        file_id = largest.get("file_id", "")
-        file_size = largest.get("file_size", 0)
+        largest = item.media[0]
+        file_size = largest.size_bytes
 
         if file_size and file_size > TELEGRAM_FILE_SIZE_LIMIT:
             log(f"Photo too large ({file_size} bytes), skipping")
             continue
 
-        ts = datetime.now(tz=TIMEZONE).strftime("%Y%m%d_%H%M%S")
-        idx = len(downloaded_paths)
-        filename = f"{ts}_{idx}.jpg"
-
-        local_path = _orch.download_file(daemon.token, file_id, filename)
+        filename = f"{file_timestamp()}_{len(downloaded_paths)}.jpg"
+        local_path = daemon._fetch_media(item, largest, filename)
         if local_path:
             downloaded_paths.append(local_path)
 
-        if not caption:
-            msg_caption = message.get("caption")
-            if msg_caption:
-                caption = msg_caption
+        if not caption and item.text:
+            caption = item.text
 
     if not downloaded_paths:
         log("All photo downloads failed in group")
-        _clear_group_acks(daemon, chat_id, messages)
-        for uid in update_ids:
-            daemon._advance_update_cursor(uid)
-        daemon._send_response(
-            daemon.token, chat_id,
+        clear_acks(daemon, items)
+        for item in items:
+            daemon._commit_item(item)
+        daemon._sink_for_item(items[0]).send_text(
             "(Failed to download the image. Please try sending it again.)",
         )
         return
 
-    # Build the prompt for Claude.
     if len(downloaded_paths) == 1:
         path_section = f"[Image saved at: {downloaded_paths[0]}]"
         default_caption = f"{USER_NAME} sent this image:"
     else:
-        path_lines = "\n".join(
-            f"  - {p}" for p in downloaded_paths
-        )
+        path_lines = "\n".join(f"  - {p}" for p in downloaded_paths)
         path_section = f"[Images saved at:\n{path_lines}]"
         default_caption = f"{USER_NAME} sent {len(downloaded_paths)} images:"
 
@@ -141,13 +95,5 @@ def dispatch_photo_group(
     log(f"Photo prompt: {len(downloaded_paths)} image(s), caption_chars={len(prompt_caption)}")
     log_conversation(USER_NAME, f"[photo] {prompt_caption}")
 
-    # Ack only THIS group's message_ids (album: all photos; standalone: one).
-    # Never the union across buckets — see ``_inject_and_dispatch``.
-    ack_ids: List[int] = [
-        m.get("message_id")
-        for m in messages
-        if isinstance(m.get("message_id"), int)
-    ]
-    daemon._inject_and_dispatch(
-        prompt_text, chat_id, update_ids, ack_message_ids=ack_ids,
-    )
+    # Acks only THIS group's items (album: all photos; standalone: one).
+    daemon._inject_and_dispatch(prompt_text, items)

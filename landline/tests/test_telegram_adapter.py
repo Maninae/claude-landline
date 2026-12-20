@@ -253,23 +253,20 @@ class TestFetchMedia:
 
 
 class TestSinkFor:
-    def test_constructor_args_and_cache_with_stub_module(self):
-        import sys
-        import types
-        stub = types.ModuleType(adapter_mod.SINK_MODULE)
-        stub.TelegramSink = MagicMock(side_effect=lambda *a: MagicMock(args=a))
+    def test_constructor_args_and_cache(self):
         transport, mocks = _make_transport()
-        with patch.dict(sys.modules, {adapter_mod.SINK_MODULE: stub}):
+        with patch.object(adapter_mod, "TelegramSink",
+                          side_effect=lambda *a: MagicMock(args=a)) as sink_cls:
             first = transport.sink_for("55")
             assert transport.sink_for("55") is first
             transport.sink_for("66")
-        assert stub.TelegramSink.call_args_list == [
+        assert sink_cls.call_args_list == [
             call(FAKE_BOT_TOKEN, "55", mocks["send_response"], mocks["send_html"], mocks["send_typing"]),
             call(FAKE_BOT_TOKEN, "66", mocks["send_response"], mocks["send_html"], mocks["send_typing"]),
         ]
 
     def test_builds_and_caches_sink(self):
-        sink_mod = pytest.importorskip("landline.transport.telegram.sink")
+        from landline.transport.telegram import sink as sink_mod
         transport, mocks = _make_transport()
         sink = transport.sink_for(FAKE_CHAT_ID)
         assert isinstance(sink, sink_mod.TelegramSink)

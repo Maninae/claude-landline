@@ -1,20 +1,16 @@
-"""Restart-continuation handling for the ``TelegramDaemon``.
+"""Restart-continuation handling for the ``LandlineDaemon``.
 
-- ``WORKSPACE`` resolves through the daemon module so
-  ``patch("landline.orchestrator.WORKSPACE")`` in tests still redirects here;
-  see ``batch.py`` for the shared patch-seam rationale.
-- ``RESTART_CONTINUATION_MAX_ATTEMPTS`` also resolves through ``_d`` so tests
-  that patch it via ``landline.orchestrator`` (or via ``_d`` directly) win.
+- The continuation is daemon-initiated output: it is dispatched to the
+  primary transport's owner conversation.
+- State writes go through ``daemon._persist_state`` (the daemon owns saving).
 """
 
+from landline.config import RESTART_CONTINUATION_MAX_ATTEMPTS, WORKSPACE
 from landline.runtime.logging import log
 
-from landline.orchestrator import daemon as _d
 
-
-# State-key for the consecutive-failure counter (F10 fix 2). Kept in
-# state.json so a poisoned trigger's failure count survives the crash-restart
-# doom-loop it would otherwise ride forever.
+# Consecutive-failure counter, persisted in state so a poisoned trigger's
+# count survives the crash-restart loop it would otherwise ride forever.
 _FAILURE_COUNT_KEY = "restart_continuation_failure_count"
 
 
@@ -26,10 +22,10 @@ def handle_restart_continuation(daemon) -> None:
       ``cache/inject-queue/`` during the restart window get prepended.
     - Two-phase commit: unlink ONLY after ``_inject_and_dispatch`` returns
       without raising. A dispatch-time exception leaves the file in place so
-      the next restart retries (no Telegram update_id exists to replay it).
+      the next restart retries (no transport item exists to replay it).
     - Locked-session path LEAVES the file so the payload survives until the
       next unlock/restart.
-    - F10 fix 2 (poisoned-trigger doom loop): a persistent failure counter
+    - Poisoned-trigger doom loop: a persistent failure counter
       in ``state`` breaks out of the loop after
       ``RESTART_CONTINUATION_MAX_ATTEMPTS`` consecutive failures — the
       trigger is unlinked with a LOUD log, the counter reset, and the
@@ -37,7 +33,7 @@ def handle_restart_continuation(daemon) -> None:
       that point the next restart finds no trigger and startup proceeds
       normally.
     """
-    trigger = _d.WORKSPACE / "cache" / "restart-continuation.txt"
+    trigger = WORKSPACE / "cache" / "restart-continuation.txt"
     if not trigger.exists():
         return
     try:
@@ -55,7 +51,7 @@ def handle_restart_continuation(daemon) -> None:
         if daemon.state.get(_FAILURE_COUNT_KEY, 0):
             daemon.state[_FAILURE_COUNT_KEY] = 0
             try:
-                _d.save_state(daemon.state)
+                daemon._persist_state()
             except Exception:
                 pass
         return
@@ -67,23 +63,21 @@ def handle_restart_continuation(daemon) -> None:
         return
     log("Restart continuation: injecting message to Claude")
     try:
-        daemon._inject_and_dispatch(msg, daemon.chat_id, update_ids=[])
+        daemon._inject_and_dispatch(msg, [], sink=daemon._owner_sink())
     except Exception as e:
-        # F10 fix 2: increment the persisted consecutive-failure counter
-        # BEFORE deciding whether to unlink. Persist immediately so a
-        # crash between here and the next successful dispatch doesn't
-        # reset the count.
+        # Count and persist BEFORE deciding whether to unlink, so a crash
+        # before the next successful dispatch keeps the count.
         current = int(daemon.state.get(_FAILURE_COUNT_KEY, 0) or 0)
         new_count = current + 1
         daemon.state[_FAILURE_COUNT_KEY] = new_count
         try:
-            _d.save_state(daemon.state)
+            daemon._persist_state()
         except Exception as save_error:
             log(
                 "Restart continuation: failed to persist failure counter "
                 "(count=%d): %s" % (new_count, save_error)
             )
-        if new_count >= _d.RESTART_CONTINUATION_MAX_ATTEMPTS:
+        if new_count >= RESTART_CONTINUATION_MAX_ATTEMPTS:
             # Poisoned trigger — break the doom loop. Unlink the trigger
             # (this is the ONLY sanctioned exception to the two-phase-commit
             # invariant; see CLAUDE.md "Restart-continuation is two-phase"),
@@ -99,14 +93,14 @@ def handle_restart_continuation(daemon) -> None:
                 "poisoned trigger; %s to break restart doom-loop. "
                 "Last error: %s" % (
                     new_count,
-                    _d.RESTART_CONTINUATION_MAX_ATTEMPTS,
+                    RESTART_CONTINUATION_MAX_ATTEMPTS,
                     unlink_note,
                     e,
                 )
             )
             daemon.state[_FAILURE_COUNT_KEY] = 0
             try:
-                _d.save_state(daemon.state)
+                daemon._persist_state()
             except Exception:
                 pass
         else:
@@ -116,7 +110,7 @@ def handle_restart_continuation(daemon) -> None:
                 "Restart continuation dispatch failed (attempt %d/%d, "
                 "trigger %s preserved for retry): %s" % (
                     new_count,
-                    _d.RESTART_CONTINUATION_MAX_ATTEMPTS,
+                    RESTART_CONTINUATION_MAX_ATTEMPTS,
                     trigger,
                     e,
                 )
@@ -128,7 +122,7 @@ def handle_restart_continuation(daemon) -> None:
     if daemon.state.get(_FAILURE_COUNT_KEY, 0):
         daemon.state[_FAILURE_COUNT_KEY] = 0
         try:
-            _d.save_state(daemon.state)
+            daemon._persist_state()
         except Exception:
             pass
     try:

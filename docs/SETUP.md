@@ -155,6 +155,8 @@ Start with something this minimal. Add keys as needed.
 | `reaction_acks_enabled` | `true` | Sends 👀 on receipt and 👌 on turn completion via `setMessageReaction`. Kill switch — flip to `false` if Telegram ever removes one of the emojis from the allowed set. | `false` |
 | `rejection_mode` | `"silent"` | `"silent"` sends nothing to unauthorized senders (removes the enumeration oracle). `"reply"` restores a "This bot is private." reply — useful during incident response. | `"silent"` |
 | `profile_name` | `null` | Optional cosmetic label surfaced in the `/status` header (in parentheses after `agent_name`). Purely for eyeballing WHICH daemon replied when you run more than one on the same Mac — never an auth surface. `null` keeps the header plain. | `"mineru"` |
+| `transports` | `["telegram"]` | Messaging backends the daemon starts, by registry name (`landline/transport/registry.py`). Only `"telegram"` exists today; an unknown name fails at startup. | `["telegram"]` |
+| `primary_transport` | `"telegram"` | The transport whose owner conversation receives daemon-initiated output (overflow notice, internal-error notice, restart continuation). Must be one of `transports`. | `"telegram"` |
 
 ### Custom commands
 

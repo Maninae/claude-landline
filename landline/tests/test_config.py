@@ -807,9 +807,11 @@ def test_inject_queue_dir_daemon_and_video_share_config_object():
     silently drift. Post-collapse, both aliases MUST resolve to the same
     Path object as the config canonical."""
     from landline.config import INJECT_QUEUE_DIR
+    from landline.orchestrator import batch as batch_mod
     from landline.orchestrator import daemon as daemon_mod
     from landline.media import video as video_mod
     assert daemon_mod.INJECT_QUEUE_DIR is INJECT_QUEUE_DIR
+    assert batch_mod.INJECT_QUEUE_DIR is INJECT_QUEUE_DIR
     assert video_mod._INJECT_QUEUE_DIR is INJECT_QUEUE_DIR
 
 

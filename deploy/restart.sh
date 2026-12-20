@@ -57,7 +57,7 @@ echo "Compile check ($LANDLINE_REPO/landline/**/*.py)..."
 
 echo "Import check..."
 (cd "$LANDLINE_REPO" && PYTHONPATH="$LANDLINE_REPO" LANDLINE_WORKSPACE="$LANDLINE_WORKSPACE" \
-    "$PYTHON_BIN" -c "from landline.orchestrator import TelegramDaemon; print('OK')")
+    "$PYTHON_BIN" -c "import landline.__main__; from landline.orchestrator import LandlineDaemon; print('OK')")
 
 if [ "$SKIP_TESTS" = false ]; then
     echo "Running pytest..."

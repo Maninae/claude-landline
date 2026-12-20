@@ -65,7 +65,7 @@ _WHISPER_POLL_INTERVAL_SECONDS = 0.2
 def _ensure_voice_dir() -> None:
     """Create the voice cache dir at 0o700 if missing.
 
-    Mirrors ``download_file``'s dir-prep (no umask; explicit chmod).
+    Same dir-prep as the transport's media fetch (no umask; explicit chmod).
     """
     try:
         TELEGRAM_VOICE_DIR.mkdir(

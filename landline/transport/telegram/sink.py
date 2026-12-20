@@ -25,9 +25,8 @@ from landline.transport.base import (
     StatusLine,
 )
 from landline.transport.telegram import reactions
-from landline.transport.telegram.adapter import TELEGRAM_CAPABILITIES
+from landline.transport.telegram.capabilities import TELEGRAM_CAPABILITIES, TRANSPORT_NAME
 from landline.transport.telegram.fmt import italic, pre
-from landline.transport.telegram.parse import TRANSPORT_NAME
 
 ACK_STATE_TO_EMOJI = {
     AckState.RECEIVED: config.REACTION_ACK_EMOJI,

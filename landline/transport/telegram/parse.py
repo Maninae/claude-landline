@@ -25,8 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from landline.config import VOICE_ACCEPT_TYPES
 from landline.transport.base import InboundItem, InboundKind, MediaRef
-
-TRANSPORT_NAME = "telegram"
+from landline.transport.telegram.capabilities import TRANSPORT_NAME
 
 VOICE_SOURCE_FIELDS = ("voice", "audio", "video_note")
 # Keys whose presence on an otherwise-unsupported message selects the

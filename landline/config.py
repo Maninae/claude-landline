@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from landline.transport.registry import KNOWN_TRANSPORT_NAMES
+
 
 # ---------------------------------------------------------------------------
 # Workspace + landline.json loader
@@ -132,6 +134,30 @@ def _v_custom_commands(v: Any) -> dict:
     return coerced
 
 
+def _v_transport_name(v: Any) -> str:
+    if not isinstance(v, str):
+        raise ValueError("expected string")
+    if v not in KNOWN_TRANSPORT_NAMES:
+        raise ValueError(
+            "unknown transport %r (known: %s)" % (v, ", ".join(KNOWN_TRANSPORT_NAMES))
+        )
+    return v
+
+
+def _v_transport_names(v: Any) -> list:
+    """Validate ``transports``: a non-empty list of distinct known names."""
+    if not isinstance(v, list) or not v:
+        raise ValueError("expected a non-empty list of transport names")
+    names = [_v_transport_name(name) for name in v]
+    if len(set(names)) != len(names):
+        raise ValueError("transport names must not repeat")
+    return names
+
+
+DEFAULT_TRANSPORTS = ["telegram"]
+DEFAULT_PRIMARY_TRANSPORT = "telegram"
+
+
 # Fixed allowlist of JSON keys → validator. Unknown key raises SystemExit at
 # import (fail-fast; never run half-configured).
 _ALLOWED_KEYS = {
@@ -158,6 +184,10 @@ _ALLOWED_KEYS = {
     # commands.py:_status_text; NOT used to key Keychain/paths (that's
     # keychain_account + LANDLINE_WORKSPACE).
     "profile_name": _v_str_or_none,
+    # Messaging backends to start, and the one that receives daemon-initiated
+    # output (overflow, internal error, restart continuation).
+    "transports": _v_transport_names,
+    "primary_transport": _v_transport_name,
 }
 
 
@@ -203,6 +233,12 @@ def _load_overrides(workspace: Path = None) -> dict:
             coerced[key] = _ALLOWED_KEYS[key](value)
         except ValueError as e:
             _die("bad value for %r in %s: %s" % (key, cfg_path, e))
+    transports = coerced.get("transports", DEFAULT_TRANSPORTS)
+    primary = coerced.get("primary_transport", DEFAULT_PRIMARY_TRANSPORT)
+    if primary not in transports:
+        _die("primary_transport %r in %s is not in transports %r" % (
+            primary, cfg_path, transports,
+        ))
     return coerced
 
 
@@ -314,6 +350,11 @@ REACTION_ACKS_ENABLED = _cfg("reaction_acks_enabled", True)
 REJECTION_MODE = _cfg("rejection_mode", "silent")
 REJECTION_TEXT = "This bot is private."
 
+# Messaging backends (names from landline.transport.registry). The primary
+# transport's owner conversation receives daemon-initiated output.
+TRANSPORTS = list(_cfg("transports", DEFAULT_TRANSPORTS))
+PRIMARY_TRANSPORT = _cfg("primary_transport", DEFAULT_PRIMARY_TRANSPORT)
+
 # Optional archive-extractor executable. Feature is OFF unless the deployer
 # points this at a real binary in landline.json (e.g. a mineru-side
 # safe-unzip). Contract the wrapper depends on:
@@ -338,7 +379,7 @@ RATE_LIMIT_SECONDS = 1
 STARTUP_DELAY = 3
 
 # ---------------------------------------------------------------------------
-# Hang-class hardening (Sep 2026 robustness audit — F1/F2/F3/F11)
+# Hang-class hardening
 # ---------------------------------------------------------------------------
 # The 5.5h Blender-MCP incident: a dispatched turn blocked inside a tool call
 # and produced no output for hours, yet CLAUDE_TIMEOUT never fired because
@@ -360,16 +401,16 @@ STARTUP_DELAY = 3
 # that is correct, it is making progress.
 CLAUDE_OWNED_SILENCE_TIMEOUT_SECONDS = 3600
 # Bounded write to Claude's stdin. A full pipe (Claude stopped draining) must
-# never freeze the main loop before the watchdog is even armed (F3).
+# never freeze the main loop before the watchdog is even armed.
 CLAUDE_STDIN_WRITE_TIMEOUT_SECONDS = 30
 # Poll cadence for the dispatch thread's handle.done wait loop. The loop also
 # re-checks watchdog liveness each tick so a dead watchdog can't wedge the
-# dispatcher forever (F2) — there is intentionally NO absolute wall-clock turn
+# dispatcher forever — there is intentionally NO absolute wall-clock turn
 # ceiling that could kill an actively-progressing turn.
 CLAUDE_DISPATCH_WAIT_POLL_SECONDS = 5
 # Escalating "(still working…)" notice schedule (seconds since dispatch). Gives
 # the operator a reason to /pause a suspected hang instead of silence; the last
-# interval repeats until the turn completes (F11).
+# interval repeats until the turn completes.
 STILL_WORKING_NOTICE_SCHEDULE_SECONDS = (60, 300, 900)
 
 # ---------------------------------------------------------------------------
@@ -406,8 +447,8 @@ FATAL_CRASH_PAUSE_SECONDS = 60
 # A poisoned continuation trigger (a message that reliably wedges the startup
 # dispatch) must not induce a permanent restart doom loop. After this many
 # consecutive continuation-dispatch failures the trigger is unlinked with a
-# loud log (F10). 3 (not 2) tolerates a couple of transient spawn failures
-# before discarding the operator's continuation instruction (review N4).
+# loud log. 3 (not 2) tolerates a couple of transient spawn failures
+# before discarding the operator's continuation instruction.
 RESTART_CONTINUATION_MAX_ATTEMPTS = 3
 
 # ---------------------------------------------------------------------------
@@ -419,7 +460,7 @@ POLL_ERROR_ALERT_AFTER = 300
 POLL_ERROR_LOG_EVERY_N = 12
 POLL_API_ERROR_BACKOFF_SECONDS = 2
 # Upper clamp on a server-supplied 429 Retry-After so an arbitrarily-large (or
-# hostile) value can't wedge receive for the full outage (F6). Mirrors
+# hostile) value can't wedge receive for the full outage. Mirrors
 # SEND_RETRY_AFTER_CAP on the send path — we still back off, we just never hand
 # our poll cadence to an unbounded server value.
 POLL_RETRY_AFTER_CAP_SECONDS = 300
@@ -525,7 +566,7 @@ MEDIA_CACHE_RETENTION_HOURS = {
 MEDIA_CACHE_DIR_MODE = 0o700
 
 # The startup sweep alone lets media caches grow for the daemon's multi-week
-# life (F5). A background sweeper re-runs sweep_media_caches on this interval so
+# life. A background sweeper re-runs sweep_media_caches on this interval so
 # 24h retention is actually enforced, not just applied once at boot.
 MEDIA_SWEEP_INTERVAL_SECONDS = 3600
 
@@ -627,7 +668,7 @@ CLAUDE_AUTH_ALERT_MIN_INTERVAL_SECONDS = 6 * 3600
 # (4 kills in 2 days during the Oct-2026 tccd wedge) paging them every time.
 CLAUDE_SILENCE_KILL_ALERT_MIN_INTERVAL_SECONDS = 3600
 # Same once-per-incident floor for the network-outage iMessage alert. The latch
-# lives on the daemon so it survives poller swaps (F7); this floor is the
+# lives on the Telegram transport so it survives poller swaps; this floor is the
 # defensive backstop if the reset path ever breaks.
 NETWORK_ALERT_MIN_INTERVAL_SECONDS = 6 * 3600
 

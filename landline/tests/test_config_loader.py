@@ -218,6 +218,57 @@ class TestRejectionModeValidation:
             _load_overrides(tmp_path)
 
 
+class TestTransportsValidation:
+    """``transports`` / ``primary_transport`` pick the messaging backends; a
+    name outside ``landline.transport.registry`` must fail loud at startup."""
+
+    def _load(self, tmp_path, values):
+        (tmp_path / "landline.json").write_text(json.dumps(values))
+        from landline.config import _load_overrides
+        return _load_overrides(tmp_path)
+
+    def test_known_values_accepted(self, tmp_path):
+        assert self._load(tmp_path, {
+            "transports": ["telegram"], "primary_transport": "telegram",
+        }) == {"transports": ["telegram"], "primary_transport": "telegram"}
+
+    @pytest.mark.parametrize("values", [
+        {"transports": "telegram"},
+        {"transports": []},
+        {"transports": [1]},
+        {"transports": ["telegram", "telegram"]},
+        {"primary_transport": 1},
+        {"primary_transport": None},
+    ])
+    def test_type_mismatch_raises_system_exit(self, tmp_path, values):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, values)
+
+    @pytest.mark.parametrize("values", [
+        {"transports": ["telegram", "web"]},
+        {"primary_transport": "Telegram"},
+    ])
+    def test_unknown_transport_name_raises_system_exit(self, tmp_path, values):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, values)
+
+    def test_primary_must_be_in_transports(self, tmp_path):
+        from unittest.mock import patch
+        with patch("landline.config.KNOWN_TRANSPORT_NAMES", ("telegram", "web")):
+            assert self._load(tmp_path, {"transports": ["web", "telegram"], "primary_transport": "web"})
+            with pytest.raises(SystemExit):
+                self._load(tmp_path, {"transports": ["web"]})
+
+    def test_known_names_come_from_the_registry(self):
+        from landline.transport.registry import KNOWN_TRANSPORT_NAMES
+        assert KNOWN_TRANSPORT_NAMES == ("telegram",)
+
+    def test_defaults(self):
+        from landline import config
+        assert config.TRANSPORTS == ["telegram"]
+        assert config.PRIMARY_TRANSPORT == "telegram"
+
+
 # ---------------------------------------------------------------------------
 # Subprocess tests: constants derive from _cfg + overrides applied at import
 # ---------------------------------------------------------------------------
@@ -269,6 +320,8 @@ class TestConstantsDerivedFromOverrides:
             "'wl': config.WHISPER_LANGUAGE, "
             "'re': config.REACTION_ACKS_ENABLED, "
             "'rm': config.REJECTION_MODE, "
+            "'tr': config.TRANSPORTS, "
+            "'pt': config.PRIMARY_TRANSPORT, "
             "}))"
         )
         out = _run_config_probe(tmp_path, probe)
@@ -287,6 +340,8 @@ class TestConstantsDerivedFromOverrides:
             "wl": "en",
             "re": True,
             "rm": "silent",
+            "tr": ["telegram"],
+            "pt": "telegram",
         }
 
     def test_landline_json_overrides_applied(self, tmp_path):

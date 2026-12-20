@@ -107,9 +107,8 @@ def build_daemon_under_test(stack: contextlib.ExitStack, tmp_path: Path) -> Any:
     from landline import config
     from landline.claude import ClaudeStreamShutdownHook, run_claude_streaming
     from landline.claude.failure_tracker import ClaudeFailureTracker
-    from landline.orchestrator import TelegramDaemon
-    from landline.runtime.guard import is_allowed, reject_message
-    from landline.transport.telegram import send_response, send_typing
+    from landline.orchestrator import LandlineDaemon
+    from landline.transport.registry import build_transports
 
     inject_dir = tmp_path / "inject-queue"
     inject_dir.mkdir()
@@ -128,23 +127,23 @@ def build_daemon_under_test(stack: contextlib.ExitStack, tmp_path: Path) -> Any:
         ("landline.config.REACTION_ACKS_ENABLED", True),
         ("landline.runtime.state.STATE_FILE", tmp_path / "daemon-state.json"),
         ("landline.runtime.state.PROJECT_DIR", cc_project_dir),
-        ("landline.orchestrator.daemon.INJECT_QUEUE_DIR", inject_dir),
-        ("landline.orchestrator.daemon.WORKSPACE", tmp_path),
+        ("landline.orchestrator.batch.INJECT_QUEUE_DIR", inject_dir),
+        ("landline.orchestrator.restart.WORKSPACE", tmp_path),
         ("landline.orchestrator.daemon.STARTUP_DELAY", 0),
-        ("landline.orchestrator.daemon.BackgroundPoller", make_poller),
+        # The fake poller wakes before it queues; a short idle wait keeps steps fast.
+        ("landline.orchestrator.daemon.WAKE_WAIT_SECONDS", 0.02),
+        ("landline.transport.telegram.adapter.BackgroundPoller", make_poller),
         ("landline.claude.persistent.CLAUDE", FAKE_CLAUDE_BINARY),
     ):
         stack.enter_context(patch(target, value))
 
     with patch("signal.signal"):  # keep pytest's own SIGINT handler
-        daemon = TelegramDaemon(
+        daemon = LandlineDaemon(
             run_claude_fn=run_claude_streaming,
             shutdown_hook=ClaudeStreamShutdownHook(),
             failure_tracker=ClaudeFailureTracker(),
-            send_response_fn=send_response,
-            send_typing_fn=send_typing,
-            guard_fn=is_allowed,
-            reject_fn=reject_message,
+            transport_factory=lambda context: build_transports(["telegram"], context),
+            primary_transport="telegram",
         )
     run_thread = threading.Thread(target=daemon.run, name="golden-daemon-run", daemon=True)
 
