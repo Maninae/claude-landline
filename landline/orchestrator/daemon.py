@@ -249,16 +249,30 @@ class LandlineDaemon:
     # Main loop
 
     def _drain_all(self) -> List[InboundItem]:
+        """Drain every transport; one transport raising never crashes the loop or starves the rest."""
         items: List[InboundItem] = []
         for transport in self._transports.values():
-            items.extend(transport.drain())
+            try:
+                items.extend(transport.drain())
+            except Exception as drain_error:
+                log(f"Transport {transport.name} drain failed: {drain_error}")
         return items
+
+    def _check_transport_health(self) -> None:
+        """Run every transport's health check; a raise is logged, never fatal."""
+        for transport in self._transports.values():
+            try:
+                transport.check_health()
+            except Exception as health_error:
+                log(f"Transport {transport.name} health check failed: {health_error}")
 
     def _apply_overflow_cap(self, items: List[InboundItem]) -> List[InboundItem]:
         """Keep the first ``MAX_QUEUED_UPDATES`` items; notify the owner, then commit the rest.
 
         - One budget across every kind, so photo spam can't bypass it. Counts
-          items: transport-local skips were already consumed during drain.
+          items only: transport-local skips (edits, strangers) are consumed during
+          drain and no longer use up the budget (before the transport seam, raw
+          updates counted, so a burst padded with edits could drop owner messages).
         - The notice goes ONLY to the owner conversation, never to a sender.
         - Send BEFORE committing the dropped items; a failed send leaves them uncommitted.
         """
@@ -337,8 +351,7 @@ class LandlineDaemon:
             while self.running:
                 self._wake_event.wait(WAKE_WAIT_SECONDS)
                 self._wake_event.clear()
-                for transport in self._transports.values():
-                    transport.check_health()
+                self._check_transport_health()
                 items = self._drain_all()
                 if not items:
                     continue

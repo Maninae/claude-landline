@@ -161,38 +161,62 @@ class TelegramTransport:
 
         - Stops early once a stop was signaled (the remainder stays uncommitted).
         - Unauthorized: log, commit, THEN reject reply (into the sender's chat).
+          At most ``MAX_QUEUED_UPDATES`` reject replies per call, so a stranger's
+          flood cannot stall the main loop in ``rejection_mode: reply``.
         - No reaction or reply is ever sent for a skip besides ``reject_fn``.
+        - A raise while triaging one update (e.g. the state file cannot be
+          written) is logged and that update is released for redelivery; the
+          rest of the drain continues and the daemon never crashes here.
         """
         items: List[InboundItem] = []
+        reject_replies_sent = 0
         for update in updates:
             if self._stopping:
                 break
-            parsed = parse_update(update)
-            update_id = parsed.update_id
-            if parsed.skip is ParseSkip.NO_MESSAGE:
-                self._commit_update_id(update_id)
+            try:
+                item, rejected_chat_id = self._triage_update(update)
+            except Exception as triage_error:
+                update_id = update.get("update_id", 0) if isinstance(update, dict) else 0
+                log(f"Update triage failed for update {update_id}, releasing for re-delivery: {triage_error}")
+                if self._poller is not None and isinstance(update_id, int):
+                    self._poller.discard_queued_ids([update_id])
                 continue
-            if parsed.skip is ParseSkip.MISSING_CHAT_ID:
-                log(f"Dropping message with missing chat.id: update fields={list(parsed.message_keys)}")
-                self._commit_update_id(update_id)
+            if rejected_chat_id is not None:
+                if reject_replies_sent < config.MAX_QUEUED_UPDATES:
+                    reject_replies_sent += 1
+                    self._reject_fn(self.token, rejected_chat_id)
                 continue
-            if parsed.skip is ParseSkip.MISSING_FROM_ID:
-                log(
-                    "Dropping message with missing from.id: "
-                    f"chat_id={parsed.chat_id}, update_id={update_id}"
-                )
-                self._commit_update_id(update_id)
-                continue
-            if not self._guard_fn(parsed.user_id):
-                log(
-                    "Rejected message from unauthorized user: "
-                    f"from_id={parsed.user_id}, chat_id={parsed.chat_id}"
-                )
-                self._commit_update_id(update_id)
-                self._reject_fn(self.token, parsed.chat_id)
-                continue
-            items.append(parsed.item)
+            if item is not None:
+                items.append(item)
         return items
+
+    def _triage_update(self, update: Dict) -> Tuple[Optional[InboundItem], Optional[str]]:
+        """Classify one update: (item, None), a committed skip (None, None), or an
+        unauthorized sender already committed (None, chat_id to reject)."""
+        parsed = parse_update(update)
+        update_id = parsed.update_id
+        if parsed.skip is ParseSkip.NO_MESSAGE:
+            self._commit_update_id(update_id)
+            return None, None
+        if parsed.skip is ParseSkip.MISSING_CHAT_ID:
+            log(f"Dropping message with missing chat.id: update fields={list(parsed.message_keys)}")
+            self._commit_update_id(update_id)
+            return None, None
+        if parsed.skip is ParseSkip.MISSING_FROM_ID:
+            log(
+                "Dropping message with missing from.id: "
+                f"chat_id={parsed.chat_id}, update_id={update_id}"
+            )
+            self._commit_update_id(update_id)
+            return None, None
+        if not self._guard_fn(parsed.user_id):
+            log(
+                "Rejected message from unauthorized user: "
+                f"from_id={parsed.user_id}, chat_id={parsed.chat_id}"
+            )
+            self._commit_update_id(update_id)
+            return None, parsed.chat_id
+        return parsed.item, None
 
     def commit_item(self, item: InboundItem) -> None:
         """Durably advance the cursor past ``item`` (never redelivered after this)."""

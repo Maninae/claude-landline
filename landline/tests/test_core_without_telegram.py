@@ -372,3 +372,16 @@ class TestImportBoundary:
             if import_pattern.search(path.read_text(encoding="utf-8")):
                 offenders.append(str(relative))
         assert offenders == []
+
+
+class TestTransportFailuresAreContained:
+    def test_drain_raise_is_logged_and_other_transports_still_drain(self, core):
+        daemon, transport, _ = core
+        broken = MagicMock()
+        broken.name = "broken"
+        broken.drain.side_effect = RuntimeError("boom")
+        broken.check_health.side_effect = RuntimeError("boom")
+        daemon._transports = {"broken": broken, transport.name: transport}
+        transport.deliver(make_item(1, text="hi"))
+        daemon._check_transport_health()
+        assert [item.item_id for item in daemon._drain_all()] == ["1"]

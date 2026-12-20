@@ -339,7 +339,12 @@ consumer live in
 - Max `MAX_QUEUED_UPDATES` (30) drained items per loop iteration;
   overflow gets a "dropped N messages" notice to the owner conversation.
   `_apply_overflow_cap` runs in `run()` AFTER drain, BEFORE
-  classification — every kind shares one budget.
+  classification — every kind shares one budget. The budget counts
+  items only: transport-local skips (edits, strangers) are consumed
+  during drain and never use it. Telegram caps reject replies at the
+  same 30 per drain. A transport's `drain()` / `check_health()` raising
+  is logged and contained (`_drain_all`, `_check_transport_health`);
+  Telegram releases a single update whose triage raised for redelivery.
 - A transport's wake/pause callbacks are O(1), non-blocking, and
   exception-isolated (Telegram: an `on_update_queued` exception must NOT
   increment `consecutive_error_count`). `wake()` only AFTER the item is
@@ -430,7 +435,7 @@ Before ANY change, run the full suite and verify it passes:
 cd claude-landline && /usr/bin/python3 -m pytest landline/tests/ -q
 ```
 
-The suite is 1 557 tests covering unit / integration / regression paths
+The suite is 1 561 tests covering unit / integration / regression paths
 for every subsystem, including the desync-regression tests that make
 `StreamPump` load-bearing. Test isolation (autouse fixtures that
 redirect the workspace, log path, Keychain, and network) is itself

@@ -589,3 +589,40 @@ class TestCheckHealth:
         assert factory.call_count == 3
         assert mock_alert.call_count == 1
         assert factory.call_args.kwargs["initial_network_failure_start_at"] is not None
+
+
+class TestDrainRobustness:
+    """Triage failures are contained per update; stranger floods are bounded."""
+
+    def test_triage_failure_releases_that_update_and_keeps_the_rest(self):
+        transport, mocks = _make_transport()
+        transport._poller = MagicMock()
+        mocks["context"].persist_state.side_effect = [OSError("disk full"), None, None]
+        updates = [
+            make_telegram_update(5, "edited", is_edit=True),
+            make_telegram_update(6, "hello"),
+        ]
+        with patch.object(adapter_mod, "log") as mock_log:
+            items = transport.items_from_updates(updates)
+        assert [item.item_id for item in items] == ["6"]
+        transport._poller.discard_queued_ids.assert_called_once_with([5])
+        logged = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+        assert "releasing for re-delivery" in logged
+        assert "edited" not in logged and "hello" not in logged
+
+    def test_reject_replies_are_capped_per_drain(self):
+        transport, mocks = _make_transport(guard=MagicMock(return_value=False))
+        updates = [make_telegram_update(i, "spam", from_id=999) for i in range(1, config.MAX_QUEUED_UPDATES + 6)]
+        items = transport.items_from_updates(updates)
+        assert items == []
+        assert mocks["reject"].call_count == config.MAX_QUEUED_UPDATES
+        assert mocks["context"].state["last_update_id"] == config.MAX_QUEUED_UPDATES + 5
+
+    def test_skips_do_not_count_toward_the_owner_item_budget(self):
+        guard = MagicMock(side_effect=lambda user_id: user_id != 999)
+        transport, _ = _make_transport(guard=guard)
+        updates = [make_telegram_update(i, "msg %d" % i) for i in range(1, config.MAX_QUEUED_UPDATES + 1)]
+        updates.append(make_telegram_update(100, "edit", is_edit=True))
+        updates.append(make_telegram_update(101, "stranger", from_id=999))
+        items = transport.items_from_updates(updates)
+        assert len(items) == config.MAX_QUEUED_UPDATES

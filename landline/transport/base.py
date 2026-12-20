@@ -136,7 +136,8 @@ class InboundItem:
 
 @dataclass(frozen=True)
 class TransportCapabilities:
-    """What a backend can render. The core reads these; it never sniffs names."""
+    """What a backend can render. Declared now; the core does not read them yet
+    (Phase 1 has one backend). Branch on these, never on transport names."""
 
     max_message_chars: int          # Telegram 4096
     markup: str                     # "telegram_html" | "markdown"

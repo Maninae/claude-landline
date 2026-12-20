@@ -93,11 +93,7 @@ def _sweep_telegram_image_cache(
     image_dir: Any = TELEGRAM_IMAGE_DIR,
     retention_hours: float = TELEGRAM_IMAGE_RETENTION_HOURS,
 ) -> int:
-    """Back-compat wrapper — sweep a single dir (defaults to image cache).
-
-    Kept so ``landline.orchestrator._sweep_telegram_image_cache`` stays
-    importable and existing tests keep passing. Startup uses ``sweep_media_caches``.
-    """
+    """Sweep a single dir (defaults to the image cache); startup uses ``sweep_media_caches``."""
     return _sweep_dir(image_dir, retention_hours)
 
 
