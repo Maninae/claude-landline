@@ -21,7 +21,7 @@ Python 3.9, stdlib only.
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from landline.config import VOICE_ACCEPT_TYPES
 from landline.transport.base import InboundItem, InboundKind, MediaRef

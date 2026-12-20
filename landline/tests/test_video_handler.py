@@ -32,7 +32,7 @@ from landline.tests.media_items import (
     item_from_message,
     make_media_host,
 )
-from landline.transport.base import AckState, InboundKind, MediaRef
+from landline.transport.base import InboundKind, MediaRef
 
 
 # ---------------------------------------------------------------------------

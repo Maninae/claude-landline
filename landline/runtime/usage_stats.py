@@ -30,7 +30,6 @@ import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
-from landline import config
 from landline.config import (
     TIMEZONE,
     USAGE_STATS_FILE,

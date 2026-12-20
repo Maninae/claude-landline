@@ -10,7 +10,7 @@ drives the chunker and forwards each piece through ``_send_with_retry``.
 
 import html
 import re
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 
 def _utf16_len(s: str) -> int:
@@ -112,18 +112,6 @@ def _scan_open_tags_at(s: str, idx: int) -> Tuple[List[str], List[str]]:
         else:
             simple_stack.append(name)
     return simple_stack, complex_stack
-
-
-def _open_simple_tags_at(s: str, idx: int) -> Optional[List[str]]:
-    """Simple reopenable tags open at ``idx``, or ``None`` if unsafe to split.
-
-    Unsafe = a complex/attribute-bearing tag is open at ``idx``. A complex
-    tag that closed BEFORE ``idx`` does not poison the cut.
-    """
-    simple_stack, complex_stack = _scan_open_tags_at(s, idx)
-    if complex_stack:
-        return None
-    return simple_stack
 
 
 def _strip_tags(s: str) -> str:

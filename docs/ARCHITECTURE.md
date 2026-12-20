@@ -1,9 +1,11 @@
 # Architecture
 
-Landline is a Python 3.9, stdlib-only, macOS-targeted daemon. It bridges
-Telegram to a **persistent** headless Claude Code subprocess so that a phone
-becomes the front door to an always-on agent on your workstation. This
-document walks the moving parts and the invariants that keep them honest.
+Landline is a Python 3.9, stdlib-only, macOS-targeted daemon. It bridges a
+messaging backend (Telegram today) to a **persistent** headless Claude Code
+subprocess so that a phone becomes the front door to an always-on agent on
+your workstation. This document walks the moving parts and the invariants
+that keep them honest. The messaging seam itself (contract, ownership, how
+to add a backend) is documented in [`transport.md`](transport.md).
 
 If you're new to the codebase, skim this end-to-end before diving in. The
 StreamPump section in particular is the load-bearing story of the whole
@@ -16,43 +18,43 @@ repo — the design there is not incidental.
 ```mermaid
 flowchart TB
     tg[Telegram Bot API]
-    poll["BackgroundPoller thread<br/>(long-poll 30s)"]
-    dedup["dedup set + cursor"]
-    orch["Orchestrator main loop<br/>(single-threaded)"]
+    poll["TelegramTransport<br/>BackgroundPoller thread (long-poll 30s)<br/>dedup set + cursor, parse, guard"]
+    orch["LandlineDaemon main loop<br/>(single-threaded, InboundItems)"]
     classify{"classify batch<br/>/pause? locked?<br/>photo / voice / doc?<br/>text?"}
     dispatcher[ClaudeDispatcher]
     proc(("Claude Code<br/>subprocess"))
     pump["StreamPump<br/>ONE reader for the<br/>process's whole life"]
-    sender["StreamSender<br/>per-chat FIFO<br/>one worker thread"]
-    xport["telegram.transport<br/>(chunker, spool,<br/>429 / Retry-After)"]
+    sender["StreamSender<br/>per-conversation FIFO<br/>one worker thread"]
+    sink["TelegramSink<br/>(markdown / status HTML / acks)"]
+    xport["transport.telegram.transport<br/>(chunker, spool,<br/>429 / Retry-After)"]
     react["reactions 👀 / 👌"]
     out[Telegram sendMessage]
 
-    tg --> poll --> dedup --> orch --> classify
+    tg --> poll -->|drain| orch --> classify
     classify -->|text batch| dispatcher
     dispatcher -->|persistent stdin| proc
     proc -->|persistent stdout| pump
     pump -->|dispatched turn text| sender
     pump -->|unsolicited turn text| sender
-    sender --> xport --> out
-    dispatcher --> react
-    orch --> react
+    sender --> sink --> xport --> out
+    dispatcher -->|Sink.ack| sink
+    orch -->|Sink.ack| sink
+    sink --> react
 ```
 
 A dispatched turn round-trips through the same pump and sender that also
-carry background-turn output. Everything downstream of the orchestrator is
+carry background-turn output. Everything downstream of the coordinator is
 built to keep those two streams from stepping on each other.
 
 ---
 
 ## Module map
 
-The package is 41 focused modules across five subpackages (excluding
+The package is 52 focused modules across six subpackages (excluding
 `__init__.py` files and the `tests/` tree). Each subpackage groups one
-concern; `orchestrator/` is the coordinator. Two thin facade `__init__.py`
-modules (`landline.claude`, `landline.transport.telegram`) exist to keep import paths
-stable across internal refactors — always import from the subpackage
-facade, never the sub-module.
+concern; `orchestrator/` is the coordinator. `landline.claude` is a facade
+`__init__.py` (the canonical import and patch path for the Claude core);
+every other package is imported from its owning sub-module.
 
 **This is the single canonical module table for the repo.** Both
 `CLAUDE.md` and `README.md` link here rather than duplicating it.
@@ -61,19 +63,18 @@ facade, never the sub-module.
 
 | Module | Purpose |
 |---|---|
-| `__main__.py` | Entry point — PID flock, fatal-crash pause, top-level wiring |
+| `__main__.py` | Entry point — PID flock, fatal-crash pause, top-level wiring (`build_configured_transports` → `LandlineDaemon`) |
 | `config.py` | Constants + `landline.json` loader — no side effects on import |
-| `telegram_fmt.py` | Three-line compat shim (`from landline.transport.telegram.fmt import *`) for out-of-tree cron scripts |
+| `telegram_fmt.py` | Compat shim (`from landline.transport.telegram.fmt import *`) for out-of-tree delivery scripts |
 
 ### `orchestrator/` — daemon coordinator
 
 | Module | Purpose |
 |---|---|
-| `__init__.py` | Facade — delegates attribute access to `daemon.py` so `patch("landline.orchestrator.X")` reaches the coordinator's globals |
-| `daemon.py` | `TelegramDaemon` class — init / lifecycle / cursor / main loop / thin delegators |
-| `batch.py` | Module-level batch functions (`process_update_batch`, `run_batch_classification_and_dispatch`, `handle_pause_updates`, `process_commands`, `check_lock_gate`, `inject_and_dispatch`, `process_text_batch`, `coalesce_messages`, `consume_stranded_pause_flag`) — all take `daemon` as first arg; state stays on the daemon object |
+| `__init__.py` | Re-exports `LandlineDaemon` |
+| `daemon.py` | `LandlineDaemon` — state, transports, host API for handlers (`_sink_for_item`, `_owner_sink`, `_commit_item`, `_fetch_media`, `_check_lock_gate`, `_inject_and_dispatch`, `_ack`), overflow cap, batch-error release, main loop |
+| `batch.py` | Per-batch pipeline (`process_item_batch`, `classify_and_dispatch`, `handle_pause_items`, `process_unlock_attempts`, `process_commands`, `check_lock_gate`, `inject_and_dispatch`, `process_text_batch`, `coalesce_messages`, `consume_stranded_pause_flag`) — all take `daemon` as first arg; state stays on the daemon object |
 | `restart.py` | `handle_restart_continuation` — the two-phase trigger-file unlink |
-| `poller_health.py` | `check_poller_liveness` + `replace_poller_in_place` — in-process swap of the poller when the long-poll socket goes stale |
 
 ### `claude/` — Claude subprocess I/O + turn lifecycle
 
@@ -81,41 +82,58 @@ facade, never the sub-module.
 |---|---|
 | `__init__.py` | Facade re-exporting the Claude-core sub-modules (canonical import path) |
 | `persistent.py` | `PersistentClaude` subprocess manager + singleton + live session-id ownership |
-| `pump.py` | `StreamPump` — the sole stdout reader; turn demux + unsolicited-turn delivery |
-| `streaming.py` | `run_claude_streaming` turn lifecycle (register handle → wait) + watchdog + typing |
-| `dispatch.py` | `ClaudeDispatcher` — call lifecycle, backoff, finalization, session-id decisions |
+| `pump.py` | `StreamPump` — the sole stdout reader; turn demux + unsolicited-turn delivery to the idle route (last dispatched sink) |
+| `streaming.py` | `run_claude_streaming(sink, ...)` turn lifecycle (register handle → wait) + watchdog + typing |
+| `dispatch.py` | `ClaudeDispatcher` — call lifecycle, backoff, finalization, session-id decisions, DONE acks |
 | `predicates.py` | `looks_like_stale_session`, `looks_like_pruned_resume`, `is_result_successful`, `_stderr_looks_like_auth_failure` — pure decision helpers |
 | `failure_notices.py` | Leaf — the per-turn failure notice strings + `failed_turn_notice_text` precedence (which single line a failed turn earns) |
-| `sender.py` | `StreamSender` + worker loop + queue constants (text + status, one ordered queue) |
-| `registry.py` | Per-chat long-lived sender registry + `try_enqueue_chat_notice` |
-| `tool_status.py` | tool_use → status-line formatters |
+| `sender.py` | `StreamSender(sink)` + worker loop + queue constants (text + `StatusLine`s, one ordered queue) |
+| `registry.py` | Long-lived sender registry keyed by `sink.conversation_key` + `try_enqueue_chat_notice` / `try_enqueue_or_send` |
+| `tool_status.py` | tool_use → `StatusLine` formatters |
 | `failure_tracker.py` | Consecutive-failure tracker + exponential backoff state machine |
 | `pause_flag.py` | `PauseFlag` — generation-aware `/pause` interrupt flag |
 | `types.py` | Leaf — `ClaudeStreamResult` only; breaks the `dispatch`↔`streaming` cycle. No imports from the rest of `landline.claude` |
 
-### `telegram/` — Telegram I/O
+### `transport/` — the messaging seam
 
 | Module | Purpose |
 |---|---|
-| `__init__.py` | Facade re-exporting the Telegram I/O sub-modules |
+| `base.py` | The pinned contract: `InboundItem`, `MediaRef`, `InboundKind`, `StatusLine`, `AckState`, `TransportCapabilities`, `TransportHooks`, `TransportContext`, `Transport`, `Sink` |
+| `registry.py` | Name → backend builder (`TRANSPORT_BUILDERS`, `build_transports`); the only core-side module that imports a backend (lazily) |
+
+### `transport/telegram/` — the Telegram backend
+
+| Module | Purpose |
+|---|---|
+| `__init__.py` | Re-exports the three wire senders (`send_response`, `send_html`, `send_typing`) for `registry.py` |
+| `adapter.py` | `TelegramTransport` — owns the poller, cursor commit, transport-local skips, `/pause` fast path, health checks, spool replayer lifecycle |
+| `parse.py` | Pure update → `InboundItem` / `ParseSkip` classification (kind precedence, `extract_user_id`) |
+| `sink.py` | `TelegramSink` — markdown via `send_response`, status/notice HTML via `send_html`, acks as reactions |
+| `capabilities.py` | Leaf — `TRANSPORT_NAME` + `TELEGRAM_CAPABILITIES` |
+| `health.py` | `NetworkOutageLatch` + `swap_poller` (in-process replacement of a stalled poller) |
+| `guard.py` | Allowlist gate on `from.id` — fail-closed, 60s Keychain cache; reject reply per `rejection_mode` |
 | `transport.py` | HTTP path — `telegram_api`, `send_response`, 429 / Retry-After, bounded retry, `_send_chunk` + `_send_with_retry` |
 | `typing.py` | `send_typing` + thread-local pooled `HTTPSConnection` for `sendChatAction` |
-| `chunker.py` | Tag-aware HTML chunker + `send_html` (Telegram 4096 / UTF-16 safe) |
+| `chunker.py` | Markdown chunker + tag-aware HTML chunker + `send_html` (Telegram 4096 / UTF-16 safe) |
 | `download.py` | `download_file` — `getFile` + byte-capped streaming |
 | `poller.py` | `BackgroundPoller` — long-poll thread, bounded dedup set, cursor advance |
 | `reactions.py` | 👀 received → 👌 done — single FIFO worker, fire-and-forget |
-| `spool.py` | Disk-backed at-least-once outbound send spool |
-| `fmt.py` | Shared markdown → Telegram HTML formatter |
+| `spool.py` | Disk-backed at-least-once outbound send spool + `OutboundSpoolReplayer` |
+| `fmt.py` | Shared markdown → Telegram HTML formatter + `bold` / `italic` / `code` / `pre` helpers |
 
 ### `media/` — inbound media handlers
 
 | Module | Purpose |
 |---|---|
-| `photo.py` | Photo batch processing + album grouping + download dispatch |
-| `voice.py` | Voice / audio pipeline — download → transcribe → delimited dispatch |
+| `photo.py` | Photo batch processing + album grouping + lazy fetch + dispatch |
+| `voice.py` | Voice / audio pipeline — lazy fetch → transcribe → delimited dispatch |
 | `transcribe.py` | Local whisper subprocess wrapper (timeout, pause-aware kill) |
-| `document.py` | Document pipeline — sanitized basenames, XML-delimited untrusted filenames, allowlisted types |
-| `cache.py` | `cache/telegram_images/` age-based retention sweep |
+| `document.py` | Document pipeline — XML-delimited untrusted filenames, allowlisted types, zip-archive branch |
+| `extract.py` | External archive-extractor subprocess wrapper (containment-checked manifest) |
+| `video.py` | Video pipeline — background fetch, then a prompt dropped into the inject queue |
+| `filenames.py` | `safe_basename` — sanitizer for sender-supplied (UNTRUSTED) filenames |
+| `common.py` | Helpers shared by the handlers (`clear_acks`, `file_timestamp`, `format_size`, `neutralize_for_frame`) |
+| `cache.py` | Age-based retention sweep of the media cache dirs + `MediaCacheSweeper` thread |
 
 ### `runtime/` — plumbing shared by everything
 
@@ -124,12 +142,11 @@ facade, never the sub-module.
 | `state.py` | Atomic state save, conversation log append, JSONL usage parse |
 | `logging.py` | Rotating file + stdout logger |
 | `security.py` | `keychain_get` / `keychain_get_status` wrappers |
-| `guard.py` | Allowlist gate — fail-closed, 60s Keychain cache |
 | `notifications.py` | iMessage alerts (poller stall, Claude auth expiry) — off-thread osascript |
 | `inject.py` | Just-in-time context queue prepended to next Claude turn |
-| `commands.py` | `CommandRouter` — `/new`, `/status`, unknown |
+| `commands.py` | `CommandRouter` — `/new`, `/status`, `/context`, `/doctor`, custom commands, unknown |
 | `lock.py` | `LockManager` — passphrase, lockout, idle expiry |
-| `batch_classifier.py` | Update-batch classification (Pass 1) + `_is_pause_command` |
+| `batch_classifier.py` | `classify_items` — buckets one batch of `InboundItem`s; unsupported notice, document gate, length cap, RECEIVED acks inline |
 | `usage_stats.py` | Per-day turn / token / notional-cost counters surfaced in `/status` |
 
 ---
@@ -174,7 +191,7 @@ else may read that pipe.
   — dispatched or unsolicited — opens with `init`.
 - **Dispatched turns register a `TurnHandle` BEFORE their stdin write.**
   The next `init` after registration is attributed to that handle. Events
-  route to the per-chat `StreamSender` AND accumulate on the handle; its
+  route to the per-conversation `StreamSender` AND accumulate on the handle; its
   `result` completes the handle.
 - **Unregistered blocks are unsolicited.** Their text is routed to the
   chat's sender immediately — background subagent results reach the
@@ -249,7 +266,7 @@ process killed while a dispatch waits behind it.
 
 The final-result tail and the turn-boundary flush happen on the **pump
 thread**, before the handle completes. The pump must be the sole producer
-of turn content on the per-chat sender. If the dispatch thread appended
+of turn content on the per-conversation sender. If the dispatch thread appended
 the tail after `handle.done.wait()`, a back-to-back unsolicited block
 already sitting in the pipe would race its text in between this turn's
 deltas and the tail/flush — welding background text into this turn's
@@ -319,13 +336,14 @@ operator can distinguish "my messages" cost from "background" cost.
 
 Claude's output is not just text — a single turn interleaves prose deltas
 with tool-status lines ("running Bash: `ls -la`", "reading `foo.py`").
-Both go to Telegram, and their relative order matters: a status line
+Both go to the same conversation, and their relative order matters: a status line
 about a tool call needs to arrive before the reply that references its
 result.
 
-The chosen design is one FIFO queue and one worker thread per chat, both
-long-lived for the daemon's whole life. The queue carries `(tag, payload)`
-tuples where `tag` is TEXT or STATUS. The worker coalesces same-type
+The chosen design is one FIFO queue and one worker thread per conversation,
+both long-lived for the daemon's whole life. The queue carries `(tag, payload)`
+tuples where `tag` is TEXT (markdown) or STATUS (a `StatusLine`); the sink
+renders both. The worker coalesces same-type
 runs (text with `STREAM_BUFFER_WINDOW`, status with
 `STATUS_BUFFER_WINDOW`) and forces a flush on every type transition —
 that's what preserves the ordering guarantee across two heterogeneous
@@ -333,16 +351,16 @@ streams without any cross-thread synchronization primitives.
 
 ### Why long-lived, not per-turn
 
-Senders are **long-lived, one per chat**, kept in a module-level registry
-keyed by `chat_id` (`landline/claude/registry.py`). They are NOT created
+Senders are **long-lived, one per conversation**, kept in a module-level
+registry keyed by `sink.conversation_key` (`landline/claude/registry.py`). They are NOT created
 per turn. This kills the whole drain-stall / desync class of bugs:
 
 - One FIFO queue + one worker per chat ⇒ bubbles deliver in enqueue order
-  **across turns**. Dispatch is single-threaded (`orchestrator.run()`),
+  **across turns**. Dispatch is single-threaded (`LandlineDaemon.run()`),
   so turn N fully enqueues (including its trailing FLUSH) before turn
   N+1 begins.
 - End-of-turn calls `sender.flush()` — a non-blocking FLUSH boundary,
-  **never** `close()`. The dispatch thread never blocks on Telegram's
+  **never** `close()`. The dispatch thread never blocks on the wire's
   send rate. A slow turn delays the *next* turn's bubbles in order — it
   never freezes the daemon, drops, or reorders them. The old per-turn
   blocking `close()` was what stalled the dispatch thread up to 30 s
@@ -362,7 +380,8 @@ per turn. This kills the whole drain-stall / desync class of bugs:
 Notices generated by the daemon itself — "(Paused.)", "(Still working…)",
 context-window warnings, empty-response fallbacks, the per-turn
 failed-turn notices — enqueue through
-`try_enqueue_chat_notice(chat_id, html=/text=)`. They land **after** any
+`try_enqueue_chat_notice(sink, notice=/text=)` (a notice becomes a NOTICE
+`StatusLine` in the status bucket). They land **after** any
 draining bubbles, preserving the invariant that a status line about a
 tool arrives before its reply. Each caller keeps a direct-send fallback
 for the case when no live sender exists yet (before the first turn to a
@@ -372,11 +391,11 @@ Out-of-band **health alerts** (backoff gate, "Claude unavailable") stay
 direct-send. Immediate delivery beats ordering when the queue itself
 might be the thing that's stuck.
 
-### Sender fallback goes through iMessage, not Telegram
+### Sender fallback goes through iMessage, not the chat
 
-When the per-chat text-send callable fails N times in a row, the sender's
-"we lost your reply" fallback notice used to re-use `self._text_send_fn`
-— the very callable that just failed. That notice reliably never landed.
+When the sink's text send fails N times in a row, the sender's
+"we lost your reply" fallback notice used to re-use the same send path
+— the very path that just failed. That notice reliably never landed.
 `_record_emit_failure` now routes the alert through
 `landline.runtime.notifications` (async iMessage) so the operator hears
 about it even when Telegram is the thing that's broken.
@@ -503,11 +522,15 @@ silent drops.
 
 ## Reactions — 👀 → 👌
 
-Two Bot API `setMessageReaction` calls per turn:
+The core sets receipts through `Sink.ack(ack_refs, AckState)`;
+`TelegramSink` turns them into Bot API `setMessageReaction` calls, two per
+turn:
 
-- 👀 (eyes) at classify time, once the update passes the guard and the
-  lock is unlocked. Tells the operator "I saw this; queued or working".
-- 👌 (OK hand) on turn completion.
+- 👀 (`RECEIVED`) at classify time (`batch_classifier.ack_received`), once
+  the item is accepted content. Tells the operator "I saw this; queued or
+  working".
+- 👌 (`DONE`) on turn completion; `CLEARED` removes the receipt on a
+  bail-out.
 
 This runs on a single persistent worker thread draining a FIFO queue.
 SET / CLEAR pairs for the same message must never race each other on
@@ -517,23 +540,23 @@ FIFO and single-worker rather than a thread pool.
 Reactions are fire-and-forget: a failure must never delay or fail message
 processing. The reaction path is entirely off the dispatch critical path.
 
-### The ack_message_ids contract
+### The ack_refs contract
 
-`ack_message_ids` names ONLY the Telegram message_ids actually being
+`ack_refs` (on `send_to_claude`) names ONLY the inbound items actually being
 dispatched in this turn — passed by each media handler from the
 messages it's dispatching right now. On a successful finalize,
-`ClaudeDispatcher` fires 👌 on exactly those ids.
+`ClaudeDispatcher` fires DONE on exactly those refs.
 
 - Mixed batches (voice + text, photo + text, multi-doc) each get their
   own dispatch. A failed dispatch (e.g. whisper failure) never lets a
   later successful dispatch cross-pollinate 👌 onto messages that were
   never processed.
-- The per-batch tracker (`_batch_ack_message_ids`) is populated by the
+- The per-batch tracker (`_batch_acked_items`) is populated by the
   classifier for observability/tests but NOT read in
-  `inject_and_dispatch`; the caller owns which ids to ack for its own
+  `inject_and_dispatch`; the caller owns which refs to ack for its own
   dispatch. Callers with no ids (e.g. restart continuation) pass
   `None` / empty.
-- Dispatched ids are popped from the per-batch tracker so a subsequent
+- Dispatched items are popped from the per-batch tracker so a subsequent
   dispatch in the same batch (e.g. text after voice) cannot see them
   and re-👌 messages that don't belong to it.
 - Backoff-queue hardening: drained-queue entries were 👀-acked when
@@ -564,23 +587,27 @@ Two mitigations:
 - **Timeout on `urllib`.** The poller passes `POLL_TIMEOUT + 10` to
   `urlopen`. A truly wedged socket can evade this — some macOS TCP
   states don't fire the read timeout — but it catches most cases.
-- **In-process replacement.** The main loop tracks
-  `poller.last_successful_poll_at`. If no successful poll lands within
+- **In-process replacement.** `TelegramTransport.check_health()` (called
+  every main-loop iteration, rate-limited to
+  `POLL_STALE_CHECK_INTERVAL_SECONDS`) reads
+  `poller.last_successful_poll()`. If no successful poll lands within
   `POLL_STALE_ALERT_THRESHOLD_SECONDS` (7 minutes, comfortably past
   `POLL_TIMEOUT` (30 s) + `POLL_ERROR_BACKOFF_MAX` (300 s)), the
-  orchestrator swaps the poller in place while preserving the dedup-set
+  transport swaps the poller in place while preserving the dedup-set
   and cursor state. The replacement is invisible to Telegram — no
   update is lost, no cursor rewinds.
 
-### In-process swap sequence (`replace_poller_in_place`)
+### In-process swap sequence (`health.swap_poller`)
 
 1. `signal_stop()` the old poller. Never `stop()` — its join can wait
    `POLL_TIMEOUT + 5`, stalling the main loop on top of an
    already-stalled poller.
 2. Snapshot the dedup set and cursor.
-3. Construct the new poller with the snapshotted cursor.
+3. Construct the new poller with the snapshotted cursor and the
+   transport's callbacks (`_make_poller`), seeded with the outage start
+   from `NetworkOutageLatch` so a mid-outage swap never re-fires the alert.
 4. Hand the dedup snapshot to the new poller.
-5. Attach a fresh `_on_update_queued` callback.
+5. Forward the old poller's queued updates (below).
 6. Start the new poller.
 7. Let the old poller thread die on its next timeout (daemonized).
 
@@ -727,16 +754,16 @@ in the chat the turn came from. Policy lives in
 ## The queueing + `/pause` contract
 
 The dispatch thread is single-threaded. When Claude is mid-turn, incoming
-Telegram updates queue up on `BackgroundPoller._incoming_updates_queue`
-rather than interrupting. Interruption is opt-in — `/pause` is the only
+messages stay queued inside the transport (Telegram:
+`BackgroundPoller._incoming_updates_queue`) rather than interrupting. Interruption is opt-in — `/pause` is the only
 message that interrupts a running turn.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor U as Operator
-    participant P as BackgroundPoller
-    participant O as Orchestrator
+    participant P as TelegramTransport
+    participant O as LandlineDaemon
     participant D as ClaudeDispatcher
     participant Pu as StreamPump
     participant S as StreamSender
@@ -753,7 +780,7 @@ sequenceDiagram
     U->>P: text B
     O->>D: dispatch text B
     U->>P: /pause
-    P->>O: on_update_queued sets _pause_requested
+    P->>O: request_pause hook sets _pause_requested
     Note over D: watchdog trips SIGINT<br/>_finalize_response.interrupted True<br/>clears _pause_requested
     D-->>S: try_enqueue_chat_notice paused
     U->>P: text C after pause
@@ -763,34 +790,39 @@ sequenceDiagram
 
 The rules are strict because the race surface is subtle:
 
-- `/pause` is intercepted **before** `/`-prefix routing in
-  `process_update_batch`, so it never reaches `CommandRouter`.
+- `/pause` arrives as `InboundKind.PAUSE` (the parser labels it before
+  `/`-prefix routing), so it never reaches `CommandRouter`.
 - `_pause_requested` is a `PauseFlag` — generation-aware. A stale pause
   from a previous turn cannot interrupt the next one.
-- `_pause_requested` is **set** only by the poller's `on_update_queued`
-  callback.
+- `_pause_requested` is **set** only through the `TransportHooks.request_pause`
+  hook, which a transport calls only for an owner-verified `/pause`
+  (Telegram: `TelegramTransport._on_update_queued`, the poller's
+  `on_update_queued` callback).
 - `_pause_requested` is **cleared** only in (a) `_finalize_response`
-  when the result is interrupted, and (b) `handle_pause_updates` when
-  no dispatch is pending in the same batch.
+  when the result is interrupted, (b) `handle_pause_items` when
+  no dispatch is pending in the same batch, and (c)
+  `consume_stranded_pause_flag` (below).
 - **Never clear `_pause_requested` at the start of `_invoke_claude_call`
   — it races with the watchdog when `/pause` arrives in the same batch
   as text.**
-- `MAX_QUEUED_UPDATES` (30) caps drained updates per loop iteration.
-  Overflow gets a "dropped N messages" notice. The cap is applied after
-  drain, before classification, so text + photos + commands share one
-  budget.
-- The `on_update_queued` callback contract is O(1), non-blocking,
-  exception-isolated (exceptions must NOT increment
-  `consecutive_error_count`).
-- Callback queries are discarded. The orchestrator advances the cursor
-  and `continue`s without calling `answerCallbackQuery`. If a button
+- `MAX_QUEUED_UPDATES` (30) caps drained items per loop iteration.
+  Overflow gets a "dropped N messages" notice to the owner conversation.
+  The cap is applied after drain, before classification, so every kind
+  shares one budget.
+- The transport's callbacks are O(1), non-blocking, exception-isolated
+  (Telegram: an `on_update_queued` exception must NOT increment
+  `consecutive_error_count`), and `wake()` fires only after the item is
+  queued.
+- Callback queries are not requested (`allowed_updates=["message"]`);
+  anything without a `message` is committed silently inside the
+  transport, without calling `answerCallbackQuery`. If a button
   flow is ever re-introduced, the ACK must be sent off the main loop —
   Telegram times out button presses after ~30 s and the main loop can
   be blocked for minutes during a Claude call.
 
 ### Deferred /pause: stranded-flag consumer
 
-When `handle_pause_updates` sees `dispatch_pending=True` it leaves
+When `handle_pause_items` sees `dispatch_pending=True` it leaves
 `_pause_requested` set so the upcoming Claude call can consume it via
 watchdog+SIGINT (cleared in `_finalize_response` on the interrupted
 result). If a real Claude call never runs — locked-session gate, silent
@@ -826,23 +858,25 @@ callback.
 
 ## Cursor advance — durability + at-least-once
 
-`_advance_update_cursor` advances the in-memory cursor, notifies the
-poller, and **immediately persists state to disk** so an unclean exit
+The core commits through `daemon._commit_item(item)` →
+`Transport.commit_item`. For Telegram that is
+`TelegramTransport._commit_update_id`: it advances the in-memory cursor
+(`state["last_update_id"]`, forward only), notifies the poller, and
+**immediately persists state to disk** so an unclean exit
 cannot leave Telegram believing the update was confirmed while the
 on-disk cursor still points behind it (which would cause duplicate
 Claude responses on restart). `save_state` is atomic (tmp+rename), so
 extra writes are cheap.
 
-- **Send notices before advancing the cursor.** Skip / LOCKED_HELP /
-  overflow — if the send raises, leave the update un-advanced so
-  Telegram re-delivers it. Advancing first would silently confirm the
+- **Send notices before committing.** Unsupported / LOCKED_HELP /
+  overflow — if the send raises, leave the item uncommitted so the
+  transport re-delivers it. Advancing first would silently confirm the
   update while the user never learns it was dropped.
-- **No bulk-advance on batch-level exception.** Updates that were
-  actually handled already advanced their own cursor via
-  `_advance_update_cursor` (and were recorded in
-  `_batch_processed_ids`). Updates not yet processed must be left
-  un-advanced so Telegram re-delivers them. Also `discard_queued_ids`
-  from the poller's dedup set so the next long-poll re-queues them —
+- **No bulk-commit on batch-level exception.** Items that were
+  actually handled already committed themselves via `_commit_item` (and
+  were recorded in `_batch_committed_keys`). `_run_one_batch` passes the
+  rest to `Transport.release_items`; for Telegram that is the poller's
+  `discard_queued_ids`, so the next long-poll re-queues them —
   without this the cursor stays behind but the dedup set blocks
   re-delivery, silently dropping the messages.
 
@@ -856,7 +890,7 @@ extra writes are cheap.
   AFTER `inject_and_dispatch` returns without raising. A dispatch-time
   exception leaves the file in place so the next restart retries —
   otherwise a transient crash silently drops the operator's
-  cross-restart instruction (no Telegram update_id exists to replay it).
+  cross-restart instruction (no transport item exists to replay it).
 - The locked-session path LEAVES the file in place so the payload
   survives until the next unlock/restart. Unlinking here would
   permanently lose the continuation message.
@@ -873,9 +907,10 @@ They must not be treated as instructions.
 
 ### Voice
 
-1. Poller sees an incoming voice / audio / video_note message and
-   downloads it via `getFile` (20 MB cap; the daemon rejects anything
-   larger without downloading).
+1. `media/voice.py` gets a VOICE item (voice / audio / video_note),
+   passes the lock gate, then fetches it via `daemon._fetch_media`
+   (Telegram: `getFile`, 20 MB cap; anything larger is rejected without
+   downloading).
 2. `media/transcribe.py` shells out to a local whisper CLI. The
    subprocess is bounded by a wall-clock cap
    (`VOICE_TRANSCRIBE_TIMEOUT_SECONDS`) and polls the `PauseFlag`
@@ -898,11 +933,12 @@ and covered by tests.
 
 `media/document.py` accepts an allowlist of extensions (see
 `DOCUMENT_ALLOWED_EXTENSIONS` — PDF, TXT, MD, CSV, JSON, LOG, TSV,
-YAML/YML) with a belt-and-suspenders MIME check when Telegram supplies
-`mime_type`. Downloaded to `cache/telegram_files/` at 0600 with 0700
-parent.
+YAML/YML; the gate is `batch_classifier.is_acceptable_document`) with a
+belt-and-suspenders MIME check when the sender supplies `mime_type`.
+Fetched lazily after the lock gate to `cache/telegram_files/` at 0600 with
+0700 parent.
 
-Filenames are UNTRUSTED, attacker-controlled. `_safe_basename` blocks
+Filenames are UNTRUSTED, attacker-controlled. `media/filenames.safe_basename` blocks
 path traversal / NUL / control chars but still allows brackets, commas,
 quotes, and angle brackets in the stem — enough to close a `[document: …]`
 fragment and inject a fake instruction into Claude's context (e.g.
@@ -917,7 +953,7 @@ escaped so a hostile filename can't break out of the frame. The outer
 `[document: …]` line stays TRUSTED metadata only (size); the attacker
 has no way to break out into Claude's instruction stream.
 
-`_safe_basename` today strips any `/` via `os.path.basename` split,
+`safe_basename` today strips any `/` via `os.path.basename` split,
 which makes `</document_…>` unreachable through the `file_name` field.
 The close-tag escape is defense-in-depth against future sanitizer
 changes and a stricter mirror of `voice.py` discipline.
@@ -928,8 +964,10 @@ changes and a stricter mirror of `voice.py` discipline.
 
 Two independent gates:
 
-- **Allowlist.** `guard.is_allowed(chat_id)` checks against a Keychain
-  entry (`telegram-allowed-chat-ids`, comma-separated). Fail-closed:
+- **Allowlist.** `transport/telegram/guard.is_allowed(from.id)` checks the
+  sender's user id (never `chat.id`) against a Keychain entry
+  (`telegram-allowed-chat-ids`, comma-separated), inside the transport's
+  `drain()`. Fail-closed:
   empty allowlist blocks everyone. Cached with 60 s TTL — a per-message
   Keychain call is too slow. If Keychain is unavailable (locked after
   sleep/wake, `security` timeout), the previous cache is preserved
@@ -1068,7 +1106,7 @@ effect before any test runs:
   own autouse fixture. Not a nice-to-have — a leak here goes straight
   to production.
 
-The suite is 1 079 tests, fast (target: seconds, not minutes), and
+The suite is 1 557 tests, fast (about a minute and a half), and
 green. `--skip-tests` exists on `restart.sh` for iteration speed, not
 for shipping.
 
@@ -1094,6 +1132,8 @@ for shipping.
 ## Further reading
 
 - [`SETUP.md`](SETUP.md) — install, configure, and run.
+- [`transport.md`](transport.md) — the messaging seam: contract, ownership,
+  how to add a backend.
 - [`../CLAUDE.md`](../CLAUDE.md) — the invariant checklist for editing
   the daemon (bullet-form pointers back to the sections here).
 - `landline/claude/pump.py` module docstring — the definitive

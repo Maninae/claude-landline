@@ -1,8 +1,8 @@
 """Telegram file downloads — ``getFile`` + bounded-stream binary fetch.
 
 Separates photo/document download (byte-cap streaming, FS cleanup) from the
-transport's request/retry policy and the chunker. Callers reach this through
-``landline.transport.telegram.download_file`` (re-export) so import paths keep working.
+transport's request/retry policy and the chunker. ``TelegramTransport.fetch_media``
+is the only caller.
 """
 
 import os

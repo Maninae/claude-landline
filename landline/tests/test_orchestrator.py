@@ -226,9 +226,9 @@ class TestProcessUpdateBatch:
 
     def test_handles_non_photo_media_with_skip_message(self):
         """Truly-unsupported media (sticker, animation) still gets a skip
-        message from ``_handle_non_text_update``. ``video`` used to be in
-        this bucket but is now first-class (handled by the video pipeline
-        with its own async download); sticker/animation are the remaining
+        message from ``send_unsupported_notice``. ``video`` is first-class
+        (handled by the video pipeline with its own async download);
+        sticker/animation are the remaining
         types that fall through to the fallback notice."""
         daemon, mocks = _make_daemon()
         update = {"update_id": 1, "message": {
@@ -643,7 +643,7 @@ class TestPauseFlagStrandingBailOuts:
     "(Paused.)" on the user's NEXT unrelated turn.
 
     The fix consumes the stranded flag in
-    ``_run_batch_classification_and_dispatch``'s finally when /pause was
+    ``batch.classify_and_dispatch``'s finally when /pause was
     deferred and no ``_inject_and_dispatch`` call fired this batch, and
     (outside the locked path) sends a "(Nothing to pause.)" notice.
     """
@@ -686,7 +686,7 @@ class TestPauseFlagStrandingBailOuts:
         """[/pause, hello] while locked: LOCKED_HELP sent for the text,
         /pause was deferred (dispatch_pending=True at classification),
         no Claude call ever fires. The finally in
-        ``_run_batch_classification_and_dispatch`` must clear the flag.
+        ``batch.classify_and_dispatch`` must clear the flag.
         """
         daemon, mocks = _make_daemon()
         # Session locked (default state — no unlock_timestamp seeded).
@@ -725,7 +725,7 @@ class TestPauseFlagStrandingBailOuts:
         daemon._lock_manager._lock_state = "unlocked"
         daemon._lock_manager._state["unlock_timestamp"] = time.time()
         # Simulate the poller's on_update_queued callback (which the
-        # main-loop skips when we drive _process_update_batch directly
+        # main-loop skips when we drive process_telegram_updates directly
         # in a unit test). This mirrors production where /pause sets
         # the flag BEFORE classification runs.
         daemon._pause_requested.set()
@@ -931,8 +931,8 @@ class TestPauseFlagStrandingBailOuts:
             make_telegram_update(1, "/pause"),
             make_telegram_update(2, "hello there"),
         ]
-        # The exception propagates out of _run_batch_classification_and_dispatch,
-        # so the outer _process_update_batch's error-handling path runs. We
+        # The exception propagates out of batch.classify_and_dispatch,
+        # and its finally clause still runs. We
         # care about post-batch state — swallow the raise here.
         with patch("landline.orchestrator.daemon.save_state"), \
              patch("landline.orchestrator.batch.log_conversation"), \
@@ -1577,7 +1577,7 @@ class TestNotifyAdvanceOrdering:
     send raises, leave the update un-advanced so Telegram re-delivers it."""
 
     def test_non_text_update_send_failure_leaves_cursor_unadvanced(self):
-        """When _send_response raises in _handle_non_text_update, the cursor
+        """When the sink send raises in send_unsupported_notice, the cursor
         is NOT advanced — Telegram must re-deliver so the user eventually
         sees the skip notice."""
         send_response = MagicMock(side_effect=RuntimeError("telegram down"))
@@ -1625,7 +1625,7 @@ class TestNotifyAdvanceOrdering:
         assert daemon.state["last_update_id"] == 79
 
     def test_lock_gate_send_failure_leaves_cursor_unadvanced(self):
-        """When _send_response raises in _check_lock_gate, LOCKED_HELP wasn't
+        """When the sink send raises in _check_lock_gate, LOCKED_HELP wasn't
         delivered — leave the updates un-advanced so Telegram re-delivers and
         the user eventually learns the session is locked."""
         send_response = MagicMock(side_effect=RuntimeError("telegram down"))
@@ -1698,7 +1698,7 @@ class TestMainLoopCallsCheckHealth:
 
 
 class TestDocumentBatch:
-    """End-to-end document routing through _process_update_batch."""
+    """End-to-end document routing through the batch pipeline."""
 
     def _make_doc_update(self, uid, file_name="report.pdf", file_size=1024, caption=None):
         message = {
@@ -1786,7 +1786,7 @@ class TestDocumentBatch:
             process_telegram_updates(daemon, [update])
         mocks["send_response"].assert_called()
         text = mocks["send_response"].call_args[0][2]
-        # Rejected doc routes through _handle_non_text_update — notice
+        # Rejected doc routes through send_unsupported_notice — notice
         # mentions supported types.
         assert "text" in text and "documents" in text
         mock_dl.assert_not_called()
@@ -1814,7 +1814,7 @@ class TestDocumentBatch:
 
 
 class TestVoiceBatchWiring:
-    """End-to-end voice routing through _process_update_batch."""
+    """End-to-end voice routing through the batch pipeline."""
 
     def _make_voice_update(self, uid, duration=15, key="voice"):
         return {
@@ -1917,7 +1917,7 @@ class TestReactionAcksPerBatchState:
     ids into the next batch."""
 
     def test_tracker_cleared_after_batch(self):
-        """After ``_process_update_batch`` returns, the tracker is None."""
+        """After ``_process_item_batch`` returns, the tracker is None."""
         daemon, _ = _make_daemon()
         daemon._lock_manager._lock_state = "unlocked"
         daemon._lock_manager._state["unlock_timestamp"] = time.time()
@@ -1955,7 +1955,7 @@ class TestReactionAcksPerBatchState:
 
     def test_ack_ids_forwarded_to_dispatcher_on_text_batch(self):
         """Three text messages in one batch → dispatcher.send_to_claude
-        receives all three message_ids via ``ack_message_ids=``."""
+        receives all three message_ids via ``ack_refs=``."""
         daemon, mocks = _make_daemon()
         daemon._lock_manager._lock_state = "unlocked"
         daemon._lock_manager._state["unlock_timestamp"] = time.time()
@@ -2056,8 +2056,8 @@ class TestAckPartitioningAcrossMediaTypes:
 
     def test_photo_and_text_batch_partitions_ack_ids(self):
         """Photo (mid=1010) + text (mid=1020) in one batch.
-        Photo dispatch → ack_message_ids == [1010].
-        Text dispatch → ack_message_ids == [1020].
+        Photo dispatch → ack_refs == ["1010"].
+        Text dispatch → ack_refs == ["1020"].
         Neither carries the other's id."""
         daemon, _ = _make_daemon()
         daemon._lock_manager._lock_state = "unlocked"
@@ -2445,7 +2445,7 @@ class TestRejectionPathsClearAck:
         )
 
     def test_locked_help_tracker_reset_between_batches(self):
-        """The per-batch tracker resets in ``_process_update_batch``'s
+        """The per-batch tracker resets in ``process_item_batch``'s
         finally clause — a second locked batch after the first must
         still send its own LOCKED_HELP (this is not sticky)."""
         daemon, mocks = _make_daemon()

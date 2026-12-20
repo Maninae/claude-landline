@@ -3,8 +3,6 @@
 import json
 from pathlib import Path
 
-import pytest
-
 from landline.runtime.inject import commit_inject_queue, drain_inject_queue
 
 

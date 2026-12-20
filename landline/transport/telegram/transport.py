@@ -241,24 +241,6 @@ def _send_with_retry_tracked(
     return False, last_code, spool_id
 
 
-def _send_chunk_raw(chat_id: str, chunk: str, html_mode: bool,
-                    label: str) -> Tuple[bool, Optional[int]]:
-    """Bare single-attempt send for spool replay.
-
-    - No re-persist (would loop) and no retry (replay loop IS the retry vehicle).
-    - Token fetched per-call from Keychain so the spool module stays credential-free.
-    - Returns ``(False, None)`` if the token is unavailable → caller rolls
-      the file back to ``pending``.
-    """
-    from landline.runtime.security import keychain_get  # lazy import — avoid cycle
-    token = keychain_get("telegram-bot-token") or ""
-    if not token:
-        log("outbound_spool replay: no bot token available — skipping")
-        return (False, None)
-    ok, code, _retry_after = _send_chunk(token, chat_id, chunk, html_mode)
-    return ok, code
-
-
 def send_response(token: str, chat_id: str, text: str) -> None:
     """Send markdown text to Telegram as HTML; fall back to plain text on 400.
 
@@ -316,14 +298,8 @@ def send_response(token: str, chat_id: str, text: str) -> None:
             continue
 
         # Both HTML and plain failed — log truncation so partial delivery is observable.
-        # F19: fall through with ``continue`` (not ``return``) so every
-        # subsequent chunk still calls _send_with_retry_tracked, which
-        # persists the chunk to the spool BEFORE its send attempt. That way
-        # a mid-stream Telegram outage does not permanently drop chunks
-        # i+1..N — they land as pending spool files that the background
-        # replayer + startup pass will deliver once the network recovers.
-        # (Pre-F19 the ``return`` bypassed persist for every later chunk,
-        # defeating at-least-once for those chunks entirely.)
+        # ``continue``, not ``return``: later chunks still spool before their
+        # send, so a mid-stream outage leaves them pending for the replayer.
         if total > 1:
             log(
                 f"Telegram send aborted mid-stream for chat_id={chat_id}: "

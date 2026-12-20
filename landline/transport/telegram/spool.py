@@ -132,7 +132,7 @@ def persist(chat_id: str, chunk: str, html_mode: bool, label: str) -> str:
     the replayer won't see it while send-path is retrying. On I/O failure
     the caller degrades to best-effort (un-persisted send).
 
-    Enforces ``SPOOL_MAX_FILES`` at write time (F18): a Telegram outage during
+    Enforces ``SPOOL_MAX_FILES`` at write time: a Telegram outage during
     a fast turn could otherwise accumulate thousands of files between the
     60s replay passes and starve the state-save. Drops the oldest pending
     files to make room; persist-first for the caller's payload is
@@ -451,9 +451,9 @@ def replay_all(send_fn: SendFn) -> None:
 class OutboundSpoolReplayer:
     """Background thread running ``replay_all`` on a fixed interval.
 
-    Started by ``TelegramDaemon.run()`` between ``_handle_restart_continuation``
-    and ``_background_poller.start()``. Stopped by the shutdown handler
-    (level-triggered Event; the current pass finishes before exit).
+    Started by ``TelegramTransport.start()`` right after the orphaned-inflight
+    reclaim; stopped by ``signal_stop()`` / ``stop()`` (level-triggered Event;
+    the current pass finishes before exit).
     """
 
     def __init__(self, send_fn: SendFn) -> None:

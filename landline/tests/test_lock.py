@@ -9,8 +9,6 @@ import re
 import time
 from unittest.mock import patch
 
-import pytest
-
 from landline.config import (
     LOCKED,
     UNLOCK_DURATION_SECONDS,

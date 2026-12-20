@@ -135,19 +135,18 @@ def sweep_media_caches(
 
 
 class MediaCacheSweeper:
-    """F5: background thread running ``sweep_media_caches`` on a fixed interval.
+    """Background thread running ``sweep_media_caches`` on a fixed interval.
 
-    Startup-only sweep let caches grow for the daemon's multi-week life;
-    this thread enforces the ``MEDIA_CACHE_RETENTION_HOURS`` policy on
-    ``MEDIA_SWEEP_INTERVAL_SECONDS`` cadence.
+    Enforces ``MEDIA_CACHE_RETENTION_HOURS`` every
+    ``MEDIA_SWEEP_INTERVAL_SECONDS`` over the daemon's multi-week life.
 
     Shape mirrors the outbound spool replayer:
     ``Event``-driven wait for prompt shutdown, per-pass exceptions logged
     and swallowed so one bad FS call can't kill the thread and let caches
     grow unbounded.
 
-    Started by ``TelegramDaemon.run()`` alongside the spool replayer and
-    after the startup sweep has already run once; stopped by the shutdown
+    Started by ``LandlineDaemon.run()`` after the startup sweep has
+    already run once; stopped by the shutdown
     handler (level-triggered ``Event``; the current pass finishes before
     exit, so shutdown latency ≤ one interval).
     """

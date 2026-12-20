@@ -1,24 +1,25 @@
-"""Tests for landline.transport.telegram — Telegram transport, formatting, chunking, sending."""
+"""Tests for landline.transport.telegram — Telegram wire senders, formatting, chunking, sending."""
 
 import json
 from unittest.mock import patch, MagicMock
 
-from landline.transport.telegram import (
-    md_to_telegram_html,
-    chunk_text,
-    send_response,
-    send_html,
-    send_typing,
+from landline.transport.telegram.chunker import (
     _chunk_html,
-    _parse_retry_after,
     _scan_open_tags_at,
+    _utf16_len,
+    chunk_text,
+    send_html,
+)
+from landline.transport.telegram.fmt import md_to_telegram_html
+from landline.transport.telegram.transport import (
+    _parse_retry_after,
     _send_chunk,
     _send_with_retry,
-    _utf16_len,
+    send_response,
 )
+from landline.transport.telegram.typing import send_typing
 from landline.config import (
     SEND_MAX_ATTEMPTS,
-    SEND_RETRY_AFTER_CAP,
     SEND_RETRY_AFTER_FALLBACK,
 )
 from landline.transport.telegram.fmt import pre
@@ -638,7 +639,7 @@ class TestPreCodeRendering:
         # Lossless content: concatenating the visible text across all pieces
         # preserves the original visible text (after stripping tags from the
         # HTML pieces and the already-stripped plain pieces just used as-is).
-        from landline.transport.telegram import _strip_tags
+        from landline.transport.telegram.chunker import _strip_tags
         recovered = "".join(_strip_tags(p) if h else p for p, h in pieces)
         # The original visible text is the entire html with tags stripped.
         # Note: in plain-degrade pieces the chunker already calls _strip_tags,
@@ -671,20 +672,20 @@ class TestPreCodeRendering:
 
     def test_strip_tags_unescapes_named_entities(self):
         """D1: a degrade of `<a>Tom &amp; Jerry</a>` must decode `&amp;` to `&`."""
-        from landline.transport.telegram import _strip_tags
+        from landline.transport.telegram.chunker import _strip_tags
         assert _strip_tags('<a href="x">Tom &amp; Jerry</a>') == 'Tom & Jerry'
 
     def test_strip_tags_unescapes_lt_gt(self):
         """D1: `&lt;` / `&gt;` (the most common Telegram-escaped chars from
         code snippets) decode to `<` / `>` in the plain-text degrade."""
-        from landline.transport.telegram import _strip_tags
+        from landline.transport.telegram.chunker import _strip_tags
         assert _strip_tags('A &lt; B and B &gt; C') == 'A < B and B > C'
 
     def test_strip_tags_no_entities_is_noop(self):
         """D1: entity-free payloads pass through unchanged — `html.unescape`
         is documented no-op on inputs without entities. Guards against an
         over-eager replacement that mutates entity-free strings."""
-        from landline.transport.telegram import _strip_tags
+        from landline.transport.telegram.chunker import _strip_tags
         assert _strip_tags('<b>plain text only</b>') == 'plain text only'
 
     def test_strip_tags_single_pass_decode(self):
@@ -697,7 +698,7 @@ class TestPreCodeRendering:
         fixed-point assertion would (correctly) fail on the implemented
         single-pass design. Assert the value, not `f(f(x)) == f(x)`.
         """
-        from landline.transport.telegram import _strip_tags
+        from landline.transport.telegram.chunker import _strip_tags
         assert _strip_tags('<a>Tom &amp;amp; Jerry</a>') == 'Tom &amp; Jerry'
 
     def test_send_html_plain_fallback_decodes_entities(self):
@@ -736,7 +737,7 @@ class TestPreCodeRendering:
         would skip degrade entirely and leave the assertion trivially
         satisfied by the HTML path, defeating the strengthening.
         """
-        from landline.transport.telegram import _strip_tags
+        from landline.transport.telegram.chunker import _strip_tags
         html = (
             '<pre><code class="language-py">'
             + ('x' * 5000)
@@ -772,7 +773,7 @@ class TestChunkHtmlTier2Safety:
         Tracks by-name innermost match (HTML-style nesting tolerance), same
         approach as the chunker harness.
         """
-        from landline.transport.telegram import _TAG_RE
+        from landline.transport.telegram.chunker import _TAG_RE
         stack = []
         for m in _TAG_RE.finditer(piece):
             is_close = m.group(1) == "/"

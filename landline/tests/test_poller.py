@@ -10,8 +10,6 @@ import threading
 import time
 from unittest.mock import patch, MagicMock
 
-import pytest
-
 from landline.transport.telegram.poller import BackgroundPoller, _telegram_api_get_updates
 
 

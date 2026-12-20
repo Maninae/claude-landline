@@ -79,16 +79,16 @@ class BackgroundPoller:
                 exceptions are swallowed and do NOT affect poll error counting.
             on_network_error: optional callback invoked once per network-layer
                 failure (URLError / timeout / OSError, incl. 429). Argument is
-                the current outage duration in seconds. The daemon-side latch
-                (F7) decides whether an iMessage alert is actually sent. If
-                omitted, the poller falls back to firing ``send_network_alert``
-                directly with a local once-per-outage latch (test back-compat).
+                the current outage duration in seconds. The transport's
+                ``NetworkOutageLatch`` decides whether an iMessage alert is
+                actually sent. If omitted, the poller fires ``send_network_alert``
+                directly with a local once-per-outage latch.
             on_network_recovered: optional callback invoked once on the first
-                successful poll after an outage. Used by the daemon to clear
+                successful poll after an outage. Used by the transport to clear
                 its network-alert latch and reset the shared outage start
                 across in-process poller swaps.
             initial_network_failure_start_at: seed for ``network_failure_start_time``.
-                Passed by ``poller_health.replace_poller_in_place`` when
+                Passed by ``health.swap_poller`` when
                 swapping a stale poller mid-outage so ``outage_seconds``
                 reflects true total duration across the swap, not just this
                 fresh poller's local view.
@@ -109,7 +109,7 @@ class BackgroundPoller:
         self._on_network_error = on_network_error
         self._on_network_recovered = on_network_recovered
         self._initial_network_failure_start_at = initial_network_failure_start_at
-        # F8 observability: last exception raised by _on_update_queued so
+        # Last exception raised by _on_update_queued, so
         # /status can surface a silently-broken /pause path. Never touched
         # by the poll error counter (invariant: callback exceptions do NOT
         # affect polling health).
@@ -163,7 +163,7 @@ class BackgroundPoller:
         Returned dict is safe to include in a ``/status`` reply — no PII, just
         a count and the wall-clock time of the most recent exception (or
         ``None`` if the callback has never raised in this poller's lifetime).
-        Populated by F8's logged-but-isolated catch around the callback.
+        Populated by the logged-but-isolated catch around the callback.
         """
         return {
             "count": self._callback_error_count,
@@ -270,16 +270,13 @@ class BackgroundPoller:
         consecutive_error_count = 0
         consecutive_api_error_count = 0  # independent of the network counter
         current_backoff_seconds = POLL_ERROR_BACKOFF_BASE
-        # Seeded from constructor (F7) so a fresh replacement poller during a
-        # cross-swap outage reports the TRUE outage duration in on_network_error
-        # callbacks, not a reset-to-now duration that would defeat the
-        # daemon-side alert latch's once-per-incident behavior.
+        # Seeded from the constructor so a replacement poller mid-outage reports
+        # the TRUE outage duration, keeping the transport's latch once-per-incident.
         network_failure_start_time: Optional[float] = (
             self._initial_network_failure_start_at
         )
-        # Local latch is only used when no on_network_error callback is wired
-        # (test back-compat / defensive path). Production wires the daemon
-        # callback, and the load-bearing latch lives on the daemon (F7).
+        # Local latch only when no on_network_error callback is wired; in
+        # production the load-bearing latch is the transport's NetworkOutageLatch.
         imsg_alert_sent = False
 
         while not self._stop.is_set():
@@ -320,7 +317,7 @@ class BackgroundPoller:
                     # poll error counting or outage alerting. But a silently
                     # broken callback is the ONLY path that sets the /pause
                     # flag from the poller thread, so a swallowed exception
-                    # here is invisible /pause loss. F8: log it (still
+                    # here is invisible /pause loss: log it (still
                     # isolated) so a broken callback becomes observable.
                     if self._on_update_queued is not None:
                         try:
@@ -346,7 +343,7 @@ class BackgroundPoller:
                     current_backoff_seconds = POLL_ERROR_BACKOFF_BASE
                     network_failure_start_time = None
                     imsg_alert_sent = False
-                    # F7: tell the daemon so it can drop its cross-swap
+                    # Tell the transport so it can drop its cross-swap
                     # outage-start seed and re-arm the alert latch for the
                     # next incident. Isolated so a broken callback can't
                     # crash the poll loop.
@@ -362,7 +359,7 @@ class BackgroundPoller:
                     # First successful poll for a REPLACEMENT poller that
                     # was constructed with a seeded outage start (mid-outage
                     # swap that immediately succeeded). Notify recovery so
-                    # the daemon-side latch resets even though this poller
+                    # the transport's latch resets even though this poller
                     # never itself observed an error.
                     self._initial_network_failure_start_at = None
                     if self._on_network_recovered is not None:
@@ -398,10 +395,8 @@ class BackgroundPoller:
                     log(f"Poll network error (#{consecutive_error_count}): {reason}")
 
                 outage_seconds = time.time() - network_failure_start_time
-                # F7: alert path is the daemon callback (cross-swap latched).
-                # Fallback direct-send + local latch is retained for tests
-                # that construct BackgroundPoller in isolation without a
-                # daemon wire-up.
+                # Alert path is the transport's callback (cross-swap latched);
+                # the direct-send fallback serves a poller built without one.
                 if self._on_network_error is not None:
                     try:
                         self._on_network_error(outage_seconds)
@@ -417,7 +412,7 @@ class BackgroundPoller:
                 # Telegram 429 (Too Many Requests) rides through as HTTPError:
                 # honor Retry-After (header → JSON body → current backoff)
                 # and sleep the max so we never return sooner than asked.
-                # F6: clamp Retry-After at POLL_RETRY_AFTER_CAP_SECONDS so a
+                # Clamp Retry-After at POLL_RETRY_AFTER_CAP_SECONDS so a
                 # server-supplied giant value (or a malformed / hostile 429)
                 # cannot wedge receive for the full outage. Mirrors the
                 # send-path's SEND_RETRY_AFTER_CAP.

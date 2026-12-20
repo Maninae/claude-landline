@@ -9,7 +9,7 @@ Python 3.9 compatible (no X | Y unions, no match statements).
 """
 
 import re
-from typing import List, Optional
+from typing import List
 
 
 def escape_html(text: str) -> str:

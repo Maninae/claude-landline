@@ -16,8 +16,6 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from landline.media.extract import ExtractionResult, extract_archive
 
 

@@ -14,8 +14,6 @@ import hashlib
 import time
 from unittest.mock import patch, MagicMock
 
-import pytest
-
 from landline.claude.dispatch import ClaudeStreamResult
 from landline.config import AGENT_NAME
 from landline.runtime.lock import _normalize_passphrase

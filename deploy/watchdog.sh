@@ -9,9 +9,9 @@
 # Config via env:
 #   LANDLINE_WORKSPACE          agent workspace (default: $HOME/.landline)
 #   LANDLINE_PLIST              plist to check + boot
-#                               (default: $HOME/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist)
+#                               (default: $HOME/Library/LaunchAgents/com.landline.telegram-daemon.plist)
 #   LANDLINE_LABEL              launchd label
-#                               (default: com.landline.transport.telegram-daemon)
+#                               (default: com.landline.telegram-daemon)
 #   LANDLINE_WATCHDOG_LOG       watchdog log file
 #                               (default: <workspace>/logs/telegram-daemon/watchdog.log)
 #   LANDLINE_KEYCHAIN_ACCOUNT   Keychain account holding owner-imsg-handle
@@ -28,8 +28,8 @@
 #   LANDLINE_PEER_REALERT_SECONDS   repeat interval while still silent (default: 21600)
 
 LANDLINE_WORKSPACE="${LANDLINE_WORKSPACE:-$HOME/.landline}"
-LANDLINE_PLIST="${LANDLINE_PLIST:-$HOME/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist}"
-LANDLINE_LABEL="${LANDLINE_LABEL:-com.landline.transport.telegram-daemon}"
+LANDLINE_PLIST="${LANDLINE_PLIST:-$HOME/Library/LaunchAgents/com.landline.telegram-daemon.plist}"
+LANDLINE_LABEL="${LANDLINE_LABEL:-com.landline.telegram-daemon}"
 LANDLINE_WATCHDOG_LOG="${LANDLINE_WATCHDOG_LOG:-$LANDLINE_WORKSPACE/logs/telegram-daemon/watchdog.log}"
 LANDLINE_KEYCHAIN_ACCOUNT="${LANDLINE_KEYCHAIN_ACCOUNT:-landline}"
 LANDLINE_WATCHDOG_HEARTBEAT="${LANDLINE_WATCHDOG_HEARTBEAT:-$(dirname "$LANDLINE_WATCHDOG_LOG")/watchdog.heartbeat}"

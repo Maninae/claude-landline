@@ -9,7 +9,7 @@ import hashlib
 import hmac
 import re
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict
 
 from landline.config import (
     LOCKED,
@@ -20,10 +20,7 @@ from landline.config import (
     UNLOCKED,
 )
 from landline.runtime.logging import log
-# `keychain_get` re-imported (unused here) for back-compat with out-of-tree
-# tests that patch `landline.runtime.lock.keychain_get`. Remove once migrated
-# to `.keychain_get_status`.
-from landline.runtime.security import keychain_get, keychain_get_status  # noqa: F401
+from landline.runtime.security import keychain_get_status
 
 
 _WHITESPACE_RUN = re.compile(r"\s+")

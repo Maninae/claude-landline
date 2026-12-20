@@ -56,15 +56,15 @@ Landline keeps that agent always-on. Send it a question from the train, or kick 
 
 ```mermaid
 flowchart TD
-    TG[Telegram] -->|long poll| P[Background poller]
-    P -->|update queue| M[Main loop]
+    TG[Telegram] -->|long poll| P[Telegram transport]
+    P -->|owner-verified items| M[Main loop]
     M -->|stdin, stream-json| C[Claude Code subprocess]
     C -->|stdout| SP[StreamPump]
     SP --> SS[Per-chat StreamSender]
-    SS -->|persist to spool, then send| TG
+    SS -->|sink: persist to spool, then send| TG
 ```
 
-A single-threaded main loop reads Telegram updates from a background poller, classifies them, and dispatches to one persistent Claude Code subprocess. `StreamPump` drains that subprocess's stdout and routes each turn's output to a per-chat sender, which delivers to Telegram through a persist-first spool.
+A single-threaded main loop drains owner-verified messages from the Telegram transport (a background long-poller), classifies them, and dispatches to one persistent Claude Code subprocess. `StreamPump` drains that subprocess's stdout and routes each turn's output to a per-chat sender, which delivers to Telegram through a persist-first spool. Messaging sits behind a small transport interface, so another front end can plug in later; see [`docs/transport.md`](docs/transport.md).
 
 ### One stdout reader, for the life of the process
 

@@ -9,8 +9,6 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from landline.config import (
     VOICE_TRANSCRIBE_MAX_TRANSCRIPT_CHARS,
     WHISPER_BIN,

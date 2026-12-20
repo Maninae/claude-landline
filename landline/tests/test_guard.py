@@ -4,9 +4,7 @@ Critical behavior: fail-closed (empty allowlist blocks everyone).
 """
 
 import time
-from unittest.mock import patch, MagicMock
-
-import pytest
+from unittest.mock import patch
 
 import landline.transport.telegram.guard as guard_module
 from landline.transport.telegram.guard import allowed_chat_ids, is_allowed, reject_message

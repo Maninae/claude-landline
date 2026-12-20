@@ -16,7 +16,7 @@ from landline.claude.dispatch import (
 )
 from landline import config as daemon_config
 from landline.claude.failure_tracker import ClaudeFailureTracker
-from landline.orchestrator import PauseFlag
+from landline.claude.pause_flag import PauseFlag
 from landline.tests.sink_helpers import make_telegram_sink
 
 

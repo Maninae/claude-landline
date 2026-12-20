@@ -206,23 +206,23 @@ Design implications:
 The templates in `deploy/` are what launchd loads. Copy them into
 `~/Library/LaunchAgents/`, replace the `YOU`-placeholder paths with your
 real ones, then bootstrap. The template filenames and labels
-(`com.landline.transport.telegram-daemon`, `com.landline.daemon-watchdog`) match the
+(`com.landline.telegram-daemon`, `com.landline.daemon-watchdog`) match the
 defaults baked into `deploy/restart.sh` and `deploy/watchdog.sh`, so no
 env vars are required if you keep them as-is.
 
 ```bash
-cp deploy/com.landline.transport.telegram-daemon.plist \
-   ~/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist
+cp deploy/com.landline.telegram-daemon.plist \
+   ~/Library/LaunchAgents/com.landline.telegram-daemon.plist
 cp deploy/com.landline.daemon-watchdog.plist \
    ~/Library/LaunchAgents/com.landline.daemon-watchdog.plist
 
 # Edit both to replace /Users/YOU/.landline and /Users/YOU/claude-landline
 # with your real paths.
-${EDITOR:-vi} ~/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist
+${EDITOR:-vi} ~/Library/LaunchAgents/com.landline.telegram-daemon.plist
 ${EDITOR:-vi} ~/Library/LaunchAgents/com.landline.daemon-watchdog.plist
 
 # Load both.
-launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist
+launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.landline.telegram-daemon.plist
 launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.landline.daemon-watchdog.plist
 
 # Confirm.
@@ -278,7 +278,7 @@ If something isn't working:
   common cause is a Python 3.10+ syntax error introduced by an edit.
   Compile-check with the one-liner in [`../CLAUDE.md`](../CLAUDE.md).
 - **`launchctl bootstrap` fails with `service already loaded`.** Run
-  `launchctl bootout gui/$UID ~/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist`
+  `launchctl bootout gui/$UID ~/Library/LaunchAgents/com.landline.telegram-daemon.plist`
   first, then bootstrap.
 
 ## 7. Running multiple daemons on one Mac
@@ -332,7 +332,7 @@ cat > ~/.mineru/landline.json <<'JSON'
 JSON
 
 # 4. Plist — copy the template, retarget WorkingDirectory + Label.
-cp deploy/com.landline.transport.telegram-daemon.plist \
+cp deploy/com.landline.telegram-daemon.plist \
    ~/Library/LaunchAgents/com.mineru.telegram-daemon.plist
 ${EDITOR:-vi} ~/Library/LaunchAgents/com.mineru.telegram-daemon.plist
 # Change the <Label> to com.mineru.telegram-daemon, WorkingDirectory to

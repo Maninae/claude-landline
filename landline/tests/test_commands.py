@@ -4,8 +4,6 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-import pytest
-
 from landline.runtime.commands import (
     _parse_command,
     _status_text,

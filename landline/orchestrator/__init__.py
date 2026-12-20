@@ -9,10 +9,6 @@ Tests patch names on the module that uses them (e.g.
 ``landline.orchestrator.batch.drain_inject_queue``).
 """
 
-from landline.claude.pause_flag import PauseFlag
 from landline.orchestrator.daemon import LandlineDaemon
 
-# PauseFlag is re-exported only for test_claude_dispatch.py's import line
-# (outside this wave's file ownership); drop once that import points at
-# landline.claude.pause_flag.
-__all__ = ["LandlineDaemon", "PauseFlag"]
+__all__ = ["LandlineDaemon"]

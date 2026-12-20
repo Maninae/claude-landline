@@ -1,15 +1,11 @@
 """Tests for landline.claude.failure_tracker — ClaudeFailureTracker state machine."""
 
 import time
-from unittest.mock import patch
-
-import pytest
 
 from landline.claude.failure_tracker import (
     ClaudeFailureTracker,
     CLAUDE_FAILURE_BACKOFF_THRESHOLD,
     CLAUDE_FAILURE_ALERT_THRESHOLD,
-    CLAUDE_FAILURE_BACKOFF_BASE_SECONDS,
     CLAUDE_FAILURE_BACKOFF_CAP_SECONDS,
 )
 

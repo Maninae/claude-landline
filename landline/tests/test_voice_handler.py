@@ -2,8 +2,6 @@
 
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from landline.config import VOICE_MAX_DURATION_SECONDS
 from landline.media.voice import dispatch_voice, process_voice_batch
 from landline.media.transcribe import TranscribeResult
@@ -13,7 +11,6 @@ from landline.tests.media_items import (
     item_from_message,
     make_media_host,
 )
-from landline.transport.base import AckState
 
 
 def _make_daemon_stub():

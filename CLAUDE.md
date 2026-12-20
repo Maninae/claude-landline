@@ -44,11 +44,13 @@ cd claude-landline && /usr/bin/python3 -c \
 
 ## Architecture at a glance
 
-The daemon is a single-threaded main loop with daemon helper threads. The
-main loop reads Telegram updates from a background poller, classifies
-them, and dispatches to a **persistent** Claude Code subprocess whose
-stdout is drained by a single long-lived pump thread. Text replies
-stream back to Telegram through a per-chat FIFO sender.
+The daemon is a single-threaded main loop (`LandlineDaemon`,
+`orchestrator/daemon.py`) with daemon helper threads. The main loop drains
+`InboundItem`s from one or more **transports** (Telegram is the only one
+today), classifies them, and dispatches to a **persistent** Claude Code
+subprocess whose stdout is drained by a single long-lived pump thread.
+Replies stream back through a per-conversation FIFO sender into the
+transport's `Sink`.
 
 For the module tree, the message-shape diagram, and the design
 narratives, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — that's
@@ -104,9 +106,9 @@ sole-producer contract, usage-stats fsync hazard). The rules:
 See [ARCHITECTURE → StreamSender](docs/ARCHITECTURE.md#streamsender--one-ordered-queue-per-chat).
 Rules:
 
-- Senders are **long-lived, one per chat** — kept in the module-level
-  `_senders` registry in `landline/claude/registry.py`. NEVER create
-  per-turn.
+- Senders are **long-lived, one per conversation** — kept in the
+  module-level `_senders` registry in `landline/claude/registry.py`,
+  keyed by `sink.conversation_key`. NEVER create per-turn.
 - End-of-turn calls `sender.flush()` (non-blocking FLUSH boundary),
   **never** `close()`. `close()` runs only at shutdown via
   `_close_all_senders()`.
@@ -114,12 +116,13 @@ Rules:
   `_note_queue_depth` logs once past `_QUEUE_HIGH_WATER` for
   observability.
 - Daemon notices ("(Paused.)", context warning, empty/error) enqueue
-  through `try_enqueue_chat_notice` so they land after any draining
-  bubbles. Out-of-band health alerts (backoff-gate, "Claude
-  unavailable") intentionally stay direct-send.
+  through `try_enqueue_chat_notice(sink, notice=...)` as NOTICE
+  `StatusLine`s so they land after any draining bubbles. Out-of-band
+  health alerts (backoff-gate, "Claude unavailable") intentionally stay
+  direct-send (`sink.send_notice` / `sink.send_text`).
 - The sender's own delivery-failure fallback routes through
   `landline.runtime.notifications` (async iMessage) — do NOT re-use the
-  failing text-send callable for its own outage notice.
+  failing sink for its own outage notice.
 
 ### Session id — single source of truth
 
@@ -154,7 +157,7 @@ and stderr tail only, never message text). See
 
 ### Outbound spool is at-least-once, never at-most-once
 
-`telegram/transport.py` persists the payload before sending and unlinks
+`transport/telegram/transport.py` persists the payload before sending and unlinks
 only on a confirmed 200. Replay (startup + a 60 s background pass)
 honors age and count caps. A rare duplicate send is the accepted trade;
 do NOT "optimize" the persist-first ordering away. See
@@ -162,12 +165,14 @@ do NOT "optimize" the persist-first ordering away. See
 
 ### Reactions are fire-and-forget and ordered
 
-One persistent worker thread drains a FIFO queue (SET / CLEAR pairs for
-the same message must never race). A reaction failure must never delay
-or fail message processing. Every 👀 must reach 👌 or CLEAR on EVERY
-exit path (locked, paused, overflow, batch-error, brush-off). Consult
-the reaction tests before touching any bail-out path. Kill switch:
-`reaction_acks_enabled` in `landline.json`. See
+The core sets receipts with `daemon._ack(items, AckState)` →
+`Sink.ack`; Telegram's sink maps them to reactions. One persistent worker
+thread drains a FIFO queue (SET / CLEAR pairs for the same message must
+never race). A reaction failure must never delay or fail message
+processing (`TelegramSink.ack` never raises). Every RECEIVED (👀) must
+reach DONE (👌) or CLEARED on EVERY exit path (locked, paused, overflow,
+batch-error, brush-off). Consult the reaction tests before touching any
+bail-out path. Kill switch: `reaction_acks_enabled` in `landline.json`. See
 [ARCHITECTURE → Reactions](docs/ARCHITECTURE.md#reactions----).
 
 ### Voice + `/pause`
@@ -181,8 +186,11 @@ rule — log `chat_id` / sizes only).
 
 ### Poller self-heal + auth-expiry alert
 
-The main loop replaces the poller in-process on staleness while
-preserving the dedup-set/cursor contract. Auth-expiry alert is
+`TelegramTransport.check_health()` (called every main-loop iteration,
+rate-limited inside) replaces a stale poller in-process via
+`health.swap_poller`, preserving the dedup-set/cursor contract. The
+network-outage latch (`health.NetworkOutageLatch`) lives on the
+transport so it survives swaps. The Claude auth-expiry alert is
 once-per-incident latched, reset on success, delivered via the async
 iMessage path (never blocks dispatch). The 6h floor
 (`CLAUDE_AUTH_ALERT_MIN_INTERVAL_SECONDS`) MUST run unconditionally to
@@ -215,7 +223,7 @@ the daemon lifetime.
 
 ### Keychain allowlist must be cached
 
-`guard.is_allowed()` is called per-message. Without caching, every
+`landline/transport/telegram/guard.py` `is_allowed(from.id)` is called per-message. Without caching, every
 message spawns a `security` subprocess. Cache with 60 s TTL via
 module-level globals; if you reset globals in tests, use the autouse
 `reset_guard_cache` fixture. If Keychain is unavailable (locked after
@@ -288,12 +296,15 @@ The trigger file is unlinked ONLY AFTER a successful dispatch handoff
 instruction); a locked session still preserves the trigger. See
 [ARCHITECTURE → Restart continuation](docs/ARCHITECTURE.md#restart-continuation--two-phase-commit).
 
-### Cursor advance is durable and pre-notice
+### Commit is durable and comes after the notice
 
-Advance in-memory cursor, notify poller, persist to disk immediately;
-send notices (skip / LOCKED_HELP / overflow) BEFORE advancing so a
-failed send leaves the update un-advanced. No bulk-advance on
-batch-level exception. See
+`daemon._commit_item(item)` → `Transport.commit_item` must be durable
+before it returns (Telegram: advance `last_update_id`, persist
+immediately, tell the poller). The core sends notices (unsupported /
+LOCKED_HELP / overflow / too-long) BEFORE committing so a failed send
+leaves the item uncommitted. No bulk-commit on a batch-level exception:
+`_run_one_batch` calls `release_items` for everything not yet
+committed. See
 [ARCHITECTURE → Cursor advance](docs/ARCHITECTURE.md#cursor-advance--durability--at-least-once).
 
 ## Queueing + `/pause` — strict rules
@@ -302,18 +313,22 @@ These are the strict rules; the sequence diagram + stranded-flag
 consumer live in
 [ARCHITECTURE → The queueing + /pause contract](docs/ARCHITECTURE.md#the-queueing---pause-contract).
 
-- Messages received during a Claude call are queued in
-  `BackgroundPoller._incoming_updates_queue`, NOT auto-interrupted.
+- Messages received during a Claude call stay queued inside the
+  transport (Telegram: `BackgroundPoller._incoming_updates_queue`), NOT
+  auto-interrupted.
 - `/pause` is the ONLY way to interrupt a running Claude call.
-- `/pause` is intercepted BEFORE the `/`-prefix routing in
-  `process_update_batch` — never reaches `CommandRouter`.
+- `/pause` arrives as its own `InboundKind.PAUSE` (the parser labels it
+  before `/`-prefix routing), so it never reaches `CommandRouter`.
 - `_pause_requested` is a `PauseFlag` — generation-aware so stale pauses
   can't interrupt the next call.
-- `_pause_requested` is SET only by the poller's `on_update_queued`
-  callback.
+- `_pause_requested` is SET only through the `TransportHooks.request_pause`
+  hook, which a transport calls only for an owner-verified `/pause`
+  (Telegram: from the poller's `on_update_queued` callback,
+  `TelegramTransport._on_update_queued`).
 - `_pause_requested` is CLEARED only in (a) `_finalize_response` when
-  `result.interrupted`, and (b) `handle_pause_updates` when no dispatch
-  is pending in the same batch.
+  `result.interrupted`, (b) `batch.handle_pause_items` when no dispatch
+  is pending in the same batch, and (c) `batch.consume_stranded_pause_flag`
+  when a deferred pause found no Claude call to interrupt.
 - NEVER clear `_pause_requested` at the start of `_invoke_claude_call` —
   it races with the watchdog when `/pause` arrives in the same batch as
   text.
@@ -321,41 +336,75 @@ consumer live in
   confirms it reached `_invoke_claude_call` (return `True`). The
   stranded-flag consumer relies on this to know whether to clear the
   pause flag itself.
-- Max `MAX_QUEUED_UPDATES` (30) drained updates per loop iteration;
-  overflow gets a "dropped N messages" notice. Cap applies in `run()`
-  AFTER drain, BEFORE classification — covers text + photos + commands
-  under one budget.
-- Poller `on_update_queued` callback contract: O(1), non-blocking,
-  exceptions isolated from the poll loop (must NOT increment
-  `consecutive_error_count`).
-- Callback queries are discarded — the orchestrator advances the cursor
-  and `continue`s without calling `answerCallbackQuery`. If a button
-  flow is ever re-introduced, its ACK must be sent off the main loop.
+- Max `MAX_QUEUED_UPDATES` (30) drained items per loop iteration;
+  overflow gets a "dropped N messages" notice to the owner conversation.
+  `_apply_overflow_cap` runs in `run()` AFTER drain, BEFORE
+  classification — every kind shares one budget.
+- A transport's wake/pause callbacks are O(1), non-blocking, and
+  exception-isolated (Telegram: an `on_update_queued` exception must NOT
+  increment `consecutive_error_count`). `wake()` only AFTER the item is
+  queued.
+- Callback queries are not requested (`allowed_updates=["message"]`);
+  anything without a `message` is committed silently inside the
+  transport. If a button flow is ever re-introduced, its ACK must be
+  sent off the main loop.
+
+## Transport seam
+
+Messaging is pluggable behind `landline/transport/base.py`. The full
+onboarding (ownership table, contract fields, main-loop flow, how to add
+a backend, test safety net) is [`docs/transport.md`](docs/transport.md).
+Rules:
+
+- The core (`orchestrator/`, `runtime/`, `claude/`, `media/`) NEVER
+  imports `landline.transport.telegram`. Only `transport/registry.py`
+  and the `landline/telegram_fmt.py` shim may; `TestImportBoundary` in
+  `test_core_without_telegram.py` enforces it.
+- The core never reads `InboundItem.native` and never builds backend
+  markup: it hands sinks markdown, `StatusLine`s, and plain notice text.
+- Media is fetched lazily (`daemon._fetch_media`) and only AFTER
+  `_check_lock_gate` passed.
+- Daemon-initiated output (overflow, internal error, restart
+  continuation, stranded `/pause`) goes to `daemon._owner_sink()`, the
+  primary transport's owner conversation. Unsolicited Claude output goes
+  to the last dispatched sink (`pump.set_idle_route`).
+- Do not change `transport/base.py` without updating `docs/transport.md`
+  and both transports' tests.
+- NEVER edit `tests/golden/telegram_wire_v1.json` or re-record it to make
+  a change pass; only `build_daemon_under_test` / `feed_updates` in
+  `test_golden_telegram_wire.py` may be re-pointed.
 
 ## Telegram formatting pipeline
 
-Two sending paths — **never mix them.** The shared formatter
-(`landline/transport/telegram/fmt.py`) is used by `landline/transport/telegram/transport.py`
-and by any external out-of-band delivery script (via the
-`landline/telegram_fmt.py` compat shim).
+All Telegram markup lives inside `landline/transport/telegram/`. The core
+sends structured output (`Sink.send_text(markdown)`,
+`Sink.send_status([StatusLine])`, `Sink.send_notice(text)`) and
+`TelegramSink` (`sink.py`) picks the wire path. There are two, and they
+must never be mixed:
 
-- **`send_response()`** — for markdown text. Runs through
-  `md_to_telegram_html()` which converts `**bold**`, `_italic_`,
-  `` `code` ``, etc. to HTML tags.
-- **`send_html()`** — for pre-built HTML. Bypasses the markdown
-  converter. Use when building HTML with `telegram.fmt` helpers
-  (`bold()`, `italic()`, `code()`, `pre()`).
+- **`send_response()`** (`transport.py`) — markdown. Runs through
+  `md_to_telegram_html()` (`fmt.py`), which converts `**bold**`,
+  `_italic_`, `` `code` `` etc. to HTML tags, then chunks and spools.
+  `TelegramSink.send_text` uses it.
+- **`send_html()`** (`chunker.py`) — pre-built HTML; bypasses the
+  converter. `TelegramSink.send_status` / `send_notice` use it, after
+  rendering with the `fmt` helpers (`italic()`, `pre()`, `bold()`,
+  `code()`).
 
-**The bug to avoid:** Using `telegram.fmt` helpers (which return raw
-`<i>`, `<pre>` tags) and then sending through `send_response()` — the
-converter HTML-escapes the tags, showing literal `<i>text</i>` in
-Telegram. This has caused bugs twice.
+**The bug to avoid:** building with `fmt` helpers (raw `<i>`, `<pre>`
+tags) and sending through `send_response()` — the converter
+HTML-escapes the tags and Telegram shows literal `<i>text</i>`. This has
+caused bugs twice.
 
-| Building with…                                       | Send via…            |
-|------------------------------------------------------|----------------------|
-| Markdown (`_italic_`, `**bold**`)                    | `send_response()`    |
-| `telegram.fmt` helpers (`italic()`, `pre()`, `bold()`) | `send_html()`      |
-| Plain text                                           | Either works         |
+| Building with…                                  | Send via…         |
+|-------------------------------------------------|-------------------|
+| Markdown (`_italic_`, `**bold**`)               | `send_response()` |
+| `fmt` helpers (`italic()`, `pre()`, `bold()`)   | `send_html()`     |
+| Plain text                                      | Either works      |
+
+Out-of-band delivery scripts import the same formatter through the
+`landline.telegram_fmt` shim; it must keep exporting
+`md_to_telegram_html` and the `fmt` helpers.
 
 ## Config
 
@@ -381,7 +430,7 @@ Before ANY change, run the full suite and verify it passes:
 cd claude-landline && /usr/bin/python3 -m pytest landline/tests/ -q
 ```
 
-The suite is 1 350 tests covering unit / integration / regression paths
+The suite is 1 557 tests covering unit / integration / regression paths
 for every subsystem, including the desync-regression tests that make
 `StreamPump` load-bearing. Test isolation (autouse fixtures that
 redirect the workspace, log path, Keychain, and network) is itself
@@ -427,8 +476,8 @@ tail. Every step catches a class of production outage that raw
 Config via env: `LANDLINE_WORKSPACE`, `LANDLINE_REPO`, `LANDLINE_PLIST`,
 `LANDLINE_LABEL` — all default to values that match the SETUP
 walkthrough (workspace `~/.landline`, plist
-`~/Library/LaunchAgents/com.landline.transport.telegram-daemon.plist`, label
-`com.landline.transport.telegram-daemon`), so a stock install runs
+`~/Library/LaunchAgents/com.landline.telegram-daemon.plist`, label
+`com.landline.telegram-daemon`), so a stock install runs
 `./deploy/restart.sh` with no env vars.
 
 **Restarting from within the daemon's own Claude session: detach or die.**
@@ -452,9 +501,11 @@ and needs no special handling.
   Keychain.
 - Add co-author trailers to commits.
 - Restart the daemon without compile-checking first.
-- Mix `telegram.fmt` helpers with `send_response` — those helpers return
-  raw HTML tags and `send_response` runs markdown → HTML which would
-  escape them. Use `send_html` for pre-built HTML.
+- Mix `fmt` helpers with `send_response` — those helpers return raw HTML
+  tags and `send_response` runs markdown → HTML which would escape them.
+  Use `send_html` for pre-built HTML (inside `transport/telegram/` only).
+- Import a messaging backend from the core, or build backend markup in
+  `landline.claude`.
 - Add a second reader for the Claude subprocess stdout. `StreamPump`
   owns it.
 - Touch the per-chat sender from `run_claude_streaming` after

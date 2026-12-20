@@ -1,11 +1,10 @@
-"""Tests for daemon/__main__.py — wiring of secure_daily_logs().
+"""Tests for landline/__main__.py — wiring of secure_daily_logs().
 
 These tests guard the one-line wire-up that activates the daily-log
 permissions backfill at daemon startup. Reverting either the import
 or the call inside main() must fail these tests.
 """
 
-import fcntl
 import importlib
 import os
 from typing import List

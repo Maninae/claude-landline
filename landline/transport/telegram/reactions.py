@@ -30,7 +30,7 @@ import queue
 import threading
 import urllib.error
 import urllib.request
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Optional
 
 from landline import config
 from landline.runtime.logging import log

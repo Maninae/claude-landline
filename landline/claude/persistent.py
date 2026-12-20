@@ -191,7 +191,7 @@ class PersistentClaude:
 
         A full pipe (Claude stopped draining stdin) would freeze the main
         loop here indefinitely — BEFORE the streaming watchdog is armed,
-        so the existing silence caps never fire. F3 wraps the write on a
+        so the existing silence caps never fire. So the write runs on a
         helper thread and, on timeout, kills the child (closes stdin,
         releasing the blocked writer) and raises so the dispatcher records
         a failure and can retry with a fresh process.
