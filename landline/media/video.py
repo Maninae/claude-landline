@@ -52,7 +52,7 @@ Prompt-injection safety (mirrors document.py):
 - Filenames from bare ``video`` messages usually don't exist (Telegram
   omits ``file_name``); we synthesize ``video_<ts>.mp4`` in that case.
   When present (from a ``document`` envelope) they are attacker-supplied
-  and pass through ``_safe_basename`` against ``VIDEO_ALLOWED_EXTENSIONS``.
+  and pass through ``safe_basename`` against ``VIDEO_ALLOWED_EXTENSIONS``.
 - The sanitized filename and the on-disk path both wrap in dedicated
   ``<video_filename>`` / ``<video_path>`` XML delimiters; any pre-existing
   close-tag inside is escaped defense-in-depth.
@@ -82,7 +82,7 @@ from landline.config import (
 from landline.runtime.logging import log
 from landline.runtime.state import log_conversation
 from landline.transport.telegram import reactions
-from landline.transport.telegram.download import _safe_basename
+from landline.media.filenames import safe_basename
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only
     from landline.orchestrator import TelegramDaemon
@@ -175,7 +175,7 @@ def _video_filename(field: Dict, source_key: str) -> Optional[str]:
     """
     raw_name = field.get("file_name")
     if isinstance(raw_name, str) and raw_name:
-        sanitized = _safe_basename(raw_name, VIDEO_ALLOWED_EXTENSIONS)
+        sanitized = safe_basename(raw_name, VIDEO_ALLOWED_EXTENSIONS)
         if sanitized:
             return sanitized
         return None

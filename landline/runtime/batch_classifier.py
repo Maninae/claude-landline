@@ -30,7 +30,7 @@ from landline.config import (
 )
 from landline.runtime.logging import log
 from landline.transport.telegram import reactions
-from landline.transport.telegram.download import _safe_basename
+from landline.media.filenames import safe_basename
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only
     from landline.orchestrator import TelegramDaemon
@@ -91,7 +91,7 @@ def _is_acceptable_document(document_field: Dict) -> bool:
     file_name = document_field.get("file_name")
     if not isinstance(file_name, str) or not file_name:
         return False
-    if _safe_basename(file_name, DOCUMENT_ALLOWED_EXTENSIONS) is None:
+    if safe_basename(file_name, DOCUMENT_ALLOWED_EXTENSIONS) is None:
         return False
     file_size = document_field.get("file_size", 0)
     try:

@@ -160,7 +160,7 @@ class TestVideoFilename:
     def test_traversal_in_advertised_name_scrubbed(self):
         field = {"file_name": "../evil.mov"}
         name = _video_filename(field, "document")
-        # Sanitizer strips the traversal segment (see _safe_basename tests)
+        # Sanitizer strips the traversal segment (see safe_basename tests)
         # and returns a bare basename with an allowed extension.
         assert name is not None
         assert ".." not in name

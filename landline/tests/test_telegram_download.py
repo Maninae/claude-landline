@@ -6,7 +6,8 @@ import stat
 from unittest.mock import MagicMock, patch
 
 from landline.config import DOCUMENT_ALLOWED_EXTENSIONS, TELEGRAM_IMAGE_DIR
-from landline.transport.telegram.download import _safe_basename, download_file
+from landline.media.filenames import safe_basename
+from landline.transport.telegram.download import download_file
 
 
 class TestSafeBasename:
@@ -14,42 +15,42 @@ class TestSafeBasename:
 
     def test_strips_path_traversal(self):
         # Basename strips leading path segments; the .pdf suffix is allowed.
-        assert _safe_basename("../../etc/passwd", frozenset({".pdf"})) is None
+        assert safe_basename("../../etc/passwd", frozenset({".pdf"})) is None
         assert (
-            _safe_basename("../../report.pdf", frozenset({".pdf"}))
+            safe_basename("../../report.pdf", frozenset({".pdf"}))
             == "report.pdf"
         )
 
     def test_lowercases_extension(self):
         assert (
-            _safe_basename("report.PDF", frozenset({".pdf"})) == "report.pdf"
+            safe_basename("report.PDF", frozenset({".pdf"})) == "report.pdf"
         )
 
     def test_rejects_dot_and_dotdot(self):
-        assert _safe_basename(".", frozenset({".pdf"})) is None
-        assert _safe_basename("..", frozenset({".pdf"})) is None
+        assert safe_basename(".", frozenset({".pdf"})) is None
+        assert safe_basename("..", frozenset({".pdf"})) is None
 
     def test_rejects_nul(self):
-        assert _safe_basename("rep\x00ort.pdf", frozenset({".pdf"})) is None
+        assert safe_basename("rep\x00ort.pdf", frozenset({".pdf"})) is None
 
     def test_rejects_disallowed_extension(self):
-        assert _safe_basename("malware.exe", frozenset({".pdf"})) is None
+        assert safe_basename("malware.exe", frozenset({".pdf"})) is None
 
     def test_rejects_too_long_name(self):
         long_name = "a" * 300 + ".pdf"
-        assert _safe_basename(long_name, frozenset({".pdf"})) is None
+        assert safe_basename(long_name, frozenset({".pdf"})) is None
 
     def test_control_chars_stripped_from_stem(self):
         # \x01\x02.pdf → stem becomes empty → replaced with 'file'
         assert (
-            _safe_basename("\x01\x02.pdf", frozenset({".pdf"}))
+            safe_basename("\x01\x02.pdf", frozenset({".pdf"}))
             == "file.pdf"
         )
 
     def test_control_chars_stripped_but_stem_survives(self):
         # 'rep\x01ort.pdf' → stem 'report' survives
         assert (
-            _safe_basename("rep\x01ort.pdf", frozenset({".pdf"}))
+            safe_basename("rep\x01ort.pdf", frozenset({".pdf"}))
             == "report.pdf"
         )
 
@@ -57,7 +58,7 @@ class TestSafeBasename:
         """PIN: DEL (0x7F) was preserved by the prior ``ord(ch) >= 0x20``
         gate. Must now be stripped."""
         assert (
-            _safe_basename("\x7fname.pdf", frozenset({".pdf"}))
+            safe_basename("\x7fname.pdf", frozenset({".pdf"}))
             == "name.pdf"
         )
 
@@ -68,7 +69,7 @@ class TestSafeBasename:
         (category ``Cf``)."""
         # "‮fdp.evil" would render right-to-left as "live.pdf".
         raw = "safe‮fdp.pdf"
-        result = _safe_basename(raw, frozenset({".pdf"}))
+        result = safe_basename(raw, frozenset({".pdf"}))
         assert result is not None
         assert "‮" not in result
         assert result == "safefdp.pdf"
@@ -78,7 +79,7 @@ class TestSafeBasename:
         through the old byte-value gate. Must be stripped (category ``Cf``)."""
         raw = "﻿name​.pdf"
         assert (
-            _safe_basename(raw, frozenset({".pdf"}))
+            safe_basename(raw, frozenset({".pdf"}))
             == "name.pdf"
         )
 
@@ -89,7 +90,7 @@ class TestSafeBasename:
         by ``str.isprintable()``. Must be stripped."""
         raw = "line break.pdf"
         assert (
-            _safe_basename(raw, frozenset({".pdf"}))
+            safe_basename(raw, frozenset({".pdf"}))
             == "linebreak.pdf"
         )
 
@@ -98,24 +99,24 @@ class TestSafeBasename:
         gate. Category ``Cc``, must be stripped."""
         raw = "rep\x85ort.pdf"  # 0x85 = NEL (Next Line, C1 control)
         assert (
-            _safe_basename(raw, frozenset({".pdf"}))
+            safe_basename(raw, frozenset({".pdf"}))
             == "report.pdf"
         )
 
     def test_none_input_returns_none(self):
-        assert _safe_basename(None, frozenset({".pdf"})) is None
+        assert safe_basename(None, frozenset({".pdf"})) is None
 
     def test_empty_input_returns_none(self):
-        assert _safe_basename("", frozenset({".pdf"})) is None
+        assert safe_basename("", frozenset({".pdf"})) is None
 
     def test_extension_gating_uses_supplied_set(self):
         # Prove the allow-list is honored — .md accepted with the wider set
         # (mirrors DOCUMENT_ALLOWED_EXTENSIONS) and rejected under a narrow one.
         assert (
-            _safe_basename("notes.md", DOCUMENT_ALLOWED_EXTENSIONS)
+            safe_basename("notes.md", DOCUMENT_ALLOWED_EXTENSIONS)
             == "notes.md"
         )
-        assert _safe_basename("notes.md", frozenset({".pdf"})) is None
+        assert safe_basename("notes.md", frozenset({".pdf"})) is None
 
 
 class TestDownloadFileTargetDir:

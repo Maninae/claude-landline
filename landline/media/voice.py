@@ -35,7 +35,7 @@ from landline.config import (
 from landline.runtime.logging import log
 from landline.transport.telegram import reactions
 from landline.runtime.state import log_conversation
-from landline.transport.telegram.download import _safe_basename
+from landline.media.filenames import safe_basename
 from landline.media.transcribe import transcribe_file
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only
@@ -102,7 +102,7 @@ def _voice_filename(field: Dict, source_key: str) -> str:
     """
     raw_name = field.get("file_name")
     if isinstance(raw_name, str) and raw_name:
-        sanitized = _safe_basename(raw_name, VOICE_ALLOWED_EXTENSIONS)
+        sanitized = safe_basename(raw_name, VOICE_ALLOWED_EXTENSIONS)
         if sanitized:
             return sanitized
     ext = {
