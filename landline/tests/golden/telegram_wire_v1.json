@@ -1,0 +1,1454 @@
+{
+  "description": "Outbound Telegram API calls per inbound step; see test_golden_telegram_wire.py.",
+  "format_version": 1,
+  "steps": [
+    {
+      "calls": [],
+      "reactions": [],
+      "step": "daemon_startup"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "🔒 Session is locked. Enter the passphrase to unlock."
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1020,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1020,
+            "reaction": []
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "text_while_locked"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Unlocked. Send a message to begin."
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1030,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1030,
+            "reaction": []
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "unlock_passphrase"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<pre><code class=\"language-Shell\">git status --short</code></pre>\n<pre><code class=\"language-📖 Skill\">weather-lookup</code></pre>\n<pre><code class=\"language-Shell\">sleep 1</code></pre>\n<i>(3 times)</i>\n🔀 Subagent: \"Survey the release notes\""
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Reply 1: the <b>build</b> is green.\n\n- <code>make test</code> passed\n- notes are in the <i>changelog</i>"
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<i>Heads up: context is at 42% of 1M window. Send /new if you want a fresh start.</i>"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1040,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1040,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "text_claude_turn"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<pre><code class=\"language-Shell\">git status --short</code></pre>\n<pre><code class=\"language-📖 Skill\">weather-lookup</code></pre>\n<pre><code class=\"language-Shell\">sleep 1</code></pre>\n<i>(3 times)</i>\n🔀 Subagent: \"Survey the release notes\""
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Reply 2: the <b>build</b> is green.\n\n- <code>make test</code> passed\n- notes are in the <i>changelog</i>"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1050,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1060,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1050,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1060,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "two_texts_coalesced"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<b>Assistant System Status</b>\n\nScheduled jobs: 0 loaded, 0 currently running\nSession: golden-sessi... (2 turns)\nToday: 2 turns, 2000 in / 400 out tokens (~$0.0250 notional)\nLock: unlocked (expires in 168.0h)"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "status_command"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "📊 Context: 420.0k / 1.0M (42%)  🟢 healthy\n2 turns · 2d 3h old"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "context_command"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "(Nothing to pause.)"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "pause_with_nothing_running"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "file_id": "photo-a-large"
+          },
+          "method": "getFile"
+        },
+        {
+          "body": null,
+          "method": "file_download:downloads/photo-a-large"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<pre><code class=\"language-Shell\">git status --short</code></pre>\n<pre><code class=\"language-📖 Skill\">weather-lookup</code></pre>\n<pre><code class=\"language-Shell\">sleep 1</code></pre>\n<i>(3 times)</i>\n🔀 Subagent: \"Survey the release notes\""
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Reply 3: the <b>build</b> is green.\n\n- <code>make test</code> passed\n- notes are in the <i>changelog</i>"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1100,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1100,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "photo_with_caption"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "file_id": "album-1-large"
+          },
+          "method": "getFile"
+        },
+        {
+          "body": null,
+          "method": "file_download:downloads/album-1-large"
+        },
+        {
+          "body": {
+            "file_id": "album-2-large"
+          },
+          "method": "getFile"
+        },
+        {
+          "body": null,
+          "method": "file_download:downloads/album-2-large"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<pre><code class=\"language-Shell\">git status --short</code></pre>\n<pre><code class=\"language-📖 Skill\">weather-lookup</code></pre>\n<pre><code class=\"language-Shell\">sleep 1</code></pre>\n<i>(3 times)</i>\n🔀 Subagent: \"Survey the release notes\""
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Reply 4: the <b>build</b> is green.\n\n- <code>make test</code> passed\n- notes are in the <i>changelog</i>"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1110,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1120,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1110,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1120,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "photo_album_of_two"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "file_id": "doc-txt-1"
+          },
+          "method": "getFile"
+        },
+        {
+          "body": null,
+          "method": "file_download:downloads/doc-txt-1"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<pre><code class=\"language-Shell\">git status --short</code></pre>\n<pre><code class=\"language-📖 Skill\">weather-lookup</code></pre>\n<pre><code class=\"language-Shell\">sleep 1</code></pre>\n<i>(3 times)</i>\n🔀 Subagent: \"Survey the release notes\""
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Reply 5: the <b>build</b> is green.\n\n- <code>make test</code> passed\n- notes are in the <i>changelog</i>"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1130,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1130,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "acceptable_txt_document"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "(I can only process text, photos, voice notes, videos, and documents (pdf/txt/md/csv/json/log/yaml) for now — other media received, skipping.)"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "unacceptable_exe_document"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "(I can only process text, photos, voice notes, videos, and documents (pdf/txt/md/csv/json/log/yaml) for now — other media received, skipping.)"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "sticker"
+    },
+    {
+      "calls": [],
+      "reactions": [],
+      "step": "edited_messages_are_silent"
+    },
+    {
+      "calls": [],
+      "reactions": [],
+      "step": "non_allowlisted_sender_is_silent"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "(Message too long — 32,769 chars, max 32,768. Please split into smaller messages.)"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "too_long_text"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "(Received 31 messages while busy — processing the first 30, dropped 1.)"
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "action": "typing",
+            "chat_id": "123456789"
+          },
+          "method": "sendChatAction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "<pre><code class=\"language-Shell\">git status --short</code></pre>\n<pre><code class=\"language-📖 Skill\">weather-lookup</code></pre>\n<pre><code class=\"language-Shell\">sleep 1</code></pre>\n<i>(3 times)</i>\n🔀 Subagent: \"Survey the release notes\""
+          },
+          "method": "sendMessage"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "Reply 6: the <b>build</b> is green.\n\n- <code>make test</code> passed\n- notes are in the <i>changelog</i>"
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1180,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1190,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1200,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1210,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1220,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1230,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1240,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1250,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1260,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1270,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1280,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1290,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1300,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1310,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1320,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1330,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1340,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1350,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1360,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1370,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1380,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1390,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1400,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1410,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1420,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1430,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1440,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1450,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1460,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1470,
+            "reaction": [
+              {
+                "emoji": "👀",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1180,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1190,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1200,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1210,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1220,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1230,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1240,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1250,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1260,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1270,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1280,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1290,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1300,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1310,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1320,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1330,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1340,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1350,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1360,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1370,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1380,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1390,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1400,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1410,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1420,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1430,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1440,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1450,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1460,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        },
+        {
+          "body": {
+            "chat_id": "123456789",
+            "message_id": 1470,
+            "reaction": [
+              {
+                "emoji": "👌",
+                "type": "emoji"
+              }
+            ]
+          },
+          "method": "setMessageReaction"
+        }
+      ],
+      "step": "overflow_batch_of_31"
+    },
+    {
+      "calls": [
+        {
+          "body": {
+            "chat_id": "123456789",
+            "disable_web_page_preview": true,
+            "parse_mode": "HTML",
+            "text": "🔒 Session locked. Enter the passphrase to start."
+          },
+          "method": "sendMessage"
+        }
+      ],
+      "reactions": [],
+      "step": "new_command"
+    }
+  ]
+}

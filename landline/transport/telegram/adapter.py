@@ -1,0 +1,329 @@
+"""``TelegramTransport``: the Telegram backend behind ``landline.transport.base.Transport``.
+
+Owns the long-poll ``BackgroundPoller``, the update cursor, the transport-local
+skips (edits, anonymous / unauthorized senders), the /pause fast path, the
+network-outage alert latch and poller self-heal (``health.py``), and the
+outbound spool replayer.
+
+- Cursor (``state["last_update_id"]``) only moves forward and is persisted on
+  every advance; the poller is always told ``advance_processed_cursor``.
+- The poller dedup set is never pruned on commit; only ``release_items``
+  (batch error) discards ids so Telegram's re-delivery can re-queue them.
+- ``download_file``, ``BackgroundPoller``, ``keychain_get``, ``_send_chunk``
+  and ``time`` are module globals looked up at call time so tests can patch
+  them here (``send_network_alert`` is patched in ``health``).
+
+Python 3.9, stdlib only.
+"""
+
+import importlib
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from landline import config
+from landline.runtime.logging import log
+from landline.runtime.security import keychain_get
+from landline.transport.base import (
+    InboundItem,
+    MediaRef,
+    TransportCapabilities,
+    TransportContext,
+    TransportHooks,
+)
+from landline.transport.telegram import spool as outbound_spool
+from landline.transport.telegram.download import download_file
+from landline.transport.telegram.health import NetworkOutageLatch, swap_poller
+from landline.transport.telegram.parse import (
+    ParseSkip,
+    TRANSPORT_NAME,
+    extract_user_id,
+    is_pause_text,
+    parse_update,
+)
+from landline.transport.telegram.poller import BackgroundPoller
+from landline.transport.telegram.spool import OutboundSpoolReplayer
+from landline.transport.telegram.transport import _send_chunk
+
+TELEGRAM_CAPABILITIES = TransportCapabilities(
+    max_message_chars=4096,
+    markup="telegram_html",
+    renders_tables=False,
+    streams_deltas=False,
+    supports_ack_reactions=True,
+    can_send_media=False,
+    push_when_away=False,
+)
+
+SINK_MODULE = "landline.transport.telegram.sink"
+
+
+class TelegramTransport:
+    """One Telegram bot as a Landline transport.
+
+    Args:
+        context: shared core state; the cursor lives in ``context.state``.
+        send_response_fn / send_typing_fn / send_html_fn: wire senders, passed to sinks.
+        guard_fn: ``guard_fn(user_id: int) -> bool`` allowlist check on ``from.id``.
+        reject_fn: ``reject_fn(token, chat_id)`` called after an unauthorized skip.
+        poller_factory: BackgroundPoller-compatible constructor; None means the
+            module-level ``BackgroundPoller`` resolved at call time.
+
+    - Missing Keychain token or chat id is fatal (log + ``sys.exit(1)``).
+    """
+
+    name = TRANSPORT_NAME
+    capabilities = TELEGRAM_CAPABILITIES
+
+    def __init__(
+        self,
+        context: TransportContext,
+        send_response_fn: Callable[[str, str, str], None],
+        send_typing_fn: Callable[[str, str], None],
+        send_html_fn: Callable[[str, str, str], None],
+        guard_fn: Callable[[Any], bool],
+        reject_fn: Callable[[str, str], None],
+        poller_factory: Optional[Callable[..., Any]] = None,
+    ) -> None:
+        self.token = keychain_get("telegram-bot-token") or ""
+        self.chat_id = keychain_get("telegram-chat-id") or ""
+        if not self.token or not self.chat_id:
+            log("FATAL: Missing telegram-bot-token or telegram-chat-id in Keychain")
+            sys.exit(1)
+        self._context = context
+        self._send_response = send_response_fn
+        self._send_typing = send_typing_fn
+        self._send_html = send_html_fn
+        self._guard_fn = guard_fn
+        self._reject_fn = reject_fn
+        self._poller_factory = poller_factory
+        self._hooks: Optional[TransportHooks] = None
+        self._poller: Optional[Any] = None
+        self._spool_replayer: Optional[OutboundSpoolReplayer] = None
+        self._sinks: Dict[str, Any] = {}
+        self._stopping = False
+        # Poller self-heal: check rate limit + swap counter.
+        self._poller_stale_check_last_at = 0.0
+        self._poller_stale_recovery_count = 0
+        # Held here, not on the poller, so it survives poller swaps.
+        self._network_latch = NetworkOutageLatch()
+
+    # Lifecycle
+
+    def _make_poller(self, **kwargs: Any) -> Any:
+        """Construct a poller with this transport's callbacks wired in."""
+        factory = self._poller_factory or BackgroundPoller
+        return factory(
+            token=self.token,
+            on_update_queued=self._on_update_queued,
+            on_network_error=self._network_latch.on_network_error,
+            on_network_recovered=self._network_latch.on_network_recovered,
+            **kwargs,
+        )
+
+    def start(self, hooks: TransportHooks) -> None:
+        """Reclaim orphaned spool files, then start the spool replayer and the poller.
+
+        - Reclaim is a dir scan + rename only; never add a synchronous replay
+          here (it can block startup for minutes when Telegram is unreachable).
+        """
+        self._hooks = hooks
+        outbound_spool.ensure_spool_dir()
+        reclaimed = outbound_spool.startup_reclaim_orphaned_inflight()
+        if reclaimed:
+            log(f"Reclaimed {reclaimed} orphaned inflight spool file(s) from previous run")
+        self._poller = self._make_poller(
+            initial_last_processed_update_id=self._context.state.get("last_update_id", 0),
+        )
+        self._spool_replayer = OutboundSpoolReplayer(send_fn=self._spool_replay_send)
+        self._spool_replayer.start()
+        self._poller.start()
+        log("Background poller started")
+
+    def signal_stop(self) -> None:
+        """Signal-handler safe: set stop events only, never join."""
+        self._stopping = True
+        if self._poller is not None:
+            self._poller.signal_stop()
+        if self._spool_replayer is not None:
+            self._spool_replayer.stop()
+
+    def stop(self) -> None:
+        """Stop the poller (joins up to POLL_TIMEOUT+5) and the spool replayer."""
+        self._stopping = True
+        if self._poller is not None:
+            self._poller.stop()
+        if self._spool_replayer is not None:
+            self._spool_replayer.stop()
+
+    # Inbound
+
+    def drain(self) -> List[InboundItem]:
+        """Non-blocking: drain the poller and return the owner-verified items."""
+        if self._poller is None:
+            return []
+        return self.items_from_updates(self._poller.drain())
+
+    def has_pending(self) -> bool:
+        """True when the poller already holds more queued updates."""
+        return self._poller is not None and self._poller.has_pending()
+
+    def items_from_updates(self, updates: List[Dict]) -> List[InboundItem]:
+        """Run transport-local skips inline, in update order; return the rest as items.
+
+        - Stops early once a stop was signaled (the remainder stays uncommitted).
+        - Unauthorized: log, commit, THEN reject reply (into the sender's chat).
+        - No reaction or reply is ever sent for a skip besides ``reject_fn``.
+        """
+        items: List[InboundItem] = []
+        for update in updates:
+            if self._stopping:
+                break
+            parsed = parse_update(update)
+            update_id = parsed.update_id
+            if parsed.skip is ParseSkip.NO_MESSAGE:
+                self._commit_update_id(update_id)
+                continue
+            if parsed.skip is ParseSkip.MISSING_CHAT_ID:
+                log(f"Dropping message with missing chat.id: update fields={list(parsed.message_keys)}")
+                self._commit_update_id(update_id)
+                continue
+            if parsed.skip is ParseSkip.MISSING_FROM_ID:
+                log(
+                    "Dropping message with missing from.id: "
+                    f"chat_id={parsed.chat_id}, update_id={update_id}"
+                )
+                self._commit_update_id(update_id)
+                continue
+            if not self._guard_fn(parsed.user_id):
+                log(
+                    "Rejected message from unauthorized user: "
+                    f"from_id={parsed.user_id}, chat_id={parsed.chat_id}"
+                )
+                self._commit_update_id(update_id)
+                self._reject_fn(self.token, parsed.chat_id)
+                continue
+            items.append(parsed.item)
+        return items
+
+    def commit_item(self, item: InboundItem) -> None:
+        """Durably advance the cursor past ``item`` (never redelivered after this)."""
+        self._commit_update_id(int(item.item_id))
+
+    def _commit_update_id(self, update_id: int) -> None:
+        """Advance + persist the cursor (forward only); always tell the poller.
+
+        - Persist on every advance: an unclean exit must never leave Telegram
+          confirmed past the on-disk cursor (duplicate replies on restart).
+        """
+        state = self._context.state
+        if update_id > state.get("last_update_id", 0):
+            state["last_update_id"] = update_id
+            self._context.persist_state(state)
+        if self._poller is not None:
+            self._poller.advance_processed_cursor(update_id)
+
+    def release_items(self, items: Sequence[InboundItem]) -> None:
+        """Drop uncommitted items from the poller dedup set so a later poll re-queues them."""
+        if self._poller is None or not items:
+            return
+        self._poller.discard_queued_ids([int(item.item_id) for item in items])
+
+    def fetch_media(
+        self,
+        media: MediaRef,
+        dest_filename: str,
+        target_dir: Optional[Path] = None,
+        size_cap: Optional[int] = None,
+    ) -> Optional[str]:
+        """Download one attachment; None kwargs fall back to ``download_file`` defaults."""
+        kwargs: Dict[str, Any] = {}
+        if target_dir is not None:
+            kwargs["target_dir"] = target_dir
+        if size_cap is not None:
+            kwargs["size_cap"] = size_cap
+        return download_file(self.token, media.ref, dest_filename, **kwargs)
+
+    # Outbound
+
+    def sink_for(self, conversation_id: str) -> Any:
+        """Cached ``TelegramSink`` for ``conversation_id`` (one per chat)."""
+        sink = self._sinks.get(conversation_id)
+        if sink is None:
+            sink_module = importlib.import_module(SINK_MODULE)
+            sink = sink_module.TelegramSink(
+                self.token, conversation_id,
+                self._send_response, self._send_html, self._send_typing,
+            )
+            self._sinks[conversation_id] = sink
+        return sink
+
+    def owner_conversation_id(self) -> str:
+        """The operator's own chat (Keychain ``telegram-chat-id``)."""
+        return self.chat_id
+
+    def _spool_replay_send(
+        self, chat_id: str, chunk: str, html_mode: bool, label: str,
+    ) -> Tuple[bool, Optional[int]]:
+        """Spool replayer send_fn: one ``_send_chunk`` attempt, no re-persist.
+
+        - Bypasses ``_send_with_retry`` (which would spool a fresh copy); the
+          replayer's periodic pass is the retry loop.
+        """
+        ok, code, _retry_after = _send_chunk(self.token, chat_id, chunk, html_mode)
+        return ok, code
+
+    # Poller-thread callbacks (O(1), no blocking I/O)
+
+    def _on_update_queued(self, update: Dict) -> None:
+        """Fast /pause path, then wake the core (the update is already queued).
+
+        - Only an allowlisted ``from.id`` may request a pause: a stranded flag
+          from a stranger would interrupt the operator's next call.
+        """
+        try:
+            message = update.get("message") or {}
+            text = (message.get("text") or "").strip().lower()
+            if is_pause_text(text):
+                user_id = extract_user_id(message)
+                if user_id is not None and self._guard_fn(user_id) and self._hooks is not None:
+                    self._hooks.request_pause(TRANSPORT_NAME)
+                    log("/pause detected — requesting interrupt")
+        finally:
+            if self._hooks is not None:
+                self._hooks.wake()
+
+    # Health
+
+    def check_health(self) -> None:
+        """Replace a stalled poller in-process; rate-limited to POLL_STALE_CHECK_INTERVAL_SECONDS.
+
+        - In-process swap (not exit) keeps the Claude subprocess and sender backlog alive.
+        """
+        now = time.time()
+        if now - self._poller_stale_check_last_at < config.POLL_STALE_CHECK_INTERVAL_SECONDS:
+            return
+        self._poller_stale_check_last_at = now
+        if self._poller is None:
+            return
+        staleness = now - self._poller.last_successful_poll()
+        if staleness < config.POLL_STALE_ALERT_THRESHOLD_SECONDS:
+            return
+        log(
+            f"Poller stall detected (last successful poll {int(staleness)}s "
+            f"ago) — replacing in-process"
+        )
+        self._replace_poller(reason=f"stale for {int(staleness)}s")
+
+    def _replace_poller(self, reason: str) -> None:
+        """Swap the stalled poller for a fresh one (see ``health.swap_poller``)."""
+        if self._poller is None:
+            return
+        new_poller = swap_poller(
+            self._poller, self._make_poller, self._network_latch.outage_start_at,
+        )
+        self._poller = new_poller
+        new_poller.start()
+        self._poller_stale_recovery_count += 1
+        log(f"Poller replaced (reason={reason}, recovery #{self._poller_stale_recovery_count})")
