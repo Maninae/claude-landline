@@ -123,8 +123,22 @@ def open_private_file(path: Path, flags: int) -> int:
     return fd
 
 
+# A stuck lock holder must not stall a writer's thread (the chat daemon's main
+# loop also serves Telegram): give up after this long and raise.
+LOCK_WAIT_DEADLINE_SECONDS = 2.0
+LOCK_RETRY_INTERVAL_SECONDS = 0.01
+
+
+class ChatEventLogLockTimeout(ChatEventLogError):
+    """The log lock was not free within ``LOCK_WAIT_DEADLINE_SECONDS``."""
+
+
 class _ExclusiveLock:
-    """Context manager holding ``flock(LOCK_EX)`` on ``<chat_dir>/events.lock``."""
+    """Context manager holding ``flock(LOCK_EX)`` on ``<chat_dir>/events.lock``.
+
+    Non-blocking attempts in a short retry loop; raises
+    ``ChatEventLogLockTimeout`` once the deadline passes.
+    """
 
     def __init__(self, chat_dir: Path) -> None:
         self._path = Path(chat_dir) / LOCK_FILENAME
@@ -132,8 +146,16 @@ class _ExclusiveLock:
 
     def __enter__(self) -> "_ExclusiveLock":
         self._fd = open_private_file(self._path, os.O_RDWR | os.O_CREAT)
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
-        return self
+        deadline = time.monotonic() + LOCK_WAIT_DEADLINE_SECONDS
+        while True:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(self._fd)
+                    raise ChatEventLogLockTimeout("chat event log lock busy")
+                time.sleep(LOCK_RETRY_INTERVAL_SECONDS)
 
     def __exit__(self, *exc_info: Any) -> None:
         try:

@@ -200,3 +200,21 @@ def test_archive_keeps_the_newest_lock_event(tmp_path, monkeypatch):
     events = list(event_log.iter_log_events(chat_dir / event_log.LOG_FILENAME))
     assert events[0]["meta"] == {"lock": "locked"} and events[0]["seq"] == 1
     assert [e["seq"] for e in events] == sorted(e["seq"] for e in events)
+
+
+def test_append_gives_up_when_the_lock_is_held(tmp_path, monkeypatch):
+    import fcntl
+    import time as time_module
+
+    monkeypatch.setattr(event_log, "LOCK_WAIT_DEADLINE_SECONDS", 0.3)
+    chat_dir = tmp_path / "chat"
+    event_log.ensure_chat_dir(chat_dir)
+    holder = os.open(str(chat_dir / event_log.LOCK_FILENAME), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    started = time_module.monotonic()
+    with pytest.raises(event_log.ChatEventLogLockTimeout):
+        event_log.append_event(chat_dir, "notice", "webchat")
+    assert time_module.monotonic() - started < 1.0
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    os.close(holder)
+    assert event_log.append_event(chat_dir, "notice", "webchat")["seq"] == 1
