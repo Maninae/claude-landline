@@ -335,8 +335,9 @@ transport. `Transport.commit_item` raises when it is not durable
 (Telegram: `save_state` returned False); Telegram commits are
 transactional (a failed persist changes nothing in memory, the poller is
 told only after a persist). An idle `/pause` replies and clears its flag
-even if its commit fails. A finished item whose commit fails 5 times
-raises one health alert per streak. Launching
+even if its commit fails; `/new` says so when its relock could not be
+saved. A finished item whose commit fails 5 times raises one health alert
+per streak. Launching
 commands (`/doctor`, custom commands) commit BEFORE they run; every
 command decision re-applies unlock expiry first, and `/status` /
 `/context` are refused while locked. See

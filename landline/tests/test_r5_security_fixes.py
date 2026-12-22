@@ -275,6 +275,7 @@ class TestS15SkipCommitsAreRetried:
 
         monkeypatch.setattr(poller_mod, "_telegram_api_get_updates", same_page)
         poller = poller_mod.BackgroundPoller(token="t", initial_last_processed_update_id=999)
+        poller.set_fault_pacing(True)    # r6 S16: paced only in the fault case (skip commits pending)
         poller.start()
         time.sleep(0.5)
         poller.stop(join_timeout=3)

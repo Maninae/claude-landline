@@ -29,8 +29,13 @@ from landline.config import (
 from landline.runtime.logging import log
 from landline.runtime.notifications import send_network_alert
 
-# A getUpdates page holding only already-queued updates returns at once; wait this long before the next.
+# Fault case only (skip commits pending, or a FULL page with nothing new):
+# a page of already-queued updates returns at once, so wait this long before
+# the next. A normal mid-turn page (the running turn's own uncommitted update)
+# is never paced: it would delay every message and /pause during a turn.
 DUPLICATE_PAGE_PACE_SECONDS = 1.0
+# getUpdates returns at most this many updates per page.
+TELEGRAM_FULL_PAGE_SIZE = 100
 
 
 def _telegram_api_get_updates(token: str, offset: int) -> Dict:
@@ -119,6 +124,7 @@ class BackgroundPoller:
         self._last_callback_error_at: Optional[float] = None
         self._callback_error_count: int = 0
         self._stop = threading.Event()
+        self._fault_pacing = threading.Event()   # set by the transport (set_fault_pacing)
         # Silent-TCP-stall detector: last successful get_updates timestamp
         # (empty results count — an empty long-poll return proves the socket
         # round-tripped). Seeded to construction time so a fresh poller isn't
@@ -219,6 +225,13 @@ class BackgroundPoller:
         with self._already_queued_update_ids_lock:
             for update_id in update_ids:
                 self._already_queued_update_ids.pop(update_id, None)
+
+    def set_fault_pacing(self, enabled: bool) -> None:
+        """Transport hint: skip commits are pending, so pace pages that bring nothing new."""
+        if enabled:
+            self._fault_pacing.set()
+        else:
+            self._fault_pacing.clear()
 
     def preload_queue(self, updates: Iterable[Dict]) -> int:
         """Forward updates from an old poller's queue during in-process swap.
@@ -337,9 +350,8 @@ class BackgroundPoller:
                                 f"{self._callback_error_count})"
                             )
 
-                if page and not new_in_page:
-                    # Only updates already queued (their commits are pending):
-                    # the long poll returns at once, so pace it instead of spinning.
+                if page and not new_in_page and (
+                        self._fault_pacing.is_set() or len(page) >= TELEGRAM_FULL_PAGE_SIZE):
                     self._stop.wait(DUPLICATE_PAGE_PACE_SECONDS)
 
                 # Record success on EVERY return (empty results count — an

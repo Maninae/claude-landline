@@ -18,9 +18,12 @@ or unwritable) would otherwise be lost even though its item is committed.
 - A saved file is trusted only when it is our own regular 0600 file (opened
   O_NONBLOCK | O_NOFOLLOW, so a planted FIFO or symlink cannot block or
   redirect), within the size cap, and each line is strict JSON (no NaN) of a
-  type the sink itself writes. A file that cannot be read or is refused is
-  never deleted: it is renamed to ``pending-writes.unreadable-<ms>.jsonl``
-  (one health alert, caller). A malformed line is skipped (counted in the log).
+  type the sink itself writes. A REFUSED file is never deleted: it is renamed
+  to ``pending-writes.unreadable-<ms>.jsonl`` (one health alert, caller). A
+  read error (maybe transient) leaves it in place: replay is tried again at
+  the next activation, and a stop appends new records after its lines. A
+  malformed line is skipped (counted in the log). The temp file falls back to
+  a unique name when the fixed one is occupied (even by a directory).
 - A hard kill (SIGKILL, power loss) loses queued events, and one during a
   replay can duplicate events already replayed (``docs/transport.md``).
 
@@ -29,6 +32,7 @@ Python 3.9, stdlib only.
 
 import json
 import os
+import secrets
 import stat
 import time
 from pathlib import Path
@@ -49,7 +53,8 @@ MAX_PENDING_FILE_BYTES = 128 * 1024 * 1024
 OUTBOX_ABSENT = "absent"
 OUTBOX_REPLAYED = "replayed"
 OUTBOX_MOVED_ASIDE = "moved_aside"     # unreadable or refused, renamed, never deleted
-OUTBOX_STUCK = "stuck"                 # unreadable AND could not be renamed: left in place
+OUTBOX_STUCK = "stuck"                 # refused AND could not be renamed: left in place
+OUTBOX_RETRY = "retry"                 # a read error (maybe transient): left in place, tried again later
 
 
 class OutboxRefused(Exception):
@@ -184,21 +189,63 @@ def save_records(chat_dir: Path, records: List[Dict[str, Any]]) -> int:
             pass
         return 0
     data, dropped = encode_records(records)
+    tmp_path, fd = _create_temp(chat_dir)
+    try:
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(tmp_path), str(path))
+    except BaseException:
+        _unlink_quietly(tmp_path)
+        raise
+    return dropped
+
+
+def _create_temp(chat_dir: Path) -> Tuple[Path, int]:
+    """A fresh private temp file: the fixed name, or a unique one when that name is occupied.
+
+    Whatever sits at the fixed name (a planted FIFO, a file, a directory) is
+    never opened: it is unlinked, and if that fails a unique name is used.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     tmp_path = chat_dir / PENDING_WRITES_TMP_FILENAME
     try:
-        os.unlink(str(tmp_path))     # a planted FIFO or file there is removed, never opened
+        _unlink_quietly(tmp_path, missing_only=False)
+        return tmp_path, event_log.open_private_file(tmp_path, flags)
+    except OSError:
+        unique_path = chat_dir / (PENDING_WRITES_TMP_FILENAME + "-" + secrets.token_hex(6))
+        return unique_path, event_log.open_private_file(unique_path, flags)
+
+
+def _unlink_quietly(path: Path, missing_only: bool = True) -> None:
+    """Unlink ``path``; a missing file is fine. Other errors are swallowed unless ``missing_only`` is False."""
+    try:
+        os.unlink(str(path))
     except FileNotFoundError:
         pass
-    fd = event_log.open_private_file(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    except OSError:
+        if not missing_only:
+            raise
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def append_records(chat_dir: Path, records: List[Dict[str, Any]]) -> None:
+    """Append ``records`` to an outbox that exists but could not be read (old lines stay first)."""
+    chat_dir = event_log.ensure_chat_dir(Path(chat_dir))
+    data, _ = encode_records(records)
+    fd = event_log.open_private_file(pending_path(chat_dir), os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK)
     try:
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
+        _write_all(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(str(tmp_path), str(path))
-    return dropped
 
 
 def move_aside(chat_dir: Path) -> bool:
@@ -228,10 +275,16 @@ def persist_at_stop(chat_dir: Path, writers: Iterable[Any], replay_queued: bool)
         if not replay_queued:
             try:
                 records = load_records(chat_dir) + new_records
-            except (OutboxRefused, OSError) as load_error:
-                log("webchat: old outbox unreadable at stop (%s)" % type(load_error).__name__)
+            except OutboxRefused:
+                log("webchat: old outbox refused at stop; moving it aside")
                 if not move_aside(chat_dir):
                     return len(new_records)
+            except OSError as load_error:
+                # Unreadable right now: never overwrite it; add the new records after its lines.
+                log("webchat: old outbox unreadable at stop (%s); appending" % type(load_error).__name__)
+                if new_records:
+                    append_records(chat_dir, new_records)
+                return 0
         elif not new_records and not pending_path(chat_dir).exists():
             return 0
         dropped = save_records(chat_dir, records)
@@ -257,9 +310,13 @@ def replay_at_start(chat_dir: Path, sink: Any) -> str:
     """Queue the saved outbox on ``sink`` (in order), then its removal; returns an OUTBOX_* outcome."""
     try:
         records = load_records(chat_dir)
-    except (OutboxRefused, OSError) as load_error:
-        log("webchat: the pending-writes outbox was refused or unreadable: %s" % type(load_error).__name__)
+    except OutboxRefused as refusal:
+        log("webchat: the pending-writes outbox was refused (%s)" % refusal.args[0])
         return OUTBOX_MOVED_ASIDE if move_aside(chat_dir) else OUTBOX_STUCK
+    except OSError as load_error:
+        log("webchat: the pending-writes outbox could not be read (%s); trying again later"
+            % type(load_error).__name__)
+        return OUTBOX_RETRY
     if not records:
         if pending_path(chat_dir).exists():
             sink.writer.submit(lambda: remove_after_replay(chat_dir))

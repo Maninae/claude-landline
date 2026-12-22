@@ -57,8 +57,8 @@ class OutputLifecycleMixin:
         if self._outbox_replayed:
             return False
         outcome = pending_writes.replay_at_start(self.chat_dir, self.sink_for(OWNER_CONVERSATION_ID))
-        # A stuck (unreadable, unrenamable) outbox is retried at stop, never overwritten.
-        self._outbox_replayed = outcome != pending_writes.OUTBOX_STUCK
+        # A stuck or unreadable outbox is retried later (next activation, or merged at stop).
+        self._outbox_replayed = outcome not in (pending_writes.OUTBOX_STUCK, pending_writes.OUTBOX_RETRY)
         if outcome in (pending_writes.OUTBOX_MOVED_ASIDE, pending_writes.OUTBOX_STUCK):
             self._send_health_alert("webchat-outbox-unreadable", OUTBOX_UNREADABLE_ALERT_TEXT)
         return outcome == pending_writes.OUTBOX_REPLAYED

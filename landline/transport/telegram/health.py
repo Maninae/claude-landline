@@ -18,6 +18,7 @@ from typing import Any, Callable, List, Optional
 
 from landline import config
 from landline.runtime.logging import log
+from landline.runtime import notifications
 from landline.runtime.notifications import send_network_alert
 
 
@@ -98,3 +99,21 @@ def swap_poller(
             f"from old poller's queue"
         )
     return new_poller
+
+
+def alert_foreign_chat_once(already_sent: bool) -> bool:
+    """One health alert per process when owner-identity messages arrive from another chat.
+
+    Returns the new "sent" latch (always True); a failed alert is logged by class only.
+    """
+    if already_sent:
+        return True
+    try:
+        notifications.send_health_alert(
+            subject="telegram-foreign-chat",
+            body=("Ignoring owner messages from a chat other than the owner chat; "
+                  "check the Telegram chat id in Keychain."),
+        )
+    except Exception as alert_error:
+        log(f"Foreign-chat alert failed: {type(alert_error).__name__}")
+    return True

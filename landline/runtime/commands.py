@@ -188,7 +188,7 @@ class CommandRouter:
         self,
         state: Dict[str, Any],
         lock_manager: LockManager,
-        persist_state_fn: Callable[[Dict[str, Any]], None],
+        persist_state_fn: Callable[[Dict[str, Any]], Optional[bool]],
         workspace: Path = WORKSPACE,
         reset_claude_fn: Optional[Callable[[], None]] = None,
     ) -> None:
@@ -350,12 +350,14 @@ class CommandRouter:
           so resetting `state` alone would leave the singleton on the old sid
           and the next `--resume` would keep the same conversation. Must call
           `reset_claude_fn` too.
+        - The relock always happens in memory; when the state write fails
+          (``persist_state_fn`` returned False) the reply says so.
         """
         self._state["session_id"] = None
         self._state["turn_count"] = 0
         self._state.pop("_context_warned_at", None)
         self._lock_manager.reset()
-        self._persist_state(self._state)
+        persisted = self._persist_state(self._state)
         # Order matters: persist first, then kill — a crash during proc-kill
         # can't leave state pointing at the dead session. Swallow errors so a
         # singleton hiccup never blocks the operator's locked confirmation.
@@ -364,7 +366,14 @@ class CommandRouter:
                 self._reset_claude_fn()
             except Exception as reset_error:
                 log(f"/new: reset_claude_fn raised: {reset_error}")
+        if persisted is False:
+            log("/new: the lock could not be saved to the state file")
+            return NEW_RESPONSE_TEXT + "\n\n" + NEW_NOT_SAVED_NOTE
         return NEW_RESPONSE_TEXT
 
 
 NEW_RESPONSE_TEXT = "🔒 Session locked. Enter the passphrase to start."
+NEW_NOT_SAVED_NOTE = (
+    "(Warning: the lock could not be saved to disk. If the daemon restarts before the "
+    "disk is fixed, the session may come back unlocked. Send /new again once it is.)"
+)

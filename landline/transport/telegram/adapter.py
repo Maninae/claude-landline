@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from landline import config
-from landline.runtime import notifications
+from landline.runtime import notifications  # noqa: F401 (tests patch adapter.notifications)
 from landline.runtime.logging import log
 from landline.runtime.security import keychain_get
 from landline.transport.base import (
@@ -49,7 +49,7 @@ from landline.transport.base import (
 )
 from landline.transport.telegram import spool as outbound_spool
 from landline.transport.telegram.download import download_file
-from landline.transport.telegram.health import NetworkOutageLatch, swap_poller
+from landline.transport.telegram.health import NetworkOutageLatch, alert_foreign_chat_once, swap_poller
 from landline.transport.telegram.capabilities import TELEGRAM_CAPABILITIES, TRANSPORT_NAME
 from landline.transport.telegram.cursor import ContiguousCursor, settle_and_persist
 from landline.transport.telegram.parse import (  # noqa: F401 (parse_chat_id re-exported)
@@ -181,10 +181,25 @@ class TelegramTransport:
     # Inbound
 
     def drain(self) -> List[InboundItem]:
-        """Non-blocking: drain the poller and return the owner-verified items."""
+        """Non-blocking: drain the poller and return the owner-verified items.
+
+        An unexpected raise puts the popped updates back on the poller queue
+        (they are never lost); the poller paces duplicate pages only while
+        skip commits are pending (``skip_commits``).
+        """
         if self._poller is None:
             return []
-        return self.items_from_updates(self._poller.drain())
+        updates = self._poller.drain()
+        try:
+            items = self.items_from_updates(updates)
+        except Exception as drain_error:
+            log(f"Telegram drain failed ({type(drain_error).__name__}); re-queued {len(updates)} update(s)")
+            self._poller.preload_queue(updates)
+            raise
+        set_fault_pacing = getattr(self._poller, "set_fault_pacing", None)   # optional on poller doubles
+        if set_fault_pacing is not None:
+            set_fault_pacing(len(self._pending_skips) > 0)
+        return items
 
     def has_pending(self) -> bool:
         """True when the poller already holds more queued updates."""
@@ -277,7 +292,7 @@ class TelegramTransport:
             # The owner speaking in another chat (a group) must not re-route
             # replies or later background output there.
             log(f"Ignored owner message from non-owner chat: chat_id={parsed.chat_id}")
-            self._alert_foreign_chat_once()
+            self._foreign_chat_alert_sent = alert_foreign_chat_once(self._foreign_chat_alert_sent)
             self._pending_skips.commit_skip(update_id)
             return None, None
         return parsed.item, None
@@ -308,20 +323,6 @@ class TelegramTransport:
         if target is not None and self._poller is not None:   # only after a successful persist
             self._poller.advance_processed_cursor(target)
         return persisted
-
-    def _alert_foreign_chat_once(self) -> None:
-        """One health alert per process when owner-identity messages arrive from another chat."""
-        if self._foreign_chat_alert_sent:
-            return
-        self._foreign_chat_alert_sent = True
-        try:
-            notifications.send_health_alert(
-                subject="telegram-foreign-chat",
-                body=("Ignoring owner messages from a chat other than the owner chat; "
-                      "check the Telegram chat id in Keychain."),
-            )
-        except Exception as alert_error:
-            log(f"Foreign-chat alert failed: {type(alert_error).__name__}")
 
     def release_items(self, items: Sequence[InboundItem]) -> None:
         """Drop uncommitted items from the poller dedup set so a later poll re-queues them.
