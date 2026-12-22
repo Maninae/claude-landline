@@ -100,8 +100,14 @@ def ensure_chat_dir(chat_dir: Path) -> Path:
     """
     chat_dir = Path(chat_dir)
     if not chat_dir.exists() and not chat_dir.is_symlink():
-        chat_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(chat_dir, CHAT_DIR_MODE)
+        chat_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # Private from creation: no window where the dir is group/other readable.
+            os.mkdir(chat_dir, CHAT_DIR_MODE)
+        except FileExistsError:
+            pass
+        else:
+            os.chmod(chat_dir, CHAT_DIR_MODE)
     info = os.lstat(chat_dir)
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise PermissionError(f"chat dir is not a real directory: {chat_dir}")
