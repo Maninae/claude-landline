@@ -22,8 +22,10 @@ conversation (``"owner"``).
   ONLY writer of lock state; no sink infers it from message text.
 - At start (and on every recovery: ``"recovered"``), any turn the log still
   shows open is closed with a ``turn_end`` carrying ``meta.reason =
-  "restart"``. ``stop`` ends the live turn, clears open receipts, and flushes
-  the sinks' ordered writers (bounded by ``WRITER_FLUSH_SECONDS``).
+  "restart"``. ``stop`` ends the live turn, clears open receipts, flushes
+  the sinks' writers (bounded) and saves what did not land to the outbox,
+  replayed at the next start (``output_lifecycle``, ``pending_writes``).
+- A stale ``unlock`` file is rejected with one notice to type it again.
 - Privacy: ``drain`` checks the chat dir and spool dirs before reading, and
   the poll thread re-checks every ``PRIVACY_RECHECK_SECONDS``. A real
   refusal (mode, owner, symlink) makes the transport inert; other errors are
@@ -47,11 +49,13 @@ from typing import Dict, List, Optional, Sequence, Set
 from landline.runtime.logging import log
 from landline.transport.base import (
     InboundItem,
+    NoticeLevel,
     MediaRef,
     TransportContext,
     TransportHooks,
 )
 from landline.transport.webchat import drain_scan, spool, spool_disposal, upkeep
+from landline.transport.webchat.output_lifecycle import OutputLifecycleMixin
 from landline.transport.webchat.privacy_lifecycle import (  # noqa: F401 (re-exported constants)
     INERT_OWNER_NOTICE,
     PRIVACY_RECHECK_SECONDS,
@@ -67,11 +71,10 @@ from landline.transport.webchat.sink import WebChatSink
 
 POLL_THREAD_JOIN_SECONDS = 2.0
 LOCK_CHECK_INTERVAL_SECONDS = 1.0
-# Bounded wait at stop for queued chat writes to land.
-WRITER_FLUSH_SECONDS = 3.0
+STALE_UNLOCK_NOTICE = "(That unlock request was too old and was ignored. Please type the passphrase again.)"
 
 
-class WebChatTransport(PrivacyLifecycleMixin):
+class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
     """The web chat as a Landline transport.
 
     Args:
@@ -111,6 +114,10 @@ class WebChatTransport(PrivacyLifecycleMixin):
         self._privacy_error_count = 0
         self._last_inert_notice_at: Optional[float] = None
         self._open_turns_repaired = False
+        self._owner_notice_thread: Optional[threading.Thread] = None
+        self._outbox_replayed = False
+        self._writer_stuck_notified = False
+        self._last_writer_stuck_notice_at: Optional[float] = None
         self._reject_throttle = drain_scan.RejectRetryThrottle()
 
     @property
@@ -133,7 +140,8 @@ class WebChatTransport(PrivacyLifecycleMixin):
         if status == upkeep.PRIVACY_OK:
             self._become_active()
         elif status == upkeep.PRIVACY_REFUSED:
-            self._go_inert(INERT_OWNER_NOTICE)
+            self._go_inert(INERT_OWNER_NOTICE, notify_in_thread=True)
+            self._purge_unlock_files()
         else:
             self._inert = True   # transient: the first poll tick retries
             log("webchat: chat dir not ready yet; retrying")
@@ -150,25 +158,12 @@ class WebChatTransport(PrivacyLifecycleMixin):
         self._stop_event.set()
 
     def stop(self) -> None:
-        """Join the poll thread, end a turn cut off by the stop, then let queued writes land (bounded).
-
-        Shutdown closes the core's senders before a running turn's end is
-        queued, so the transport ends it itself (reason "restart") and
-        clears receipts left at RECEIVED.
-        """
+        """Join the poll thread, then settle queued output (``OutputLifecycleMixin._stop_output``)."""
         self._stop_event.set()
         thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=POLL_THREAD_JOIN_SECONDS)
-        with self._sinks_lock:
-            sinks = list(self._sinks.values())
-        deadline = self._monotonic() + WRITER_FLUSH_SECONDS
-        for sink in sinks:
-            sink.end_at_stop(RESTART_TURN_END_REASON)
-        for sink in sinks:
-            if not sink.flush(max(0.0, deadline - self._monotonic())):
-                log("webchat: %d chat write(s) not landed at stop" % sink.writer.pending_count)
-            sink.writer.stop()
+        self._stop_output()
 
     # Poll thread (pause fast path + wake)
 
@@ -185,6 +180,7 @@ class WebChatTransport(PrivacyLifecycleMixin):
         now = self._monotonic()
         if not self._privacy_tick(now):
             return
+        self._writer_health_tick()
         if self._last_lock_check_at is None or now - self._last_lock_check_at >= LOCK_CHECK_INTERVAL_SECONDS:
             self._publish_lock_state()
         try:
@@ -239,8 +235,10 @@ class WebChatTransport(PrivacyLifecycleMixin):
                 log("webchat: cannot list spool: %s" % type(listing_error).__name__)
             return []
         self._listing_error_logged = False
-        found, pause_names = drain_scan.scan_spool_files(
+        found, pause_names, stale_unlocks = drain_scan.scan_spool_files(
             self.inbound_dir, names, self._is_in_flight, self._reject_throttle)
+        if stale_unlocks:
+            self.sink_for(OWNER_CONVERSATION_ID).send_notice(STALE_UNLOCK_NOTICE, NoticeLevel.WARNING)
         for name in pause_names:
             self._signal_pause_once(name)   # drain can beat the poll thread to a new file
         with self._lock:

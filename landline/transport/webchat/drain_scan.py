@@ -59,16 +59,18 @@ def scan_spool_files(
     names: Sequence[str],
     is_in_flight: Callable[[str], bool],
     throttle: RejectRetryThrottle,
-) -> Tuple[List[Tuple[str, InboundItem]], List[str]]:
+) -> Tuple[List[Tuple[str, InboundItem]], List[str], int]:
     """Read every name not in flight, oldest first.
 
     Returns:
-        ``(name, item)`` pairs for the valid files, and the names of pause files among them.
+        ``(name, item)`` pairs for the valid files, the names of pause files
+        among them, and how many ``unlock`` files were rejected as stale.
     """
     throttle.forget_missing(names)
     found: List[Tuple[str, InboundItem]] = []
     pause_names: List[str] = []
     rejected_count = 0
+    stale_unlocks = 0
     for name in names:
         if is_in_flight(name) or throttle.is_waiting(name):
             continue
@@ -79,6 +81,8 @@ def scan_spool_files(
             continue
         except Exception as rejection:
             reason = rejection.args[0] if isinstance(rejection, spool.SpoolRejected) else "unreadable"
+            if reason == spool.STALE_UNLOCK_REASON:
+                stale_unlocks += 1
             try:
                 spool_disposal.reject_spool_file(inbound_dir, name, reason)
                 throttle.record_success(name)
@@ -101,4 +105,4 @@ def scan_spool_files(
             kind_counts[item.kind.value] = kind_counts.get(item.kind.value, 0) + 1
         log("webchat: drained %d item(s): %s" % (len(found), ", ".join(
             "%s=%d" % (kind, count) for kind, count in sorted(kind_counts.items()))))
-    return found, pause_names
+    return found, pause_names, stale_unlocks

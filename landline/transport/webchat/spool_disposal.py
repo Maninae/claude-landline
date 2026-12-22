@@ -6,6 +6,8 @@
   no filename (it carries the client id) is ever kept: a rejected ``unlock``
   may hold a passphrase.
 - ``prune_rejected_dir`` keeps the newest ``MAX_REJECTED_FILES`` records.
+- ``purge_unlock_files`` deletes every ``unlock`` spool file (the transport
+  calls it while the dir is not private); it never follows a symlink.
 - Nothing here logs.
 
 Python 3.9, stdlib only.
@@ -14,10 +16,17 @@ Python 3.9, stdlib only.
 import json
 import os
 import secrets
+import stat
 import time
 from pathlib import Path
 
-from landline.transport.webchat.spool import MAX_REJECTED_FILES, REJECTED_DIRNAME
+from landline.transport.webchat.spool import (
+    KIND_UNLOCK,
+    MAX_REJECTED_FILES,
+    MAX_SPOOL_FILE_BYTES,
+    REJECTED_DIRNAME,
+    SPOOL_FILENAME_PATTERN,
+)
 
 REJECTION_RECORD_MODE = 0o600
 
@@ -96,3 +105,33 @@ def fsync_dir(inbound_dir: Path) -> None:
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+def purge_unlock_files(inbound_dir: Path) -> int:
+    """Delete every parseable ``unlock`` spool file in ``inbound_dir``; returns the count (never raises)."""
+    try:
+        if not stat.S_ISDIR(os.lstat(str(inbound_dir)).st_mode):
+            return 0     # a symlink (or anything else) is never followed
+        names = os.listdir(str(inbound_dir))
+    except OSError:
+        return 0
+    removed = 0
+    for name in names:
+        if not SPOOL_FILENAME_PATTERN.fullmatch(name):
+            continue
+        path = str(Path(inbound_dir) / name)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    continue
+                data = os.read(fd, MAX_SPOOL_FILE_BYTES + 1)
+            finally:
+                os.close(fd)
+            payload = json.loads(data.decode("utf-8"))
+            if isinstance(payload, dict) and payload.get("kind") == KIND_UNLOCK:
+                os.unlink(path)
+                removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed

@@ -47,6 +47,7 @@ from landline.runtime.logging import log
 from landline.transport.base import AckState, NoticeLevel, StatusKind, StatusLine
 from landline.transport.webchat import event_log
 from landline.transport.webchat.background_writer import OrderedEventWriter
+from landline.transport.webchat.pending_writes import QueuedEvent
 from landline.transport.webchat.bodies import encodable, split_body, status_line_to_meta  # noqa: F401
 from landline.transport.webchat.capabilities import (
     EVENT_ORIGIN,
@@ -120,7 +121,11 @@ class WebChatSink:
 
     def _queue(self, event_type: str, **fields: Any) -> None:
         """Queue one append on the ordered writer (never blocks, never raises)."""
-        self.writer.submit(lambda: self._append_or_warn(event_type, **fields))
+        self.queue_event(event_type, fields)
+
+    def queue_event(self, event_type: str, fields: Dict[str, Any]) -> None:
+        """Queue one event as a saveable ``QueuedEvent`` (also the outbox replay entry point)."""
+        self.writer.submit(QueuedEvent(self._append_or_warn, event_type, dict(fields)))
 
     def _append_or_warn(self, event_type: str, **fields: Any) -> None:
         """Append; if the log refuses the event itself, append a warning notice instead."""

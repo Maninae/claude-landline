@@ -304,12 +304,13 @@ class TelegramTransport:
         lowest outstanding (handed out, not yet committed) update, so an
         earlier item can never be skipped (``cursor.settle_and_persist``).
         """
-        self._triage_failures.pop(update_id, None)
         target, persisted = settle_and_persist(
             self._cursor, self._context.state, update_id,
             self._context.persist_state, SETTLED_AHEAD_STATE_KEY,
         )
-        if target is not None and self._poller is not None:
+        if persisted:
+            self._triage_failures.pop(update_id, None)
+        if target is not None and self._poller is not None:   # only after a successful persist
             self._poller.advance_processed_cursor(target)
         return persisted
 

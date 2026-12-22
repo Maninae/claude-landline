@@ -17,13 +17,20 @@ never waits on ``events.lock`` and never sees a write error: queueing is the
 - The queue is unbounded on purpose (dropping is the bug); one log line when
   it passes ``PENDING_HIGH_WATER``.
 - ``flush`` waits (bounded) until every queued job has finished.
+- ``head_failing_seconds`` says how long the job at the head has been
+  failing (the transport tells the owner when the log stays unwritable).
+- ``stop`` waits for the thread to exit; a job that had not landed stays
+  queued, and ``pending_jobs`` hands the un-landed jobs back (in order) so
+  the transport can persist them. ``submit`` after ``stop`` is refused
+  (logged once).
 
 Python 3.9, stdlib only.
 """
 
 import collections
 import threading
-from typing import Callable, Deque, Optional
+import time
+from typing import Callable, Deque, List, Optional
 
 from landline.runtime.logging import log
 
@@ -32,6 +39,8 @@ RETRY_BACKOFF_SECONDS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0)
 MAX_NON_TRANSIENT_ATTEMPTS = 3
 # Unbounded on purpose (dropping is the bug); log once past this depth.
 PENDING_HIGH_WATER = 10000
+# Longest ``stop`` waits for the thread to finish the attempt in hand.
+STOP_JOIN_SECONDS = 3.0
 
 Job = Callable[[], None]
 
@@ -44,8 +53,12 @@ class OrderedEventWriter:
         is_transient: ``(exception) -> bool``; True means retry without limit.
     """
 
-    def __init__(self, name: str, is_transient: Callable[[BaseException], bool]) -> None:
+    def __init__(self, name: str, is_transient: Callable[[BaseException], bool],
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self._name = name
+        self._clock = clock
+        self._head_failing_since: Optional[float] = None
+        self._refused_after_stop_logged = False
         self._is_transient = is_transient
         self._jobs: Deque[Job] = collections.deque()
         self._condition = threading.Condition()
@@ -58,6 +71,11 @@ class OrderedEventWriter:
         """Queue ``job``; never blocks on the log, never raises."""
         try:
             with self._condition:
+                if self._stop_event.is_set():
+                    if not self._refused_after_stop_logged:
+                        self._refused_after_stop_logged = True
+                        log("%s: chat write refused after stop" % self._name)
+                    return
                 self._jobs.append(job)
                 self._unfinished += 1
                 if self._unfinished > PENDING_HIGH_WATER and not self._high_water_logged:
@@ -74,6 +92,17 @@ class OrderedEventWriter:
         with self._condition:
             return self._unfinished
 
+    def head_failing_seconds(self) -> float:
+        """How long the job at the head has been failing (0.0 when it is not)."""
+        with self._condition:
+            since = self._head_failing_since
+        return 0.0 if since is None else max(0.0, self._clock() - since)
+
+    def pending_jobs(self) -> List[Job]:
+        """The jobs that have not landed, in order (call after ``stop``)."""
+        with self._condition:
+            return list(self._jobs)
+
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait until every queued job has finished; True when idle within ``timeout``."""
         with self._condition:
@@ -84,10 +113,13 @@ class OrderedEventWriter:
         return self.flush(timeout)
 
     def stop(self) -> None:
-        """Stop retrying: the thread exits after the job in hand (queued jobs are abandoned)."""
+        """Stop retrying; wait (bounded) for the attempt in hand. Un-landed jobs stay queued."""
         self._stop_event.set()
         with self._condition:
             self._condition.notify_all()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(STOP_JOIN_SECONDS)
 
     def _ensure_thread(self) -> None:
         with self._condition:
@@ -105,7 +137,8 @@ class OrderedEventWriter:
                 if self._stop_event.is_set():
                     return
                 job = self._jobs[0]
-            self._run_until_settled(job)
+            if not self._run_until_settled(job):
+                return   # stopped before it landed: it stays queued for ``pending_jobs``
             with self._condition:
                 self._jobs.popleft()
                 self._unfinished -= 1
@@ -113,8 +146,8 @@ class OrderedEventWriter:
                     self._high_water_logged = False
                 self._condition.notify_all()
 
-    def _run_until_settled(self, job: Job) -> None:
-        """Run ``job`` until it succeeds, is given up on, or the writer stops."""
+    def _run_until_settled(self, job: Job) -> bool:
+        """Run ``job`` until it succeeds or is given up on (True), or the writer stops (False)."""
         failures = 0
         while True:
             try:
@@ -122,9 +155,12 @@ class OrderedEventWriter:
                 if failures:
                     log("%s: chat write succeeded after %d retr%s"
                         % (self._name, failures, "y" if failures == 1 else "ies"))
-                return
+                self._set_head_failing_since(None)
+                return True
             except Exception as job_error:
                 failures += 1
+                if failures == 1:
+                    self._set_head_failing_since(self._clock())
                 transient = self._is_transient(job_error)
                 if failures == 1:
                     log("%s: chat write failed (%s); retrying in order"
@@ -132,7 +168,12 @@ class OrderedEventWriter:
                 if not transient and failures >= MAX_NON_TRANSIENT_ATTEMPTS:
                     log("%s: dropped one chat write after %d failures (%s)"
                         % (self._name, failures, type(job_error).__name__))
-                    return
+                    self._set_head_failing_since(None)
+                    return True
             delay = RETRY_BACKOFF_SECONDS[min(failures, len(RETRY_BACKOFF_SECONDS)) - 1]
             if self._stop_event.wait(delay):
-                return
+                return False
+
+    def _set_head_failing_since(self, since: Optional[float]) -> None:
+        with self._condition:
+            self._head_failing_since = since

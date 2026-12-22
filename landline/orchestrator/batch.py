@@ -150,6 +150,9 @@ def handle_pause_items(daemon, pause_items: List[InboundItem], dispatch_pending:
             set and the commit waits until after dispatch.
 
     - At most one LOCKED_HELP or "(Nothing to pause.)" per batch.
+    - An idle /pause replies and clears the flag even when its commit fails
+      (the error is re-raised after; the item is finished, so its retry only
+      commits), so a stranded flag can never interrupt the next turn.
     """
     notified = False
     for item in pause_items:
@@ -159,23 +162,30 @@ def handle_pause_items(daemon, pause_items: List[InboundItem], dispatch_pending:
             daemon._batch_pause_was_deferred = True
             if daemon._batch_pause_notify_sink is None:
                 daemon._batch_pause_notify_sink = daemon._sink_for_item(item)
-        else:
-            daemon._commit_item(item)
-
-        if dispatch_pending or notified:
             continue
+        commit_error = None
+        try:
+            daemon._commit_item(item)
+        except Exception as error:
+            commit_error = error   # still reply and clear the flag; the retry only commits
+        if not notified:
+            notified = reply_to_idle_pause(daemon, daemon._sink_for_item(item))
+        if commit_error is not None:
+            raise commit_error
 
-        sink = daemon._sink_for_item(item)
-        daemon._lock_manager.check_expiry()
-        if daemon._lock_manager.is_locked:
-            sink.send_text(LOCKED_HELP)
-            daemon._pause_requested.clear()
-            notified = True
-        elif daemon._pause_requested.is_set():
-            daemon._pause_requested.clear()
-            sink.send_text(NOTHING_TO_PAUSE_REPLY)
-            notified = True
-        # else: the flag was already consumed (e.g. by _finalize_response).
+
+def reply_to_idle_pause(daemon, sink: Sink) -> bool:
+    """Clear the /pause flag and say why nothing paused; True when a reply was sent."""
+    daemon._lock_manager.check_expiry()
+    if daemon._lock_manager.is_locked:
+        daemon._pause_requested.clear()
+        sink.send_text(LOCKED_HELP)
+        return True
+    if daemon._pause_requested.is_set():
+        daemon._pause_requested.clear()
+        sink.send_text(NOTHING_TO_PAUSE_REPLY)
+        return True
+    return False   # the flag was already consumed (e.g. by _finalize_response)
 
 
 def process_commands(daemon, command_items: List[InboundItem]) -> None:

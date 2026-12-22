@@ -50,6 +50,7 @@ MIN_RECEIVED_AT_EPOCH = 946684800.0
 MAX_RECEIVED_AT_FUTURE_SECONDS = 86400.0
 # An unlock is only honoured close to when it was typed (either side of now).
 MAX_UNLOCK_AGE_SECONDS = 300.0
+STALE_UNLOCK_REASON = "stale_unlock"
 
 KIND_TEXT = "text"
 KIND_PAUSE = "pause"
@@ -257,7 +258,7 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
     ):
         raise SpoolRejected("bad_received_at")
     if kind == KIND_UNLOCK and abs(time.time() - received_at) > MAX_UNLOCK_AGE_SECONDS:
-        raise SpoolRejected("stale_unlock")
+        raise SpoolRejected(STALE_UNLOCK_REASON)
     user_msg_seq = payload.get("user_msg_seq")
     if user_msg_seq is not None and (isinstance(user_msg_seq, bool) or not isinstance(user_msg_seq, int)):
         raise SpoolRejected("bad_user_msg_seq")

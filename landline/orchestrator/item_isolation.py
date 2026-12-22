@@ -29,7 +29,7 @@
 import time
 from typing import List, Optional, Tuple
 
-from landline.orchestrator.finished_items import item_key  # noqa: F401 (re-exported)
+from landline.orchestrator.finished_items import ALERT_QUARANTINED, item_key  # noqa: F401 (re-exported)
 from landline.runtime.notifications import send_health_alert
 from landline.runtime.logging import log
 from landline.transport.base import AckState, InboundItem
@@ -41,6 +41,10 @@ MAX_BACKOFF_SLEEP_PER_BATCH_SECONDS = 1.25
 QUARANTINE_ALERT_TEXT = (
     "A message was skipped after repeated failures, but it could not be marked done "
     "(its commit keeps failing). It will not be processed again; check the daemon log."
+)
+STUCK_COMMIT_ALERT_TEXT = (
+    "A handled message cannot be marked done (its commit keeps failing). It is retried; "
+    "if the daemon restarts first it will run again. Check the daemon log."
 )
 DEAD_LETTER_NOTICE = (
     "(This message could not be processed after %d attempts and was skipped. "
@@ -130,11 +134,15 @@ def commit_finished(daemon, item: InboundItem, quarantine: bool = False) -> bool
         return True
     except Exception as commit_error:
         daemon._finished_items.record_commit_failure(item, commit_error, quarantine=quarantine)
-        if daemon._finished_items.take_quarantine_alert():
+        alert = daemon._finished_items.take_alert()
+        if alert is not None:
+            quarantined = alert == ALERT_QUARANTINED
             try:
-                send_health_alert(subject="landline-quarantine", body=QUARANTINE_ALERT_TEXT)
+                send_health_alert(
+                    subject="landline-quarantine" if quarantined else "landline-stuck-commit",
+                    body=QUARANTINE_ALERT_TEXT if quarantined else STUCK_COMMIT_ALERT_TEXT)
             except Exception as alert_error:
-                log("Quarantine alert failed: %s" % type(alert_error).__name__)
+                log("Commit alert failed: %s" % type(alert_error).__name__)
         return False
 
 

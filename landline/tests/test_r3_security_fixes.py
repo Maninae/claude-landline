@@ -290,12 +290,13 @@ class TestNits:
         assert [item.item_id for item in items] == ["1000"]
 
     def test_r3_n22_far_ahead_or_unseen_seed_never_jumps_the_cursor(self):
-        state = {"last_update_id": 999, SETTLED_AHEAD_STATE_KEY: [1099, 999999]}
+        # (r4 S13 replaced the distance bound with a spread bound: this seed is tight.)
+        state = {"last_update_id": 999, SETTLED_AHEAD_STATE_KEY: [1099, 1500]}
         transport, _ = _make_transport(state=state)
         (item,) = transport.items_from_updates([make_telegram_update(1000, "a")])
         transport.commit_item(item)
         assert state["last_update_id"] == 1000      # 1001..1098 may still be in the poller queue
-        assert state[SETTLED_AHEAD_STATE_KEY] == [1099]
+        assert state[SETTLED_AHEAD_STATE_KEY] == [1099, 1500]
 
     def test_r3_n23_persistent_privacy_errors_go_inert_and_notify(self, tmp_path):
         import errno

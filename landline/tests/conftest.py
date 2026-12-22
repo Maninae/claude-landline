@@ -447,8 +447,9 @@ def track_webchat_writers(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_quarantine_imessage(monkeypatch):
-    """The quarantine health alert is a real iMessage; tests record it instead."""
+    """Core and web chat health alerts are real iMessages; tests record them instead."""
     sent = []
-    monkeypatch.setattr("landline.orchestrator.item_isolation.send_health_alert",
-                        lambda subject, body: sent.append((subject, body)) or True)
+    record = lambda subject, body: sent.append((subject, body)) or True  # noqa: E731
+    monkeypatch.setattr("landline.orchestrator.item_isolation.send_health_alert", record)
+    monkeypatch.setattr("landline.transport.webchat.output_lifecycle.send_health_alert", record)
     yield sent

@@ -332,7 +332,11 @@ sleep per batch; a dead-lettered item's receipt is cleared. A passphrase
 guess counts once per item id. A successful unlock commits BEFORE its
 reply. A poison item can never block other items or the other
 transport. `Transport.commit_item` raises when it is not durable
-(Telegram: `save_state` returned False). Launching
+(Telegram: `save_state` returned False); Telegram commits are
+transactional (a failed persist changes nothing in memory, the poller is
+told only after a persist). An idle `/pause` replies and clears its flag
+even if its commit fails. A finished item whose commit fails 5 times
+raises one health alert per streak. Launching
 commands (`/doctor`, custom commands) commit BEFORE they run; every
 command decision re-applies unlock expiry first, and `/status` /
 `/context` are refused while locked. See
@@ -401,7 +405,8 @@ Rules:
   (never fatal) while its chat dir is not private, recovers on its own,
   and never writes the log from the caller: every sink write is queued
   on one ordered background writer that retries until it lands
-  (at-least-once, never reordered). Rules:
+  (at-least-once, never reordered; saved to an outbox at stop and
+  replayed at start; a hard kill is the one remaining loss). Rules:
   `landline/transport/webchat/CLAUDE.md`.
 - Lock state reaches a transport only through `TransportContext.lock_state`
   (read-only, any thread). No sink infers lock state from text: model

@@ -491,6 +491,7 @@ class TestR2S7Privacy:
         event_log.append_event(chat_dir, "turn_start", "webchat", turn_id="abcabcabcabc")
         os.chmod(str(chat_dir), 0o755)
         transport, hooks, now = self.make(chat_dir)
+        transport._owner_notice_thread.join(5)   # r4 n33: the start-path notice is sent off the main loop
         assert transport.is_inert and len(hooks.owner_notices) == 1
         os.chmod(str(chat_dir), 0o700)
         now[0] += 2.5

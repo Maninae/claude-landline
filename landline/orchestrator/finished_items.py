@@ -12,8 +12,10 @@ hold for the rest of the process:
   (``COMMIT_RETRY_BACKOFF_SECONDS``) that the main loop runs between batches
   (``item_isolation.retry_due_commits``): nothing ever sleeps on the main loop.
 - A dead-lettered item whose commit fails is quarantined: kept here, retried
-  the same way, never redispatched; the first one per streak raises one
-  health alert (``take_quarantine_alert``).
+  the same way, never redispatched. Any item whose commit has failed
+  ``STUCK_COMMIT_ALERT_FAILURES`` times counts as stuck too (it would run
+  again after a restart). The first quarantined or stuck item of a streak
+  raises one health alert (``take_alert``); the streak ends when none is left.
 - Logs carry transport name, item id and exception class only.
 
 Main loop only (no lock). Python 3.9, stdlib only.
@@ -21,13 +23,17 @@ Main loop only (no lock). Python 3.9, stdlib only.
 
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from landline.runtime.logging import log
 from landline.transport.base import InboundItem
 
 # Wait after the 1st, 2nd, ... failed commit of a finished item; the last repeats.
 COMMIT_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 5.0, 15.0, 60.0)
+# A finished item whose commit failed this many times raises the stuck alert.
+STUCK_COMMIT_ALERT_FAILURES = 5
+ALERT_QUARANTINED = "quarantined"
+ALERT_STUCK = "stuck"
 
 ItemKey = Tuple[str, str]
 
@@ -44,6 +50,7 @@ class FinishedEntry:
     failed_commits: int = 0
     retry_at: float = 0.0
     quarantined: bool = False
+    alerted: bool = False
 
 
 class FinishedItems:
@@ -52,7 +59,7 @@ class FinishedItems:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._entries: Dict[ItemKey, FinishedEntry] = {}
-        self._quarantine_alert_pending = False
+        self._pending_alert: Optional[str] = None
 
     def mark(self, items: Iterable[InboundItem]) -> None:
         for item in items:
@@ -83,9 +90,19 @@ class FinishedItems:
         if quarantine and not entry.quarantined:
             entry.quarantined = True
             log("Item %s:%s quarantined: dead-lettered but its commit failed" % key)
-            if not any(other.quarantined for other_key, other in self._entries.items()
-                       if other_key != key):
-                self._quarantine_alert_pending = True
+            self._raise_alert_once(key, entry, ALERT_QUARANTINED)
+        elif entry.failed_commits == STUCK_COMMIT_ALERT_FAILURES:
+            log("Item %s:%s: commit failed %d times; it would run again after a restart" % (
+                key[0], key[1], entry.failed_commits))
+            self._raise_alert_once(key, entry, ALERT_STUCK)
+
+    def _raise_alert_once(self, key: ItemKey, entry: FinishedEntry, kind: str) -> None:
+        """One alert per streak: only when no other entry has alerted yet."""
+        already = any(other.alerted for other_key, other in self._entries.items() if other_key != key)
+        if not entry.alerted:
+            entry.alerted = True
+            if not already:
+                self._pending_alert = kind
 
     def due(self) -> List[InboundItem]:
         """Items whose commit retry is due now (oldest first)."""
@@ -93,10 +110,9 @@ class FinishedItems:
         return [entry.item for entry in self._entries.values()
                 if entry.failed_commits and entry.retry_at <= now]
 
-    def take_quarantine_alert(self) -> bool:
-        """True once per quarantine streak (the caller sends one health alert)."""
-        pending = self._quarantine_alert_pending
-        self._quarantine_alert_pending = False
+    def take_alert(self) -> Optional[str]:
+        """``ALERT_QUARANTINED`` / ``ALERT_STUCK`` once per streak (the caller alerts), else None."""
+        pending, self._pending_alert = self._pending_alert, None
         return pending
 
     def __len__(self) -> int:
