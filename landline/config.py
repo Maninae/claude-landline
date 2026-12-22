@@ -157,6 +157,45 @@ def _v_transport_names(v: Any) -> list:
 DEFAULT_TRANSPORTS = ["telegram"]
 DEFAULT_PRIMARY_TRANSPORT = "telegram"
 
+# Web chat transport: spool poll cadence bounds (milliseconds).
+WEBCHAT_DEFAULT_POLL_MS = 150
+WEBCHAT_MIN_POLL_MS = 50
+WEBCHAT_MAX_POLL_MS = 2000
+_WEBCHAT_SUBKEYS = frozenset({"state_dir", "poll_ms"})
+
+
+def _v_webchat(v: Any) -> dict:
+    """Validate ``webchat``: ``{"state_dir": "/abs/dir", "poll_ms": 150}``.
+
+    - Both subkeys optional; unknown subkeys fail.
+    - ``state_dir`` is ``~``-expanded and must then be absolute.
+    - ``poll_ms`` is an int (never a bool) in ``[WEBCHAT_MIN_POLL_MS, WEBCHAT_MAX_POLL_MS]``.
+    """
+    if not isinstance(v, dict):
+        raise ValueError("expected object with state_dir / poll_ms")
+    unknown = sorted(set(v) - _WEBCHAT_SUBKEYS)
+    if unknown:
+        raise ValueError("unknown webchat subkey(s): %s" % ", ".join(unknown))
+    coerced = {}
+    if "state_dir" in v:
+        state_dir = v["state_dir"]
+        if not isinstance(state_dir, str) or not state_dir:
+            raise ValueError("state_dir must be a non-empty path string")
+        expanded = os.path.expanduser(state_dir)
+        if not os.path.isabs(expanded):
+            raise ValueError("state_dir must be an absolute path")
+        coerced["state_dir"] = expanded
+    if "poll_ms" in v:
+        poll_ms = v["poll_ms"]
+        if isinstance(poll_ms, bool) or not isinstance(poll_ms, int):
+            raise ValueError("poll_ms must be an integer")
+        if not WEBCHAT_MIN_POLL_MS <= poll_ms <= WEBCHAT_MAX_POLL_MS:
+            raise ValueError("poll_ms must be between %d and %d" % (
+                WEBCHAT_MIN_POLL_MS, WEBCHAT_MAX_POLL_MS,
+            ))
+        coerced["poll_ms"] = poll_ms
+    return coerced
+
 
 # Fixed allowlist of JSON keys → validator. Unknown key raises SystemExit at
 # import (fail-fast; never run half-configured).
@@ -188,6 +227,8 @@ _ALLOWED_KEYS = {
     # output (overflow, internal error, restart continuation).
     "transports": _v_transport_names,
     "primary_transport": _v_transport_name,
+    # Web chat transport settings (used only when "webchat" is in transports).
+    "webchat": _v_webchat,
 }
 
 
@@ -354,6 +395,12 @@ REJECTION_TEXT = "This bot is private."
 # transport's owner conversation receives daemon-initiated output.
 TRANSPORTS = list(_cfg("transports", DEFAULT_TRANSPORTS))
 PRIMARY_TRANSPORT = _cfg("primary_transport", DEFAULT_PRIMARY_TRANSPORT)
+
+# Web chat: the private chat dir shared with the web app (event log + inbound
+# spool) and the spool poll cadence.
+_WEBCHAT_OVERRIDES = _cfg("webchat", {})
+WEBCHAT_STATE_DIR = Path(_WEBCHAT_OVERRIDES.get("state_dir") or (WORKSPACE / "state" / "chat"))
+WEBCHAT_POLL_MS = _WEBCHAT_OVERRIDES.get("poll_ms", WEBCHAT_DEFAULT_POLL_MS)
 
 # Optional archive-extractor executable. Feature is OFF unless the deployer
 # points this at a real binary in landline.json (e.g. a mineru-side
@@ -603,6 +650,8 @@ LOCKED = "locked"
 UNLOCKED = "unlocked"
 
 LOCKED_HELP = "\U0001f512 Session is locked. Enter the passphrase to unlock."
+# Reply to a correct passphrase (transports match it to flag lock state).
+UNLOCKED_REPLY = "Unlocked. Send a message to begin."
 
 # ---------------------------------------------------------------------------
 # Claude failure tracker (failure_tracker imports these)

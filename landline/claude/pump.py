@@ -40,6 +40,7 @@ docs/ARCHITECTURE.md § StreamPump.
 """
 
 import json
+import secrets
 import threading
 import time
 import weakref
@@ -105,7 +106,7 @@ class _Block:
     """Pump-thread-only state for one open turn block (init..result)."""
 
     __slots__ = ("handle", "sender", "text_sent_per_msg", "seen_tool_ids",
-                 "routed_any_text")
+                 "routed_any_text", "turn_id", "turn_ended")
 
     def __init__(self, handle: Optional[TurnHandle],
                  sender: Optional[Any]) -> None:
@@ -114,6 +115,10 @@ class _Block:
         self.text_sent_per_msg: Dict[str, str] = {}
         self.seen_tool_ids: Set[str] = set()
         self.routed_any_text = False
+        # Set once the turn-start marker is queued; the end marker is queued
+        # exactly once (``turn_ended``) on whichever path closes the block.
+        self.turn_id: Optional[str] = None
+        self.turn_ended = False
 
 
 class StreamPump:
@@ -230,14 +235,26 @@ class StreamPump:
             # complete a pending handle (so dispatcher never hangs).
             if block is not None and block.handle is None:
                 self._flush_block_sender(block)
-            self._complete_pending(self._read_error)
+                self._end_turn(block)
+            self._complete_pending(self._read_error, open_block=block)
+            if block is not None:
+                # A handle block whose handle is no longer pending (orphaned
+                # by an overlapping dispatch) still owes its end marker.
+                self._end_turn(block)
             # Break the _pumps[proc] → pump → pump.proc → proc ref cycle
             # (WeakKeyDictionary entry would otherwise never collect →
             # one leaked Popen+pump per respawn for the daemon's life).
             # Pump is spent once _run exits; nothing reads self.proc after.
             self.proc = None
 
-    def _complete_pending(self, error: Optional[str]) -> None:
+    def _complete_pending(self, error: Optional[str],
+                          open_block: Optional[_Block] = None) -> None:
+        """Complete the pending handle (EOF / read error / pump not running).
+
+        ``open_block`` is the pump thread's open block, if any: when it belongs
+        to the pending handle its turn-end marker is queued after the flush
+        and before ``done.set()`` (sole-producer rule).
+        """
         with self._lock:
             handle = self._pending
             sender = self._pending_sender
@@ -254,6 +271,8 @@ class StreamPump:
                     sender.flush()
                 except Exception as flush_error:
                     log(f"StreamPump: flush failed: {flush_error}")
+            if open_block is not None and open_block.handle is handle:
+                self._end_turn(open_block)
             handle.done.set()
 
     def _touch(self) -> None:
@@ -336,9 +355,14 @@ class StreamPump:
                     "still open — re-anchoring on the new block")
             if block.handle is None:
                 self._flush_block_sender(block)
+                self._end_turn(block)
                 block = self._attribute_block()
             else:
-                block = _Block(block.handle, block.sender)
+                # Same dispatched turn continues: carry its turn markers over.
+                carried = _Block(block.handle, block.sender)
+                carried.turn_id = block.turn_id
+                carried.turn_ended = block.turn_ended
+                block = carried
         else:
             block = self._attribute_block()
 
@@ -360,8 +384,38 @@ class StreamPump:
             sender = self._pending_sender
             idle_route = self._idle_route
         if handle is not None:
-            return _Block(handle, sender)
-        return _Block(None, self._idle_sender(idle_route))
+            block = _Block(handle, sender)
+        else:
+            block = _Block(None, self._idle_sender(idle_route))
+        self._start_turn(block)
+        return block
+
+    @staticmethod
+    def _start_turn(block: _Block) -> None:
+        """Queue the turn-start marker for a freshly opened block (pump thread).
+
+        No sender means nothing is routed, so no marker pair is owed.
+        """
+        if block.sender is None:
+            return
+        block.turn_id = secrets.token_hex(6)
+        try:
+            block.sender.turn_boundary(block.turn_id, True)
+        except Exception as boundary_error:
+            log("StreamPump: turn start marker failed: %s"
+                % type(boundary_error).__name__)
+
+    @staticmethod
+    def _end_turn(block: _Block) -> None:
+        """Queue the block's turn-end marker once, after its final flush."""
+        if block.turn_id is None or block.turn_ended or block.sender is None:
+            return
+        block.turn_ended = True
+        try:
+            block.sender.turn_boundary(block.turn_id, False)
+        except Exception as boundary_error:
+            log("StreamPump: turn end marker failed: %s"
+                % type(boundary_error).__name__)
 
     def _idle_sender(self, idle_route: Optional[Any]) -> Optional[Any]:
         if idle_route is None:
@@ -458,6 +512,9 @@ class StreamPump:
                     "(CC background-task notification) — keeping the handle "
                     "pending (duration_ms=%s)" % event.get("duration_ms")
                 )
+                # The pseudo-block is over (nothing was routed); the real
+                # answer opens a new block with its own start marker.
+                self._end_turn(block)
                 return None
             handle.final_result = event.get("result", "") or ""
             sid = event.get("session_id")
@@ -486,6 +543,7 @@ class StreamPump:
             except Exception as tail_error:
                 log(f"StreamPump: final-tail append failed: {tail_error}")
             self._flush_block_sender(block)
+            self._end_turn(block)
             with self._lock:
                 if self._pending is handle:
                     self._pending = None
@@ -499,6 +557,7 @@ class StreamPump:
         if final_text and not block.routed_any_text and block.sender is not None:
             block.sender.text(final_text)
         self._flush_block_sender(block)
+        self._end_turn(block)
         # Attribute background token cost to a separate bucket in the daily
         # aggregate so "my messages" cost is distinguishable from background.
         # Lazy import + fully swallowed — fire-and-forget from the pump.

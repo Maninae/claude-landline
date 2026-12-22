@@ -25,8 +25,9 @@ _ENTRY_TEXT = "text"
 _ENTRY_STATUS = "status"
 _ENTRY_FLUSH = "flush"   # message boundary (new assistant turn)
 _ENTRY_STOP = "stop"     # shutdown signal
+_ENTRY_BOUNDARY = "boundary"  # turn start/end: flush, then sink.turn_boundary
 
-_StreamEntry = Tuple[str, Optional[Union[str, StatusLine]]]
+_StreamEntry = Tuple[str, Optional[Union[str, StatusLine, Tuple[str, bool]]]]
 
 # Worker idle-poll cadence — cap on queue-get timeout when no deadlines pend.
 _IDLE_POLL_SECONDS = 0.5
@@ -60,6 +61,10 @@ class StreamSender:
       bucket first, which guarantees ordering on the wire.
     - FLUSH marks an assistant-turn boundary (flush both buckets; restart
       coalescing). STOP drains everything and exits.
+    - BOUNDARY (``turn_boundary``) flushes status then text, then calls
+      ``sink.turn_boundary(turn_id, started)``, so a turn's end always lands
+      after its last bubble. Boundary failures are logged by class name only
+      and never count as emit failures.
     """
 
     # Consecutive emit failures (text+status combined) before a one-time
@@ -196,6 +201,13 @@ class StreamSender:
                 return
             self.q.put((_ENTRY_FLUSH, None))
 
+    def turn_boundary(self, turn_id: str, started: bool) -> None:
+        """Queue an ordered turn start/end marker (dropped on a closed sender)."""
+        with self._close_lock:
+            if self._closed:
+                return
+            self.q.put((_ENTRY_BOUNDARY, (turn_id, bool(started))))
+
     def close(self, timeout: float = _SHUTDOWN_DRAIN_TIMEOUT) -> None:
         """Drain remaining entries and stop the worker (shutdown-only).
 
@@ -255,6 +267,14 @@ class StreamSender:
         except Exception as e:
             log(f"StreamSender status send error: {e}")
             self._record_emit_failure(e)
+
+    def _emit_boundary(self, boundary: Tuple[str, bool]) -> None:
+        """Hand one turn marker to the sink; never raises, never counts as an emit."""
+        turn_id, started = boundary
+        try:
+            self.sink.turn_boundary(turn_id, started)
+        except Exception as boundary_error:
+            log("StreamSender turn_boundary error: %s" % type(boundary_error).__name__)
 
     def _record_emit_success(self) -> None:
         """Reset the consecutive-failure counter on any successful send."""
@@ -328,6 +348,10 @@ class StreamSender:
                 elif entry_type == _ENTRY_FLUSH:
                     self._flush_status(state)
                     self._flush_text(state)
+                elif entry_type == _ENTRY_BOUNDARY:
+                    self._flush_status(state)
+                    self._flush_text(state)
+                    self._emit_boundary(content)
                 elif entry_type == _ENTRY_STOP:
                     try:
                         self._flush_status(state)
@@ -401,6 +425,10 @@ class StreamSender:
                 elif entry_type == _ENTRY_FLUSH:
                     self._flush_status(state)
                     self._flush_text(state)
+                elif entry_type == _ENTRY_BOUNDARY:
+                    self._flush_status(state)
+                    self._flush_text(state)
+                    self._emit_boundary(content)
                 elif entry_type == _ENTRY_STOP:
                     # Expected: close() enqueues one STOP before join; the
                     # worker may have exited without consuming it. Producers

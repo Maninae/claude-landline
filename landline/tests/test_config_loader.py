@@ -261,7 +261,12 @@ class TestTransportsValidation:
 
     def test_known_names_come_from_the_registry(self):
         from landline.transport.registry import KNOWN_TRANSPORT_NAMES
-        assert KNOWN_TRANSPORT_NAMES == ("telegram",)
+        assert KNOWN_TRANSPORT_NAMES == ("telegram", "webchat")
+
+    def test_webchat_can_run_beside_telegram(self, tmp_path):
+        assert self._load(tmp_path, {
+            "transports": ["telegram", "webchat"], "primary_transport": "telegram",
+        })["transports"] == ["telegram", "webchat"]
 
     def test_defaults(self):
         from landline import config
@@ -588,3 +593,56 @@ class TestCustomCommandsValidation:
     def test_non_string_path_raises_system_exit(self, tmp_path, bad_path):
         with pytest.raises(SystemExit):
             self._load(tmp_path, {"/deploy": bad_path})
+
+
+class TestWebchatValidation:
+    """``webchat`` configures the web chat transport; every malformed shape fails loud."""
+
+    def _load(self, tmp_path, value):
+        (tmp_path / "landline.json").write_text(json.dumps({"webchat": value}))
+        from landline.config import _load_overrides
+        return _load_overrides(tmp_path)
+
+    def test_good_values_accepted(self, tmp_path):
+        assert self._load(tmp_path, {"state_dir": "/srv/chat", "poll_ms": 200})["webchat"] == {
+            "state_dir": "/srv/chat", "poll_ms": 200,
+        }
+
+    def test_empty_object_accepted_and_tilde_expanded(self, tmp_path):
+        assert self._load(tmp_path, {})["webchat"] == {}
+        home = os.path.expanduser("~")
+        assert self._load(tmp_path, {"state_dir": "~/chat"})["webchat"]["state_dir"] == home + "/chat"
+
+    @pytest.mark.parametrize("value", [
+        "/srv/chat",
+        None,
+        {"state_dir": "relative/chat"},
+        {"state_dir": ""},
+        {"state_dir": 3},
+        {"poll_ms": "150"},
+        {"poll_ms": True},
+        {"poll_ms": 1.5},
+        {"poll_ms": 49},
+        {"poll_ms": 2001},
+        {"poll": 150},
+    ])
+    def test_bad_values_raise_system_exit(self, tmp_path, value):
+        with pytest.raises(SystemExit):
+            self._load(tmp_path, value)
+
+    def test_defaults_and_overrides_reach_constants(self, tmp_path):
+        probe = (
+            "from landline import config; import json, sys; "
+            "sys.stdout.write(json.dumps({'dir': str(config.WEBCHAT_STATE_DIR), "
+            "'poll': config.WEBCHAT_POLL_MS, 'ws': str(config.WORKSPACE)}))"
+        )
+        defaults = json.loads(_run_config_probe(tmp_path, probe))
+        assert defaults["dir"] == defaults["ws"] + "/state/chat"
+        assert defaults["poll"] == 150
+        (tmp_path / "landline.json").write_text(json.dumps({
+            "transports": ["telegram", "webchat"],
+            "webchat": {"state_dir": "/srv/landline-chat", "poll_ms": 400},
+        }))
+        overridden = json.loads(_run_config_probe(tmp_path, probe))
+        assert overridden["dir"] == "/srv/landline-chat"
+        assert overridden["poll"] == 400

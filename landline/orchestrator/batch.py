@@ -14,7 +14,7 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import List, Optional
 
-from landline.config import INJECT_QUEUE_DIR, LOCKED_HELP, TIMEZONE, USER_NAME
+from landline.config import INJECT_QUEUE_DIR, LOCKED_HELP, TIMEZONE, UNLOCKED_REPLY, USER_NAME
 from landline.media.document import process_document_batch
 from landline.media.photo import process_photo_batch
 from landline.media.video import process_video_batch
@@ -25,7 +25,6 @@ from landline.runtime.logging import log
 from landline.runtime.state import log_conversation
 from landline.transport.base import AckState, InboundItem, Sink
 
-UNLOCKED_REPLY = "Unlocked. Send a message to begin."
 NOTHING_TO_PAUSE_REPLY = "(Nothing to pause.)"
 
 

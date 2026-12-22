@@ -1,6 +1,6 @@
 # Transports: how messaging plugs into Landline
 
-Messaging is a pluggable backend. The core (lock gate, commands, `/pause`, batching, overflow cap, inject queue, Claude dispatch, ordered output) never imports a backend; it talks to backends only through the types in `landline/transport/base.py`. Telegram (`landline/transport/telegram/`) is the first backend. This page is the onboarding doc for whoever adds the next one (a web chat backend is the planned second).
+Messaging is a pluggable backend. The core (lock gate, commands, `/pause`, batching, overflow cap, inject queue, Claude dispatch, ordered output) never imports a backend; it talks to backends only through the types in `landline/transport/base.py`. Two backends exist: Telegram (`landline/transport/telegram/`) and the web chat (`landline/transport/webchat/`). This page is the onboarding doc for whoever adds the next one.
 
 Read `landline/transport/base.py` alongside this page: it is the pinned contract, and its docstrings are the field-level reference.
 
@@ -10,7 +10,7 @@ Read `landline/transport/base.py` alongside this page: it is the pinned contract
 |---|---|---|---|
 | **Core** | `orchestrator/`, `runtime/`, `claude/`, `media/` | Every user-visible rule: unlock gate, lockout, commands, `/pause`, batching and coalescing, overflow cap, inject queue, dispatch, notices and their wording, failure handling, output ordering (`StreamSender`) | Import a backend, read `InboundItem.native`, build backend markup |
 | **Transport** (one per backend) | `transport/<name>/` | Receiving inbound traffic, proving it came from the owner identity, turning it into `InboundItem`s, durable commit, lazy media fetch, building `Sink`s, its own health (reconnects, outage alerts) | Decide what a message means beyond its `InboundKind`, send notices of its own (except a reject reply to a non-owner) |
-| **Sink** (one per conversation) | `transport/<name>/sink.py` | Rendering core output into the wire format: markdown text, `StatusLine` batches, notices, receipts (`ack`), typing | Reorder or drop output, raise from `ack` / `send_typing` |
+| **Sink** (one per conversation) | `transport/<name>/sink.py` | Rendering core output into the wire format: markdown text, `StatusLine` batches, notices, receipts (`ack`), typing, turn start/end markers (`turn_boundary`) | Reorder or drop output, raise from `ack` / `send_typing` / `turn_boundary` |
 
 Transport-local skips (edits, anonymous senders, non-owner senders, non-message updates) are consumed inside `drain()` and never reach the core.
 
@@ -64,7 +64,8 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 - **Unsolicited output goes to the last dispatched sink.** Background-turn output (no dispatched turn) routes through `pump.set_idle_route(sink)`, set on every dispatch, so it lands in the conversation that last spoke.
 - **Daemon-initiated output goes to the primary transport's owner conversation** (`primary_transport.sink_for(owner_conversation_id())`): overflow, internal error, restart continuation, a stranded `/pause` with no item.
 - **One `StreamSender` per `conversation_key`.** The key must be stable and unique across transports (Telegram: `telegram:<chat_id>`).
-- **`ack` and `send_typing` never raise;** other sink methods may raise, and the core's commit decision survives that.
+- **`ack`, `send_typing` and `turn_boundary` never raise;** other sink methods may raise, and the core's commit decision survives that.
+- **Turn boundaries are ordered by the sender.** The pump queues `turn_boundary(turn_id, True)` when a turn block opens (dispatched or unsolicited) and `turn_boundary(turn_id, False)` right after that block's final flush; `StreamSender` flushes both buckets before calling `Sink.turn_boundary`, so a turn's end always lands after its last bubble and status. Every start gets exactly one end (result, zero-turn pseudo-result, EOF, read error). `turn_id` is 12 hex chars. Direct-send paths (LOCKED_HELP, command replies, out-of-band notices) carry no turn.
 
 ## How Telegram fills the contract
 
@@ -86,12 +87,32 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 | `Sink` | `TelegramSink` (`sink.py`): `send_text` → `send_response` (markdown → Telegram HTML, chunked, spooled); `send_status` / `send_notice` → `send_html` (pre-built HTML, never the markdown path); `ack` → `reactions` (👀 / 👌 / clear); `send_text_delta` and `turn_boundary` no-op; `send_media` raises |
 | Capabilities | 4096 chars, `telegram_html`, no tables, no deltas, ack reactions, no media out, no push |
 
+## How web chat fills the contract
+
+| Contract piece | Web chat implementation |
+|---|---|
+| `Transport` | `WebChatTransport` (`webchat/transport.py`), built by `registry.build_webchat_transport` from `config.WEBCHAT_STATE_DIR` / `WEBCHAT_POLL_MS` |
+| Inbound | A file spool the web app writes: `<chat_dir>/inbound/<epoch_ms>-<client_msg_id>.json` (atomic via `inbound/.tmp/`, 0600, max 32 KiB). `spool.py` lists, bounds, and validates; malformed, oversize, wrong version, bad id, non-regular or non-private files move to `inbound/rejected/` (count logged only) |
+| `item_id` / `conversation_id` / `sender_identity` / `ack_ref` | filename stem / `"owner"` / `"webapp"` / `client_msg_id` |
+| `received_at_epoch` | the file's `received_at` (web app receive time) |
+| Kind mapping | `text`: `/pause` rule (same as Telegram) → PAUSE, `/...` → COMMAND, blank → UNSUPPORTED, else TEXT; `unlock` → UNLOCK_ATTEMPT (passphrase, never logged); `pause` → PAUSE with text `/pause` |
+| Owner identity | The web app's passphrase gate; the chat dir is private to the running user (0700, owner-checked, symlinks refused) |
+| `commit_item` | Unlink the file, fsync `inbound/` |
+| `release_items` | Forget the in-flight filenames; the next `drain` hands them out again |
+| `fetch_media` | Returns None (no inbound media yet) |
+| `/pause` fast path | Poll thread (every `poll_ms`, default 150) calls `request_pause("webchat")` once per new pause file, then `wake()`; `drain` signals a pause file the poller has not seen yet (same once-per-file set) |
+| `check_health` | Restarts a dead poll thread; never raises |
+| `start` / `stop` | `ensure_chat_dir` + spool dirs; any failure logs once and leaves the transport inert (`drain` returns []), never fatal. Stop joins the poll thread |
+| `Sink` | `WebChatSink` (`webchat/sink.py`): each call appends one event to `events.jsonl` (`event_log.py`): `send_text` → `bubble_final` (current `turn_id`, `bubble_id`; `meta.lock="unlocked"` on the unlock reply, a `notice` with `meta.lock="locked"` for LOCKED_HELP); `send_status` → `status` (`meta.lines`); `send_notice` → `notice` (`meta.level`); `send_typing` → `typing` (one per 15 s); `ack` → `ack` (`meta.client_msg_ids`, `meta.state`); `turn_boundary` → `turn_start` / `turn_end`; `send_media` raises |
+| Capabilities | 64000 chars, `markdown`, tables, no deltas, acks, no media out, push when away |
+
 ## Config
 
 | Key in `landline.json` | Default | Meaning |
 |---|---|---|
 | `transports` | `["telegram"]` | Backends to start, by registry name, in order. Validated against `transport.registry.KNOWN_TRANSPORT_NAMES`; an unknown name fails at startup |
 | `primary_transport` | `"telegram"` | Whose owner conversation receives daemon-initiated output. Must be listed in `transports` |
+| `webchat` | `{}` | `{"state_dir", "poll_ms"}` for the web chat; `state_dir` defaults to `<workspace>/state/chat` |
 
 `__main__` passes `build_configured_transports` (which calls `registry.build_transports(config.TRANSPORTS, context)`) to `LandlineDaemon` as its `transport_factory`.
 
@@ -114,12 +135,13 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 | `test_core_without_telegram.py` | The core runs against `FakeTransport` alone: lock gate, commands, `/pause`, overflow, batch error, acks, the real `run()` loop; plus two import-boundary checks (subprocess `sys.modules` and a static grep) | Add a case here whenever a core rule changes |
 | `fake_transport.py` | In-memory `FakeTransport` / `FakeSink`; every call is recorded as `(event, conversation_or_item_id, payload)` so tests assert order | No backend import allowed |
 | `test_telegram_parse.py`, `test_telegram_adapter.py`, `test_telegram_sink.py` | Telegram's side of the contract | |
+| `test_webchat_spool.py`, `test_webchat_transport.py`, `test_webchat_sink.py`, `test_webchat_daemon_e2e.py` | Web chat's side of the contract, plus the real daemon loop over a tmp chat dir (turn markers through the real pump and sender) | |
+| `test_turn_boundaries.py` | Pump start/end pairing on every path and sender ordering of `turn_boundary` | |
 
-## Not in Phase 1 (hooks exist, unwired)
+## Not wired yet (hooks exist)
 
-- **No web chat backend yet.** `UNLOCK_ATTEMPT` and the `markdown` markup value exist for it; nothing produces them today.
-- **`Sink.send_text_delta` and `Sink.turn_boundary` are never called by the core.** `StreamSender` sends whole bubbles. A streaming backend will need the core to call them; Telegram's are no-ops.
-- **`Sink.send_media` is unused** (`can_send_media` is False for Telegram).
+- **`Sink.send_text_delta` is never called by the core.** `StreamSender` sends whole bubbles; both backends declare `streams_deltas=False`. (`turn_boundary` IS called now, see Invariants; Telegram's is a no-op.)
+- **`Sink.send_media` is unused** (`can_send_media` is False for both backends); web chat has no inbound media either.
 - **The core does not read `TransportCapabilities` yet.** Chunking and markup are entirely the sink's business today.
 - **Out-of-band senders are unchanged.** External delivery scripts still send to Telegram on their own and import the formatter via `landline.telegram_fmt`; iMessage health alerts go through `runtime/notifications.py`. Neither goes through a transport.
-- **Telegram-named surfaces in the core stay frozen:** media cache dirs (`cache/telegram_images/`, `cache/telegram_files/`), the "Telegram daemon starting" / "for Telegram re-delivery" log lines, the video handler's 20 MB bot-download notice, and the `last_update_id` state key.
+- **Telegram-named surfaces in the core stay frozen:** media cache dirs (`cache/telegram_images/`, `cache/telegram_files/`), the "Telegram daemon starting" / "for Telegram re-delivery" log lines, the video handler's 20 MB bot-download notice, and the `last_update_id` state key. Web chat text (and the core's replies to it) also lands in the same `memory/daily/<date>_telegram.md` transcript via `log_conversation`; passphrases from `unlock` files never do.

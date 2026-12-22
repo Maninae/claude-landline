@@ -46,8 +46,8 @@ cd claude-landline && /usr/bin/python3 -c \
 
 The daemon is a single-threaded main loop (`LandlineDaemon`,
 `orchestrator/daemon.py`) with daemon helper threads. The main loop drains
-`InboundItem`s from one or more **transports** (Telegram is the only one
-today), classifies them, and dispatches to a **persistent** Claude Code
+`InboundItem`s from one or more **transports** (Telegram and the web
+chat), classifies them, and dispatches to a **persistent** Claude Code
 subprocess whose stdout is drained by a single long-lived pump thread.
 Replies stream back through a per-conversation FIFO sender into the
 transport's `Sink`.
@@ -115,6 +115,13 @@ Rules:
 - The queue is intentionally unbounded — dropping is the bug we avoid.
   `_note_queue_depth` logs once past `_QUEUE_HIGH_WATER` for
   observability.
+- Turn markers ride the same queue: the pump calls
+  `sender.turn_boundary(turn_id, True)` when a block opens and
+  `(turn_id, False)` right after that block's final flush (before
+  `done.set()`). Every start gets exactly one end on every path (result,
+  zero-turn pseudo-result, EOF, read error). The worker flushes both
+  buckets before `sink.turn_boundary`; its errors log the class name only
+  and never count as emit failures.
 - Daemon notices ("(Paused.)", context warning, empty/error) enqueue
   through `try_enqueue_chat_notice(sink, notice=...)` as NOTICE
   `StatusLine`s so they land after any draining bubbles. Out-of-band
@@ -362,9 +369,13 @@ a backend, test safety net) is [`docs/transport.md`](docs/transport.md).
 Rules:
 
 - The core (`orchestrator/`, `runtime/`, `claude/`, `media/`) NEVER
-  imports `landline.transport.telegram`. Only `transport/registry.py`
-  and the `landline/telegram_fmt.py` shim may; `TestImportBoundary` in
-  `test_core_without_telegram.py` enforces it.
+  imports `landline.transport.telegram` or `landline.transport.webchat`.
+  Only `transport/registry.py` (and, for Telegram, the
+  `landline/telegram_fmt.py` shim) may; `TestImportBoundary` in
+  `test_core_without_telegram.py` enforces both.
+- The web chat never logs spool text or `unlock` passphrases, and stays
+  inert (never fatal) when its chat dir is not private. Rules:
+  `landline/transport/webchat/CLAUDE.md`.
 - The core never reads `InboundItem.native` and never builds backend
   markup: it hands sinks markdown, `StatusLine`s, and plain notice text.
 - Media is fetched lazily (`daemon._fetch_media`) and only AFTER
@@ -435,7 +446,7 @@ Before ANY change, run the full suite and verify it passes:
 cd claude-landline && /usr/bin/python3 -m pytest landline/tests/ -q
 ```
 
-The suite is 1 561 tests covering unit / integration / regression paths
+The suite is 1 676 tests covering unit / integration / regression paths
 for every subsystem, including the desync-regression tests that make
 `StreamPump` load-bearing. Test isolation (autouse fixtures that
 redirect the workspace, log path, Keychain, and network) is itself

@@ -17,6 +17,7 @@ from typing import Callable, Dict, List, Sequence
 from landline.transport.base import Transport, TransportContext
 
 TELEGRAM_TRANSPORT_NAME = "telegram"
+WEBCHAT_TRANSPORT_NAME = "webchat"
 
 
 def build_telegram_transport(context: TransportContext) -> Transport:
@@ -35,8 +36,21 @@ def build_telegram_transport(context: TransportContext) -> Transport:
     )
 
 
+def build_webchat_transport(context: TransportContext) -> Transport:
+    """The web chat backend over the private chat dir shared with the web app."""
+    from landline import config
+    from landline.transport.webchat.transport import WebChatTransport
+
+    return WebChatTransport(
+        context,
+        chat_dir=config.WEBCHAT_STATE_DIR,
+        poll_ms=config.WEBCHAT_POLL_MS,
+    )
+
+
 TRANSPORT_BUILDERS: Dict[str, Callable[[TransportContext], Transport]] = {
     TELEGRAM_TRANSPORT_NAME: build_telegram_transport,
+    WEBCHAT_TRANSPORT_NAME: build_webchat_transport,
 }
 
 KNOWN_TRANSPORT_NAMES = tuple(TRANSPORT_BUILDERS)

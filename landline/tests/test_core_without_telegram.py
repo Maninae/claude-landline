@@ -374,6 +374,38 @@ class TestImportBoundary:
         assert offenders == []
 
 
+    def test_core_imports_pull_in_no_webchat_module(self):
+        probe = (
+            "import sys\n"
+            "import landline.orchestrator.daemon, landline.claude, "
+            "landline.runtime.batch_classifier, landline.media.photo\n"
+            "bad = sorted(m for m in sys.modules if m.startswith('landline.transport.webchat'))\n"
+            "print(','.join(bad))\n"
+        )
+        output = subprocess.run(
+            [sys.executable, "-c", probe], cwd=str(REPO_ROOT),
+            capture_output=True, text=True, timeout=60, check=True,
+        ).stdout.strip()
+        assert output == ""
+
+    def test_no_webchat_import_outside_its_package(self):
+        import_pattern = re.compile(
+            r"^\s*(from\s+landline\.transport\.webchat\b|import\s+landline\.transport\.webchat\b"
+            r"|from\s+landline\.transport\s+import\s+.*\bwebchat\b)",
+            re.MULTILINE,
+        )
+        offenders = []
+        for path in sorted((REPO_ROOT / "landline").rglob("*.py")):
+            relative = path.relative_to(REPO_ROOT)
+            if relative.parts[:3] == ("landline", "transport", "webchat"):
+                continue
+            if relative.parts[:2] == ("landline", "tests") or relative == Path("landline/transport/registry.py"):
+                continue
+            if import_pattern.search(path.read_text(encoding="utf-8")):
+                offenders.append(str(relative))
+        assert offenders == []
+
+
 class TestTransportFailuresAreContained:
     def test_drain_raise_is_logged_and_other_transports_still_drain(self, core):
         daemon, transport, _ = core

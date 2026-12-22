@@ -121,6 +121,16 @@ every other package is imported from its owning sub-module.
 | `spool.py` | Disk-backed at-least-once outbound send spool + `OutboundSpoolReplayer` |
 | `fmt.py` | Shared markdown → Telegram HTML formatter + `bold` / `italic` / `code` / `pre` helpers |
 
+### `transport/webchat/` — the web chat backend
+
+| Module | Purpose |
+|---|---|
+| `transport.py` | `WebChatTransport` — spool poll thread (`/pause` fast path + wake), drain / durable commit / release, inert-on-bad-dir start |
+| `spool.py` | Stateless inbound spool reading: private-dir setup, listing, bounded read, validation, reject / commit |
+| `sink.py` | `WebChatSink` — every sink call becomes one chat event (`bubble_final`, `status`, `notice`, `typing`, `ack`, `turn_start` / `turn_end`) |
+| `event_log.py` | Vendored chat event log (byte-identical copy in the web app); append under `flock`, followers by seq |
+| `capabilities.py` | Leaf — `TRANSPORT_NAME`, owner ids, `WEBCHAT_CAPABILITIES` |
+
 ### `media/` — inbound media handlers
 
 | Module | Purpose |
@@ -274,6 +284,15 @@ bubble and orphaning the tail into the next one. Reproduced 100% with
 back-to-back events. As a consequence, `run_claude_streaming` must not
 touch the sender after `handle.done.wait()` returns.
 
+Turn markers follow the same rule. When a block opens with a sender (a
+dispatched turn's `init`, or an unsolicited block) the pump queues
+`sender.turn_boundary(turn_id, True)`; right after that block's final flush
+it queues `turn_boundary(turn_id, False)`, before `done.set()`. Every start
+gets exactly one end: on `result`, on an unsolicited close, on a zero-turn
+pseudo-result (the real answer then opens its own pair), and on EOF / read
+error (`_complete_pending(open_block=...)` plus a catch-all in `_run`'s
+`finally`). A re-anchored dispatched block keeps its turn id.
+
 ### Zero-turn results never complete a dispatched turn
 
 On `--resume` of a session whose previous process left background
@@ -374,6 +393,11 @@ per turn. This kills the whole drain-stall / desync class of bugs:
   worker thread has died.
 - The queue is intentionally unbounded — dropping is the bug we avoid.
   A backlog past `_QUEUE_HIGH_WATER` logs once so it's observable.
+- A BOUNDARY entry (`turn_boundary(turn_id, started)`) flushes status then
+  text, then calls `sink.turn_boundary`. Because it rides the same queue, a
+  turn's end reaches the sink after its last bubble and status batch. A
+  raising `sink.turn_boundary` is logged by exception class only and never
+  counts toward the emit-failure fallback. Telegram's is a no-op.
 
 ### Daemon notices routed the same way
 
