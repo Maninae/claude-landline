@@ -10,8 +10,16 @@ outbound spool replayer.
   is not yet committed (``cursor.ContiguousCursor``): a released or
   not-yet-processed earlier update must stay redeliverable. The poller is
   told ``advance_processed_cursor`` with the same value.
+- Commits that cannot move the cursor yet are persisted too
+  (``state[SETTLED_AHEAD_STATE_KEY]``) before ``commit_item`` returns, and
+  seeded back at start: a redelivered, already-committed update is
+  committed as a skip and never re-run (a launching command behind a held
+  cursor must not run twice after a crash or restart).
 - An update whose triage raises ``MAX_TRIAGE_FAILURES`` times is committed
   as a skip, so one poison update cannot hold the cursor.
+- Only the owner chat is served (``chat.id`` compared as an int with the
+  Keychain owner id); the first owner message seen in another chat raises
+  one health alert per process.
 - The poller dedup set is never pruned on commit; only ``release_items``
   (batch error) discards ids so Telegram's re-delivery can re-queue them.
 - ``download_file``, ``BackgroundPoller``, ``keychain_get``, ``_send_chunk``
@@ -21,12 +29,14 @@ outbound spool replayer.
 Python 3.9, stdlib only.
 """
 
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from landline import config
+from landline.runtime import notifications
 from landline.runtime.logging import log
 from landline.runtime.security import keychain_get
 from landline.transport.base import (
@@ -53,6 +63,19 @@ from landline.transport.telegram.transport import _send_chunk
 
 # Triage raising this many times for one update commits it as a skip.
 MAX_TRIAGE_FAILURES = 3
+def parse_chat_id(value: Any) -> Optional[int]:
+    """A chat id as an int (Keychain value or parsed ``chat.id`` string), None if malformed."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+        return int(value.strip())
+    return None
+
+
+# Telegram-only state key: committed update ids above last_update_id.
+SETTLED_AHEAD_STATE_KEY = "telegram_settled_ahead"
 
 
 class TelegramTransport:
@@ -105,7 +128,13 @@ class TelegramTransport:
         # Held here, not on the poller, so it survives poller swaps.
         self._network_latch = NetworkOutageLatch()
         self._cursor = ContiguousCursor()
+        self._cursor.seed(
+            context.state.get(SETTLED_AHEAD_STATE_KEY) or [],
+            context.state.get("last_update_id", 0),
+        )
         self._triage_failures: Dict[int, int] = {}
+        self._owner_chat_int = parse_chat_id(self.chat_id)
+        self._foreign_chat_alert_sent = False
 
     # Lifecycle
 
@@ -184,6 +213,12 @@ class TelegramTransport:
         for update in updates:
             if self._stopping:
                 break
+            redelivered_id = update.get("update_id") if isinstance(update, dict) else None
+            if (isinstance(redelivered_id, int) and not isinstance(redelivered_id, bool)
+                    and self._cursor.is_settled(redelivered_id)):
+                log(f"Update {redelivered_id} was already committed; skipping the redelivery")
+                self._commit_update_id(redelivered_id)
+                continue
             try:
                 item, rejected_chat_id = self._triage_update(update)
             except Exception as triage_error:
@@ -241,10 +276,11 @@ class TelegramTransport:
             )
             self._commit_update_id(update_id)
             return None, parsed.chat_id
-        if parsed.chat_id != self.chat_id:
+        if self._owner_chat_int is None or parse_chat_id(parsed.chat_id) != self._owner_chat_int:
             # The owner speaking in another chat (a group) must not re-route
             # replies or later background output there.
             log(f"Ignored owner message from non-owner chat: chat_id={parsed.chat_id}")
+            self._alert_foreign_chat_once()
             self._commit_update_id(update_id)
             return None, None
         return parsed.item, None
@@ -263,14 +299,34 @@ class TelegramTransport:
         """
         self._triage_failures.pop(update_id, None)
         target = self._cursor.settle(update_id)
-        if target is None:
-            return
         state = self._context.state
-        if target > state.get("last_update_id", 0):
+        settled_ahead = self._cursor.settled_ahead_ids()
+        changed = (state.get(SETTLED_AHEAD_STATE_KEY) or []) != settled_ahead
+        if settled_ahead:
+            state[SETTLED_AHEAD_STATE_KEY] = settled_ahead
+        else:
+            state.pop(SETTLED_AHEAD_STATE_KEY, None)
+        if target is not None and target > state.get("last_update_id", 0):
             state["last_update_id"] = target
+            changed = True
+        if changed:
             self._context.persist_state(state)
-        if self._poller is not None:
+        if target is not None and self._poller is not None:
             self._poller.advance_processed_cursor(target)
+
+    def _alert_foreign_chat_once(self) -> None:
+        """One health alert per process when owner-identity messages arrive from another chat."""
+        if self._foreign_chat_alert_sent:
+            return
+        self._foreign_chat_alert_sent = True
+        try:
+            notifications.send_health_alert(
+                subject="telegram-foreign-chat",
+                body=("Ignoring owner messages from a chat other than the owner chat; "
+                      "check the Telegram chat id in Keychain."),
+            )
+        except Exception as alert_error:
+            log(f"Foreign-chat alert failed: {type(alert_error).__name__}")
 
     def release_items(self, items: Sequence[InboundItem]) -> None:
         """Drop uncommitted items from the poller dedup set so a later poll re-queues them.
@@ -338,8 +394,8 @@ class TelegramTransport:
             message = update.get("message") or {}
             text = (message.get("text") or "").strip().lower()
             chat = message.get("chat")
-            chat_id = str(chat.get("id", "")) if isinstance(chat, dict) else ""
-            if is_pause_text(text) and chat_id == self.chat_id:
+            chat_id = parse_chat_id(chat.get("id")) if isinstance(chat, dict) else None
+            if is_pause_text(text) and chat_id is not None and chat_id == self._owner_chat_int:
                 user_id = extract_user_id(message)
                 if user_id is not None and self._guard_fn(user_id) and self._hooks is not None:
                     self._hooks.request_pause(TRANSPORT_NAME)

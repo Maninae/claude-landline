@@ -232,10 +232,17 @@ class Sink(Protocol):
 
 @dataclass
 class TransportHooks:
-    """Callbacks the core hands each transport at ``start``."""
+    """Callbacks the core hands each transport at ``start``.
+
+    ``notify_owner(transport_name, text)`` (optional, any thread, never
+    raises) tells the operator about a transport's own health problem on the
+    PRIMARY transport's owner conversation; when the problem transport is the
+    primary itself, it goes out as an out-of-band health alert instead.
+    """
 
     wake: Callable[[], None]
     request_pause: Callable[[str], None]   # arg: transport name
+    notify_owner: Optional[Callable[[str, str], None]] = None
 
 
 @dataclass

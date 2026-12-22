@@ -22,9 +22,11 @@ class RecordingHooks:
         self.pauses = []
         self.wakes = threading.Event()
         self.wake_count = 0
+        self.owner_notices = []
 
     def as_hooks(self):
-        return TransportHooks(wake=self.wake, request_pause=self.pauses.append)
+        return TransportHooks(wake=self.wake, request_pause=self.pauses.append,
+                              notify_owner=lambda name, text: self.owner_notices.append((name, text)))
 
     def wake(self):
         self.wake_count += 1
@@ -192,12 +194,12 @@ class TestInert:
         hooks = RecordingHooks()
         transport.start(hooks.as_hooks())
         assert transport.is_inert
-        assert transport._poll_thread is None
+        assert transport._poll_thread.is_alive()   # r2 S7: keeps re-checking while inert
         assert transport.drain() == []
         assert not transport.has_pending()
         transport.check_health()
         transport.stop()
-        assert "web chat stays inert" in (tmp_path / "daemon.log").read_text()
+        assert "web chat is inert" in (tmp_path / "daemon.log").read_text()
 
     def test_unwritable_parent_stays_inert(self, tmp_path):
         locked_parent = tmp_path / "locked"
@@ -377,7 +379,7 @@ class TestR1Upkeep:
             assert transport.drain() == []
         finally:
             os.chmod(str(chat_dir), 0o700)
-        assert "no longer private" in (tmp_path / "daemon.log").read_text()
+        assert "web chat is inert" in (tmp_path / "daemon.log").read_text()
 
     def test_r1_n11_loosened_inbound_dir_also_counts(self, chat_dir):
         transport = make_transport(chat_dir)
@@ -406,3 +408,112 @@ class TestR1Upkeep:
             items = transport.drain()
         assert [item.ack_ref for item in items] == ["goodgood01"]
         assert spool_filename("poison0001") not in spool.list_spool_names(chat_dir / "inbound")
+
+
+class TestR2S7Privacy:
+    def make(self, chat_dir, lock_state=None):
+        observed = lock_state or FakeLockState("unlocked")
+        transport = make_transport(chat_dir, lock_state=observed)
+        now = [100.0]
+        transport._monotonic = lambda: now[0]
+        hooks = RecordingHooks()
+        start_without_poll_thread(transport, hooks)
+        return transport, hooks, now
+
+    def test_r2_s7_transient_error_is_retried_not_inert(self, chat_dir):
+        import errno
+        transport, hooks, now = self.make(chat_dir)
+        real_lstat = os.lstat
+        fired = []
+
+        def one_bad_lstat(path, *args, **kwargs):
+            if str(path).endswith("inbound") and not fired:
+                fired.append(1)
+                raise OSError(errno.EIO, "I/O error")
+            return real_lstat(path, *args, **kwargs)
+
+        now[0] += 11
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(spool.os, "lstat", one_bad_lstat)
+            transport.poll_tick()
+        assert fired and not transport.is_inert
+        assert transport._last_privacy_check_at is None      # re-checked on the very next tick
+        transport.poll_tick()
+        assert not transport.is_inert
+        assert hooks.owner_notices == []
+
+    def test_r2_s7_refusal_goes_inert_publishes_locked_and_tells_the_owner_once(self, chat_dir):
+        transport, hooks, now = self.make(chat_dir)
+        os.chmod(str(chat_dir / "inbound"), 0o755)
+        try:
+            now[0] += 11
+            transport.poll_tick()
+            now[0] += 3
+            transport.poll_tick()
+            assert transport.is_inert
+            assert len(hooks.owner_notices) == 1 and hooks.owner_notices[0][0] == "webchat"
+            locks = [e["meta"]["lock"] for e in read_events(chat_dir) if "lock" in e.get("meta", {})]
+            assert locks == ["unlocked", "locked"]
+        finally:
+            os.chmod(str(chat_dir / "inbound"), 0o700)
+
+    def test_r2_s7_recovers_when_private_again(self, chat_dir):
+        transport, hooks, now = self.make(chat_dir)
+        os.chmod(str(chat_dir / "inbound"), 0o755)
+        now[0] += 11
+        transport.poll_tick()
+        assert transport.is_inert
+        os.chmod(str(chat_dir / "inbound"), 0o700)
+        write_spool_file(chat_dir, "client0001", text="after the fix")
+        now[0] += 2.5
+        transport.poll_tick()
+        assert not transport.is_inert
+        assert [item.ack_ref for item in transport.drain()] == ["client0001"]
+        locks = [e["meta"]["lock"] for e in read_events(chat_dir) if "lock" in e.get("meta", {})]
+        assert locks == ["unlocked", "locked", "unlocked"]   # real state re-published
+
+    def test_r2_s7_drain_refuses_a_loosened_spool_at_once(self, chat_dir):
+        transport, hooks, now = self.make(chat_dir)
+        write_spool_file(chat_dir, "client0001", text="typed while 0755")
+        os.chmod(str(chat_dir / "inbound"), 0o755)
+        try:
+            assert transport.drain() == []            # no 10 s window: nothing is read
+            transport.poll_tick()                     # the poll thread confirms at once
+            assert transport.is_inert
+        finally:
+            os.chmod(str(chat_dir / "inbound"), 0o700)
+
+    def test_r2_s7_inert_at_start_recovers_and_repairs_turns(self, tmp_path):
+        from landline.transport.webchat import event_log
+        chat_dir = make_chat_dir(tmp_path)
+        event_log.append_event(chat_dir, "turn_start", "webchat", turn_id="abcabcabcabc")
+        os.chmod(str(chat_dir), 0o755)
+        transport, hooks, now = self.make(chat_dir)
+        assert transport.is_inert and len(hooks.owner_notices) == 1
+        os.chmod(str(chat_dir), 0o700)
+        now[0] += 2.5
+        transport.poll_tick()
+        assert not transport.is_inert
+        assert any(e["type"] == "turn_end" and e.get("meta") == {"reason": "restart"}
+                   for e in read_events(chat_dir))
+
+    def test_r2_s7_brief_refusal_during_creation_is_not_inert(self, chat_dir):
+        transport, hooks, now = self.make(chat_dir)
+        os.chmod(str(chat_dir / "inbound"), 0o755)          # another process mid-mkdir/chmod
+        timer = threading.Timer(0.1, os.chmod, (str(chat_dir / "inbound"), 0o700))
+        timer.start()
+        now[0] += 11
+        transport.poll_tick()
+        timer.join()
+        assert not transport.is_inert
+        assert hooks.owner_notices == []
+
+    def test_r2_s7_dirs_are_created_private_in_one_step(self, tmp_path):
+        from landline.transport.webchat import upkeep
+        chat_dir = tmp_path / "fresh" / "chat"
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(spool.os, "chmod", lambda *a, **k: None)   # no fix-up chmod at all
+            upkeep.precreate_private_dir(chat_dir)
+            spool.ensure_spool_dirs(chat_dir)
+        for path in (chat_dir, chat_dir / "inbound", chat_dir / "inbound" / ".tmp"):
+            assert os.stat(str(path)).st_mode & 0o077 == 0

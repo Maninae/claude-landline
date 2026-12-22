@@ -35,6 +35,8 @@ from landline.media.cache import MediaCacheSweeper, sweep_media_caches
 from landline.orchestrator import batch
 from landline.orchestrator import item_isolation
 from landline.orchestrator import restart
+from landline import claude as claude_facade
+from landline.runtime import notifications
 from landline.runtime.commands import CommandRouter
 from landline.runtime.lock import LockManager
 from landline.runtime.logging import log
@@ -194,6 +196,28 @@ class LandlineDaemon:
         """
         return self._lock_manager.effective_lock_state()
 
+    def _notify_owner(self, transport_name: str, text: str) -> None:
+        """Transport hook (any thread, never raises): a transport's health notice for the owner.
+
+        - Goes to the primary transport's owner conversation, ordered behind
+          any draining bubbles when a sender exists, else sent directly.
+        - When the reporting transport IS the primary, or the send fails, it
+          becomes an out-of-band health alert.
+        """
+        try:
+            if transport_name != self._primary_transport.name:
+                sink = self._owner_sink()
+                if claude_facade.try_enqueue_chat_notice(sink, notice=text):
+                    return
+                sink.send_notice(text)
+                return
+        except Exception as notify_error:
+            log(f"Owner notice from {transport_name} failed: {type(notify_error).__name__}")
+        try:
+            notifications.send_health_alert(subject=f"{transport_name}-health", body=text)
+        except Exception as alert_error:
+            log(f"Health alert from {transport_name} failed: {type(alert_error).__name__}")
+
     def _request_pause(self, transport_name: str) -> None:
         """Transport hook (any thread, O(1)): an owner-verified /pause arrived."""
         self._pause_requested.request_pause()
@@ -214,9 +238,10 @@ class LandlineDaemon:
 
     def _commit_item(self, item: InboundItem) -> None:
         """Durably mark ``item`` processed and record it on the batch tracker."""
+        self._transport_for(item).commit_item(item)
+        # Recorded only once the commit returned: a failed commit stays retryable.
         if self._batch_committed_keys is not None:
             self._batch_committed_keys.add((item.transport_name, item.item_id))
-        self._transport_for(item).commit_item(item)
 
     def _fetch_media(
         self,
@@ -322,7 +347,11 @@ class LandlineDaemon:
                 log(f"Overflow notice to {dropped_item.transport_name} failed: "
                     f"{type(notify_error).__name__}")
         for dropped_item in dropped:
-            self._commit_item(dropped_item)
+            try:
+                self._commit_item(dropped_item)
+            except Exception as commit_error:
+                log(f"Overflow commit failed for {dropped_item.transport_name}:"
+                    f"{dropped_item.item_id}: {type(commit_error).__name__}")
         return items[:MAX_QUEUED_UPDATES]
 
     def _run_one_batch(self, items: List[InboundItem]) -> None:
@@ -350,7 +379,11 @@ class LandlineDaemon:
         self._media_cache_sweeper = MediaCacheSweeper()
         self._media_cache_sweeper.start()
 
-        hooks = TransportHooks(wake=self._wake, request_pause=self._request_pause)
+        hooks = TransportHooks(
+            wake=self._wake,
+            request_pause=self._request_pause,
+            notify_owner=self._notify_owner,
+        )
         try:
             # Transports start BEFORE the restart continuation so a /pause sent
             # during it reaches the pause flag; the loop itself waits for it.

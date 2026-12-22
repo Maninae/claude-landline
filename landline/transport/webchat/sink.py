@@ -20,7 +20,12 @@ streams the log to the browser. Mapping (the web client depends on it):
   state via the transport). No text, however it reads, sets lock state:
   model output can equal the LOCKED help or the unlock reply word for word.
 - ``send_text`` / ``send_status`` / ``send_notice`` may raise on disk errors
-  (the core handles it); ``ack`` / ``send_typing`` / ``turn_boundary`` never raise.
+  or a log-lock timeout (the core handles it); ``ack`` / ``send_typing`` /
+  ``turn_boundary`` never raise.
+- ``ack`` and ``send_typing`` only QUEUE their write on an ordered
+  background writer (``background_writer``): they are called from the main
+  loop, and a log write can wait seconds for ``events.lock``. A receipt may
+  therefore land a moment after the turn events it accompanies.
 - Text is made encodable (lone surrogates replaced). An event the log still
   refuses (``ChatEventLogError``) is replaced by a warning notice, never
   dropped silently.
@@ -40,6 +45,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 from landline.runtime.logging import log
 from landline.transport.base import AckState, NoticeLevel, StatusKind, StatusLine
 from landline.transport.webchat import event_log
+from landline.transport.webchat.background_writer import OrderedEventWriter
 from landline.transport.webchat.bodies import encodable, split_body
 from landline.transport.webchat.capabilities import (
     EVENT_ORIGIN,
@@ -101,6 +107,7 @@ class WebChatSink:
         self._lock_seeded = False
         # Serialises the check-then-append of a lock publish.
         self._publish_lock = threading.Lock()
+        self.receipt_writer = OrderedEventWriter("landline-webchat-receipts")
 
     @property
     def conversation_key(self) -> str:
@@ -118,6 +125,8 @@ class WebChatSink:
         """Append; if the log refuses the event itself, append a warning notice instead."""
         try:
             self._append(event_type, **fields)
+        except event_log.ChatEventLogLockTimeout:
+            raise   # the log is busy, not refusing this content: the caller handles it
         except event_log.ChatEventLogError as refused:
             log("WebChatSink: %s event refused (%s); sent a notice instead"
                 % (event_type, type(refused).__name__))
@@ -245,7 +254,7 @@ class WebChatSink:
                     return
                 self._last_typing_at = now
                 turn_id = self._current_turn_id
-            self._append("typing", turn_id=turn_id)
+            self.receipt_writer.submit(lambda: self._append("typing", turn_id=turn_id))
         except Exception as typing_error:
             log("WebChatSink.send_typing failed (ignored): %s" % type(typing_error).__name__)
 
@@ -254,10 +263,8 @@ class WebChatSink:
             client_msg_ids = [str(ref) for ref in ack_refs]
             if not client_msg_ids:
                 return
-            self._append("ack", meta={
-                "client_msg_ids": client_msg_ids,
-                "state": AckState(state).value,
-            })
+            meta = {"client_msg_ids": client_msg_ids, "state": AckState(state).value}
+            self.receipt_writer.submit(lambda: self._append("ack", meta=meta))
         except Exception as ack_error:
             log("WebChatSink.ack failed (ignored): %s" % type(ack_error).__name__)
 

@@ -414,3 +414,9 @@ def process_telegram_updates(daemon, updates: List[Dict[str, Any]]) -> None:
     """
     items = telegram_transport_of(daemon).items_from_updates(updates)
     daemon._process_item_batch(items)
+
+
+@pytest.fixture(autouse=True)
+def no_retry_backoff(monkeypatch):
+    """Batch-retry backoff is real seconds; tests opt back in with their own patch."""
+    monkeypatch.setattr("landline.orchestrator.item_isolation.RETRY_BACKOFF_SECONDS", (0.0, 0.0))

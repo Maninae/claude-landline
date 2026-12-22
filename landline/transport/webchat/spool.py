@@ -111,7 +111,7 @@ def ensure_private_subdir(path: Path) -> None:
     """
     if not path.exists() and not path.is_symlink():
         try:
-            path.mkdir()
+            path.mkdir(mode=SPOOL_DIR_MODE)   # private from the first instant (umask only removes bits)
             os.chmod(path, SPOOL_DIR_MODE)
         except FileExistsError:
             pass   # the web app created it concurrently; checked below

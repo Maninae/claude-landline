@@ -284,4 +284,4 @@ def test_private_dir_failure_keeps_webchat_inert_and_telegram_working(tmp_path):
             run_thread.join(timeout=10)
     assert "still here" in run_claude.call_args.kwargs["message"]
     assert not (chat_dir / "inbound").exists()
-    assert "web chat stays inert" in (tmp_path / "daemon.log").read_text()
+    assert "web chat is inert" in (tmp_path / "daemon.log").read_text()

@@ -317,7 +317,12 @@ alone up to `MAX_ITEM_ATTEMPTS` (3), then dead-lettered (one
 item runs. Nothing is released on that path except at shutdown, and
 Telegram's cursor (`telegram/cursor.py`) never advances past a handed-out
 update that is not committed, so no later item commits past an earlier
-one. A poison item can never block other items or the other transport. Launching
+one; commits held above the cursor are persisted
+(`state["telegram_settled_ahead"]`) and a redelivered one is skipped after
+a restart, never re-run. Solo retries back off 0.25 s then 1 s; a
+dead-lettered item's receipt is cleared. A successful unlock commits
+BEFORE its reply. A poison item can never block other items or the other
+transport. Launching
 commands (`/doctor`, custom commands) commit BEFORE they run; every
 command decision re-applies unlock expiry first, and `/status` /
 `/context` are refused while locked. See
@@ -382,9 +387,10 @@ Rules:
   Only `transport/registry.py` (and, for Telegram, the
   `landline/telegram_fmt.py` shim) may; `TestImportBoundary` in
   `test_core_without_telegram.py` enforces both.
-- The web chat never logs spool text or `unlock` passphrases, and stays
-  inert (never fatal) when its chat dir is not private. Rules:
-  `landline/transport/webchat/CLAUDE.md`.
+- The web chat never logs spool text or `unlock` passphrases, stays inert
+  (never fatal) while its chat dir is not private, recovers on its own,
+  and never writes the log from the main loop for receipts (ack, typing).
+  Rules: `landline/transport/webchat/CLAUDE.md`.
 - Lock state reaches a transport only through `TransportContext.lock_state`
   (read-only, any thread). No sink infers lock state from text: model
   output can equal LOCKED_HELP or the unlock reply word for word.
@@ -461,7 +467,7 @@ Before ANY change, run the full suite and verify it passes:
 cd claude-landline && /usr/bin/python3 -m pytest landline/tests/ -q
 ```
 
-The suite is 1 760 tests covering unit / integration / regression paths
+The suite is 1 787 tests covering unit / integration / regression paths
 for every subsystem, including the desync-regression tests that make
 `StreamPump` load-bearing. Test isolation (autouse fixtures that
 redirect the workspace, log path, Keychain, and network) is itself

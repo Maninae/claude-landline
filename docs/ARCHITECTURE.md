@@ -132,7 +132,9 @@ every other package is imported from its owning sub-module.
 | `spool_disposal.py` | Commit (unlink + dir fsync), reject (delete + reason/timestamp record), prune `rejected/` to 50 |
 | `inbound_items.py` | Pure spool message → `InboundItem` kind mapping |
 | `bodies.py` | Encodable text (lone surrogates replaced) and splitting of oversize bubble bodies |
-| `upkeep.py` | Lock-state publish, restart repair of open turns, privacy re-check (stateless, never raise) |
+| `upkeep.py` | Lock-state publish, restart repair of open turns, one-step private dir creation, privacy check (ok / refused / error); stateless, never raise |
+| `background_writer.py` | `OrderedEventWriter` — receipt writes (ack, typing) off the main loop, in order |
+| `privacy_lifecycle.py` | Mixin for the transport: inert on a confirmed refusal, retry on errors, recover, owner notice |
 | `sink.py` | `WebChatSink` — every sink call becomes one chat event (`bubble_final`, `status`, `notice`, `typing`, `ack`, `turn_start` / `turn_end`) |
 | `event_log.py` | Vendored chat event log (byte-identical copy in the web app); append under `flock`, followers by seq |
 | `capabilities.py` | Leaf — `TRANSPORT_NAME`, owner ids, `WEBCHAT_CAPABILITIES` |

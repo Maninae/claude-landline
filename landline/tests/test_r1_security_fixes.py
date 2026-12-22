@@ -243,7 +243,9 @@ class TestR1OrderedSettlementTelegram:
                              [make_telegram_update(21, "hello"), make_telegram_update(22, "/bogus")],
                              failing_text=None, failures=0)
         assert cursor_while_21_unsettled == [0, 0, 0, 0]   # batch + 3 solo tries; cursor waits
-        assert cursor_values == [22]                # one jump, only after 21 settled
+        # 22's commit is persisted as settled-ahead (r2 S5) without moving the
+        # cursor; the cursor then jumps once, only after 21 settled.
+        assert cursor_values == [0, 22]
         assert not transport._cursor.is_outstanding(21)
         replies = [c.args[2] for c in transport._send_response.call_args_list]
         assert replies == ["Unknown command: /bogus", DEAD_LETTER_NOTICE]

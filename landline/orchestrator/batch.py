@@ -26,6 +26,13 @@ from landline.runtime.state import log_conversation
 from landline.transport.base import AckState, InboundItem, Sink
 
 NOTHING_TO_PAUSE_REPLY = "(Nothing to pause.)"
+COMMIT_FIRST_FAILED_NOTICE = "(%s did not run: it could not be recorded first. Retrying.)"
+
+
+def _command_name(text: Optional[str]) -> str:
+    """The command word only (never its argument text) for a notice."""
+    words = (text or "").split()
+    return words[0].lower()[:40] if words else "The command"
 
 
 def group_by_conversation(daemon, items: List[InboundItem]) -> "OrderedDict[str, List[InboundItem]]":
@@ -158,6 +165,7 @@ def handle_pause_items(daemon, pause_items: List[InboundItem], dispatch_pending:
             continue
 
         sink = daemon._sink_for_item(item)
+        daemon._lock_manager.check_expiry()
         if daemon._lock_manager.is_locked:
             sink.send_text(LOCKED_HELP)
             daemon._pause_requested.clear()
@@ -175,6 +183,8 @@ def process_unlock_attempts(daemon, unlock_items: List[InboundItem]) -> None:
     - Same replies as a passphrase typed as plain text while locked: a match
       gets UNLOCKED_REPLY, a miss gets the (batch-coalesced) LOCKED_HELP.
     - Already unlocked: UNLOCKED_REPLY without checking the passphrase.
+    - The item commits BEFORE the reply: a failed reply must never make the
+      redelivered passphrase run again (it would then be read as a message).
     """
     for item in unlock_items:
         if not daemon.running:
@@ -185,9 +195,9 @@ def process_unlock_attempts(daemon, unlock_items: List[InboundItem]) -> None:
         ):
             daemon._check_lock_gate([item])
             continue
-        daemon._sink_for_item(item).send_text(UNLOCKED_REPLY)
         daemon._commit_item(item)
         daemon._dispatcher.last_process_time = time.time()
+        daemon._sink_for_item(item).send_text(UNLOCKED_REPLY)
 
 
 def process_commands(daemon, command_items: List[InboundItem]) -> None:
@@ -202,7 +212,16 @@ def process_commands(daemon, command_items: List[InboundItem]) -> None:
         # Launching commands commit first: a failed reply must never re-run them.
         committed_first = daemon._command_router.has_side_effect(item.text)
         if committed_first:
-            daemon._commit_item(item)
+            try:
+                daemon._commit_item(item)
+            except Exception:
+                # Not recorded, so not run: say so, then let the batch retry it.
+                try:
+                    daemon._sink_for_item(item).send_text(
+                        COMMIT_FIRST_FAILED_NOTICE % _command_name(item.text))
+                except Exception as notify_error:
+                    log(f"Commit-first notice failed: {type(notify_error).__name__}")
+                raise
         response = daemon._command_router.handle(item.text)
         if response is not None:
             daemon._sink_for_item(item).send_text(response)
@@ -291,13 +310,15 @@ def process_text_batch(daemon, text_items: List[InboundItem]) -> None:
     """
     sink = daemon._sink_for_item(text_items[0])
 
+    daemon._lock_manager.check_expiry()
     if daemon._lock_manager.is_locked and len(text_items) == 1:
         if daemon._lock_manager.try_silent_unlock((text_items[0].text or "").strip()):
-            sink.send_text(UNLOCKED_REPLY)
-            daemon._ack(text_items, AckState.CLEARED)
+            # Commit before the reply: a redelivered passphrase must not be dispatched.
             for item in text_items:
                 daemon._commit_item(item)
             daemon._dispatcher.last_process_time = time.time()
+            daemon._ack(text_items, AckState.CLEARED)
+            sink.send_text(UNLOCKED_REPLY)
             return
 
     if daemon._check_lock_gate(text_items):

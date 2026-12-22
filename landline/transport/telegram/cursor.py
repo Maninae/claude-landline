@@ -10,6 +10,10 @@ text), that earlier update could never come back. So:
   settled id below the lowest outstanding one (None when it does not move).
 - A release keeps the update outstanding, so the cursor waits for its
   redelivery and commit.
+- Settled-ahead ids (committed but above the cursor) are exposed via
+  ``settled_ahead_ids`` so the adapter persists them, and ``seed`` restores
+  them at start: a redelivered settled id is then a skip, never a re-run
+  (a command behind a held cursor must not launch twice after a crash).
 - Safety valve: an update outstanding longer than ``OUTSTANDING_MAX_AGE_SECONDS``
   stops blocking (logged by id), so a core bug can never freeze the cursor forever.
 
@@ -31,6 +35,19 @@ class ContiguousCursor:
         self._clock = clock
         self._outstanding: Dict[int, float] = {}   # update id -> first hand-out time
         self._settled_ahead: Set[int] = set()
+
+    def seed(self, settled_ids, cursor: int) -> None:
+        """Restore persisted settled-ahead ids (only those above ``cursor`` matter)."""
+        self._settled_ahead = {int(update_id) for update_id in settled_ids
+                               if isinstance(update_id, int) and not isinstance(update_id, bool)
+                               and update_id > cursor}
+
+    def is_settled(self, update_id: int) -> bool:
+        return update_id in self._settled_ahead
+
+    def settled_ahead_ids(self):
+        """Sorted settled ids still above the cursor (what must survive a restart)."""
+        return sorted(self._settled_ahead)
 
     def hand_out(self, update_id: int) -> None:
         self._outstanding.setdefault(update_id, self._clock())

@@ -11,16 +11,22 @@
 - Nothing is released on this path (an item is settled before any later
   one), so a transport is never asked to commit past a released item.
   The one exception is shutdown mid-way: the unsettled rest is released.
+- Retries of one item wait ``RETRY_BACKOFF_SECONDS`` (0.25 s, then 1 s)
+  so a transient fault (a busy log lock, a disk hiccup) can clear.
+- A dead-lettered item's RECEIVED receipt is cleared.
 - Logs carry transport name, item id, attempt count and exception class
   only (never text: an exception message can quote message content).
 """
 
+import time
 from typing import List, Optional, Tuple
 
 from landline.runtime.logging import log
-from landline.transport.base import InboundItem
+from landline.transport.base import AckState, InboundItem
 
 MAX_ITEM_ATTEMPTS = 3
+# Wait before an item's 2nd and 3rd solo attempt.
+RETRY_BACKOFF_SECONDS = (0.25, 1.0)
 DEAD_LETTER_NOTICE = (
     "(This message could not be processed after %d attempts and was skipped. "
     "Please send it again.)" % MAX_ITEM_ATTEMPTS
@@ -74,6 +80,10 @@ def run_one_batch(daemon, items: List[InboundItem]) -> None:
                 log("Item %s:%s failed (%s), retry %d/%d" % (
                     item.transport_name, item.item_id, type(last_error).__name__,
                     tries + 1, MAX_ITEM_ATTEMPTS))
+                time.sleep(RETRY_BACKOFF_SECONDS[min(tries, len(RETRY_BACKOFF_SECONDS)) - 1])
+                if not daemon.running:
+                    release(daemon, uncommitted[index:])
+                    return
             single_outcome = attempt_batch(daemon, [item])
             tries += 1
             if single_outcome is None or not single_outcome[1]:
@@ -94,6 +104,10 @@ def dead_letter(daemon, item: InboundItem, error: Exception) -> None:
     key = item_key(item)
     log("Dead-lettering item %s:%s after %d failed attempts (last: %s)" % (
         key[0], key[1], MAX_ITEM_ATTEMPTS, type(error).__name__))
+    try:
+        daemon._ack([item], AckState.CLEARED)
+    except Exception as ack_error:
+        log("Dead-letter receipt clear failed for %s:%s: %s" % (key[0], key[1], type(ack_error).__name__))
     try:
         daemon._sink_for_item(item).send_text(DEAD_LETTER_NOTICE)
     except Exception as notify_error:
