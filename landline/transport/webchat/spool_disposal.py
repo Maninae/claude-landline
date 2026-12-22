@@ -1,7 +1,7 @@
 """Spool disposal: removing files from the inbound spool (commit, reject, prune).
 
 - ``unlink_spool_file`` + ``fsync_dir`` make a commit durable.
-- ``reject_spool_file`` deletes a malformed file and writes a small record
+- ``reject_spool_file`` deletes a malformed file (raising if it cannot) and writes a small record
   ``rejected/<ms>-<random>.json`` = ``{"reason", "rejected_at"}``. No content,
   no filename (it carries the client id) is ever kept: a rejected ``unlock``
   may hold a passphrase.
@@ -25,14 +25,15 @@ REJECTION_RECORD_MODE = 0o600
 def reject_spool_file(inbound_dir: Path, filename: str, reason: str) -> None:
     """Delete one spool entry (the link itself for a symlink) and record why.
 
+    Raises:
+        OSError: the delete failed (nothing is recorded; the caller retries later).
+
     The record write is best effort: the delete is what matters.
     """
     try:
         os.unlink(str(Path(inbound_dir) / filename))
     except FileNotFoundError:
         return
-    except OSError:
-        pass
     write_rejection_record(Path(inbound_dir), reason)
 
 

@@ -171,18 +171,17 @@ def _send_notice_and_commit(
 ) -> None:
     """Send an archive notice, then clear 👀 and commit.
 
-    - A failed send logs metadata and returns WITHOUT committing, so the
-      transport redelivers the item (at-least-once).
+    - A failed send logs metadata and re-raises WITHOUT committing: item
+      isolation retries the item, then dead-letters it (never stranded).
     """
     try:
         daemon._sink_for_item(item).send_text(notice)
     except Exception as send_error:
         log(
-            "Archive notice send failed (chat=%s, ctx=%s, exc=%s) — "
-            "leaving un-advanced for Telegram re-delivery"
+            "Archive notice send failed (chat=%s, ctx=%s, exc=%s); retrying the item"
             % (item.conversation_id, context_slug, type(send_error).__name__)
         )
-        return
+        raise
     clear_acks(daemon, [item])
     daemon._commit_item(item)
 

@@ -2,6 +2,8 @@
 
 - ``encodable`` replaces lone surrogates (model output can carry half an
   emoji) so ``append_event`` never fails on UTF-8 encoding.
+- ``status_line_to_meta`` turns one status line into JSON-safe meta, its
+  visible text capped (a pasted script can be huge).
 - ``split_body`` cuts a long reply into chunks of at most
   ``MAX_BUBBLE_BODY_CHARS`` characters whose JSON form stays under
   ``MAX_BUBBLE_BODY_JSON_BYTES``, preferring a newline near the cut, so no
@@ -11,7 +13,9 @@ Python 3.9, stdlib only.
 """
 
 import json
-from typing import List
+from typing import Any, Dict, List
+
+from landline.transport.base import StatusLine
 
 MAX_BUBBLE_BODY_CHARS = 200000
 # Well under event_log.MAX_EVENT_LINE_BYTES (512 KiB), leaving room for the envelope.
@@ -50,3 +54,19 @@ def split_body(body: str) -> List[str]:
         chunks.append(body[start:end])
         start = end
     return chunks
+
+
+# Caps for one status line's visible text (a pasted script can be huge).
+MAX_STATUS_LABEL_CHARS = 2000
+MAX_STATUS_CODE_CHARS = 20000
+
+
+def status_line_to_meta(line: StatusLine) -> Dict[str, Any]:
+    """JSON-safe dict for one status line (enum members become their string values)."""
+    return {
+        "kind": line.kind.value,
+        "label": encodable(line.label[:MAX_STATUS_LABEL_CHARS]),
+        "code": None if line.code is None else encodable(line.code[:MAX_STATUS_CODE_CHARS]),
+        "repeat_count": line.repeat_count,
+        "level": line.level.value,
+    }

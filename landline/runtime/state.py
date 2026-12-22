@@ -163,11 +163,15 @@ def _backup_corrupt_state(error: BaseException) -> None:
         )
 
 
-def save_state(state: Dict[str, Any]) -> None:
+def save_state(state: Dict[str, Any]) -> bool:
     """Atomic save: write to a temp file, then os.replace onto the target.
 
-    OSError is caught and logged rather than propagated — keeping the daemon
-    alive is preferred over crashing on a transient disk-full condition.
+    Returns:
+        True once the new state is on disk, False when the write failed.
+
+    - OSError is caught and logged rather than propagated: keeping the daemon
+      alive is preferred over crashing on a transient disk-full condition.
+      Callers that need durability (a cursor commit) check the result.
     """
     with _save_state_lock:
         tmp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
@@ -196,14 +200,16 @@ def save_state(state: Dict[str, Any]) -> None:
                 finally:
                     os.close(dir_fd)
             except OSError as dir_fsync_error:
-                log(f"save_state: parent-dir fsync skipped ({dir_fsync_error!r})")
+                log(f"save_state: parent-dir fsync skipped ({type(dir_fsync_error).__name__})")
+            return True
         except OSError as save_state_error:
             # Leave tmp for forensics — disk-full self-limits (next save
             # truncates it) and its bytes are the only evidence of failure.
             log(
-                f"save_state OSError: {save_state_error}; "
+                f"save_state OSError: {type(save_state_error).__name__}; "
                 f"tmp left at {tmp} for inspection"
             )
+            return False
 
 
 def log_conversation(role: str, text: str) -> None:

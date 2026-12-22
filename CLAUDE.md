@@ -308,8 +308,10 @@ instruction); a locked session still preserves the trigger. See
 `daemon._commit_item(item)` → `Transport.commit_item` must be durable
 before it returns (Telegram: advance `last_update_id`, persist
 immediately, tell the poller). The core sends notices (unsupported /
-LOCKED_HELP / overflow / too-long) BEFORE committing so a failed send
-leaves the item uncommitted. No bulk-commit on a batch-level exception:
+LOCKED_HELP / overflow / too-long) BEFORE committing; a failed send RAISES
+into item isolation (the overflow notice releases its dropped items), so
+no item is ever left neither committed nor released. No bulk-commit on a
+batch-level exception:
 `_run_one_batch` (`orchestrator/item_isolation.py`) settles every
 uncommitted item of a failed batch one at a time in arrival order: retried
 alone up to `MAX_ITEM_ATTEMPTS` (3), then dead-lettered (one
@@ -319,10 +321,18 @@ Telegram's cursor (`telegram/cursor.py`) never advances past a handed-out
 update that is not committed, so no later item commits past an earlier
 one; commits held above the cursor are persisted
 (`state["telegram_settled_ahead"]`) and a redelivered one is skipped after
-a restart, never re-run. Solo retries back off 0.25 s then 1 s; a
-dead-lettered item's receipt is cleared. A successful unlock commits
-BEFORE its reply. A poison item can never block other items or the other
-transport. Launching
+a restart, never re-run (seeded ids are validated and never move the
+cursor on their own). Once an item's side effect happened (turn ran,
+notice sent, session unlocked, dead-lettered) it is FINISHED
+(`orchestrator/finished_items.py`): it never runs again in this process,
+only its commit is retried, by the main loop between batches with
+backoff; a dead-lettered item whose commit fails is quarantined (one
+health alert). Solo retries back off 0.25 s then 1 s, at most 1.25 s of
+sleep per batch; a dead-lettered item's receipt is cleared. A passphrase
+guess counts once per item id. A successful unlock commits BEFORE its
+reply. A poison item can never block other items or the other
+transport. `Transport.commit_item` raises when it is not durable
+(Telegram: `save_state` returned False). Launching
 commands (`/doctor`, custom commands) commit BEFORE they run; every
 command decision re-applies unlock expiry first, and `/status` /
 `/context` are refused while locked. See
@@ -389,8 +399,10 @@ Rules:
   `test_core_without_telegram.py` enforces both.
 - The web chat never logs spool text or `unlock` passphrases, stays inert
   (never fatal) while its chat dir is not private, recovers on its own,
-  and never writes the log from the main loop for receipts (ack, typing).
-  Rules: `landline/transport/webchat/CLAUDE.md`.
+  and never writes the log from the caller: every sink write is queued
+  on one ordered background writer that retries until it lands
+  (at-least-once, never reordered). Rules:
+  `landline/transport/webchat/CLAUDE.md`.
 - Lock state reaches a transport only through `TransportContext.lock_state`
   (read-only, any thread). No sink infers lock state from text: model
   output can equal LOCKED_HELP or the unlock reply word for word.

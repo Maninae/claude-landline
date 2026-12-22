@@ -6,14 +6,15 @@ The browser chat as a Landline transport. Inbound: the web app drops one JSON fi
 
 | Module | Responsibility |
 |---|---|
-| `transport.py` | `WebChatTransport`: poll thread (`/pause` fast path + wake), `drain` / `commit_item` / `release_items`, inert start |
+| `transport.py` | `WebChatTransport`: poll thread (`/pause` fast path + wake), `drain` / `commit_item` / `release_items`, inert start, flush at stop |
+| `drain_scan.py` | One drain pass over the spool: read, map, reject, throttle undeletable files |
 | `spool.py` | Stateless spool reading: private-dir setup, listing, bounded read, payload validation |
 | `spool_disposal.py` | Commit (unlink + fsync), reject (delete + reason record), prune `rejected/` |
 | `inbound_items.py` | Pure spool message → `InboundItem` mapping |
-| `bodies.py` | Encodable text, oversize body splitting |
+| `bodies.py` | Encodable text, oversize body splitting, status line meta |
 | `upkeep.py` | Lock publish, restart repair of open turns, private dir creation, privacy check (ok / refused / error) |
-| `background_writer.py` | Ordered background thread for receipt writes (ack, typing) |
-| `privacy_lifecycle.py` | Mixin for the transport: inert on a confirmed refusal, retry on errors, recover, owner notice |
+| `background_writer.py` | Ordered background thread for EVERY event-log write; retries a failed write in place until it lands |
+| `privacy_lifecycle.py` | Mixin for the transport: inert on a confirmed refusal or an error streak, recover (repairing open turns), cooled-down owner notice |
 | `sink.py` | `WebChatSink`: sink call → chat event (table in its module docstring) |
 | `event_log.py` | Vendored chat event log, byte-identical to the web app's copy. FROZEN: do not edit here; change both copies together through the owner |
 | `capabilities.py` | Leaf: name, owner ids, `WEBCHAT_CAPABILITIES` |
@@ -24,16 +25,17 @@ The browser chat as a Landline transport. Inbound: the web app drops one JSON fi
 - Fail closed, never fatal: a chat dir or spool dir that is a symlink, owned by someone else, or has group/other bits makes `start` log once and stay inert. Never raise out of `start`, never `sys.exit`.
 - Never `os.umask`. Dirs are created then `os.chmod(0o700)`; spool files must already be 0600 (anything else is rejected).
 - `commit_item` is durable (unlink + fsync of `inbound/`) and raises only if the unlink fails; an fsync error after it is logged by class name. `release_items` only forgets in-flight names so the next `drain` redelivers.
-- `rejected/` keeps the newest `MAX_REJECTED_FILES` (50) records.
+- `rejected/` keeps the newest `MAX_REJECTED_FILES` (50) records. `reject_spool_file` raises when the delete fails (no record written); `drain_scan.RejectRetryThrottle` then skips that file for 60 s.
+- An `unlock` file whose `received_at` is more than `MAX_UNLOCK_AGE_SECONDS` (5 min) from now is rejected (`stale_unlock`).
 - Lock state comes only from `TransportContext.lock_state` (optional, read-only, any thread; absent means publish nothing). Published at `start` and from the poll thread at most once per second, through `WebChatSink.publish_lock_state` (the ONLY `meta.lock` writer; its notice body is always null), which dedups against the log's newest `meta.lock`.
-- At first activation, turns the log shows open get a `turn_end` with `meta.reason="restart"`.
-- Privacy: inert only on a real refusal (mode, owner, symlink; helper `PermissionError` without errno), confirmed once after 0.3 s; any other error retries next tick. While inert keep re-checking (every 2 s) and recover. Going inert publishes "locked" best effort and calls `hooks.notify_owner` once per episode. `drain` reads nothing unless the check passes. Create dirs with `mkdir(mode=0o700)`.
-- `ack` and `send_typing` only queue on `background_writer.OrderedEventWriter`; nothing on the main loop may wait on `events.lock` for a receipt. A `ChatEventLogLockTimeout` on content writes is raised (busy), never turned into a "could not be stored" notice.
+- On every activation, turns the log shows open (not the live one) get a `turn_end`: `meta.reason="restart"` at start, `"recovered"` after an inert spell. At stop the live turn gets `"restart"` and receipts left at RECEIVED get a CLEARED ack.
+- Privacy: inert on a real refusal (mode, owner, symlink; helper `PermissionError` without errno), confirmed once after 0.3 s, or after `PRIVACY_ERROR_LIMIT` (20) other errors in a row; a single error retries next tick and that tick serves nothing. While inert keep re-checking (every 2 s) and recover. Going inert publishes "locked" best effort and calls `hooks.notify_owner` at most once per episode and once per 10 minutes. `drain` reads nothing unless the check passes. Create dirs with `mkdir(mode=0o700)`.
+- Every sink write (bubbles, status, notices, typing, acks, turn markers, lock publishes, open-turn repair) only queues on the sink's `background_writer.OrderedEventWriter`; nothing on any caller waits on `events.lock`. The writer retries a failed append in place (head of line, so order holds) with backoff: `OSError` and `ChatEventLogLockTimeout` forever, other errors 3 times then dropped with a log line; the class is logged once per streak. A lock timeout is never turned into a "could not be stored" notice. The queue is the "sent" point (at-least-once). `transport.stop` flushes it (bounded, 3 s).
 - `read_spool_file` turns ANY unexpected error into `SpoolRejected`; `drain` also contains per-file errors. Rejected files are deleted; `rejected/` holds `{reason, rejected_at}` records only.
 - Bubble bodies are made encodable and split under the log's line cap (`bodies.py`); an event the log still refuses becomes a warning notice.
 - `send_status` splits: TOOL runs → `status`, each NOTICE line → its own `notice`, order kept. `turn_end` always clears the current turn id.
 - `request_pause` at most once per spool file, from whichever of the poll thread or `drain` sees it first; `wake()` only after the file is in place.
-- `ack`, `send_typing`, `turn_boundary` never raise. `send_text` / `send_status` / `send_notice` may raise (the core handles it).
+- No sink method raises a write error (only `send_media`, unsupported, and `publish_lock_state` for an unknown state or a failed first log read).
 - Never infer lock state from text (LOCKED_HELP / the unlock reply are plain bubbles here): model output can match them exactly.
 - No import of `landline.transport.telegram` (the `/pause` rule is duplicated in `spool.is_pause_text`; `test_webchat_spool.py` checks both agree). Nothing outside this package except `transport/registry.py` may import it.
 - Python 3.9, stdlib only. Keep modules under ~300 lines.

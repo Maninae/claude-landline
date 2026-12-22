@@ -72,10 +72,13 @@ every other package is imported from its owning sub-module.
 | Module | Purpose |
 |---|---|
 | `__init__.py` | Re-exports `LandlineDaemon` |
-| `daemon.py` | `LandlineDaemon` — state, transports, host API for handlers (`_sink_for_item`, `_owner_sink`, `_commit_item`, `_fetch_media`, `_check_lock_gate`, `_inject_and_dispatch`, `_ack`), overflow cap, batch-error release, main loop |
-| `batch.py` | Per-batch pipeline (`process_item_batch`, `classify_and_dispatch`, `handle_pause_items`, `process_unlock_attempts`, `process_commands`, `check_lock_gate`, `inject_and_dispatch`, `process_text_batch`, `coalesce_messages`, `consume_stranded_pause_flag`) — all take `daemon` as first arg; state stays on the daemon object |
+| `daemon.py` | `LandlineDaemon` — state, transports, host API for handlers (`_sink_for_item`, `_owner_sink`, `_commit_item`, `_mark_finished`, `_commit_item_first`, `_fetch_media`, `_check_lock_gate`, `_inject_and_dispatch`, `_ack`), main loop (commit retries between batches) |
+| `batch.py` | Per-batch pipeline (`process_item_batch`, `classify_and_dispatch`, `handle_pause_items`, `process_commands`, `inject_and_dispatch`, `process_text_batch`, `coalesce_messages`, `consume_stranded_pause_flag`) — all take `daemon` as first arg; state stays on the daemon object |
+| `lock_gate.py` | Unlock gate: `process_unlock_attempts`, `check_lock_gate`, `try_passphrase_once` (a guess counts once per item id), `commit_unlocking_items` |
+| `overflow.py` | `apply_overflow_cap` — notice, then commit the dropped items (release them if the notice failed) |
+| `finished_items.py` | `FinishedItems` — items whose side effect happened: never run again in the process, only their commit is retried (backoff; quarantine for a dead-letter) |
 | `restart.py` | `handle_restart_continuation` — the two-phase trigger-file unlink |
-| `item_isolation.py` | `run_one_batch` — settles a failed batch's items one at a time in arrival order (3 solo attempts, then dead-letter with one notice to the item's own conversation) |
+| `item_isolation.py` | `run_one_batch` — settles a failed batch's items one at a time in arrival order (finished items: commit only; others 3 solo attempts, then dead-letter with one notice to the item's own conversation); `retry_due_commits` for the main loop |
 
 ### `claude/` — Claude subprocess I/O + turn lifecycle
 
@@ -901,9 +904,12 @@ Claude responses on restart). `save_state` is atomic (tmp+rename), so
 extra writes are cheap.
 
 - **Send notices before committing.** Unsupported / LOCKED_HELP /
-  overflow — if the send raises, leave the item uncommitted so the
-  transport re-delivers it. Advancing first would silently confirm the
-  update while the user never learns it was dropped.
+  overflow — if the send raises, the item stays uncommitted and the error
+  reaches item isolation (retry, then dead-letter); the overflow notice
+  releases its dropped items for redelivery. Advancing first would
+  silently confirm the update while the user never learns it was dropped;
+  swallowing the error would strand the item (neither committed nor
+  released).
 - **No bulk-commit on batch-level exception; isolate per item.** Items
   that were actually handled already committed themselves via
   `_commit_item` (recorded in `_batch_committed_keys`). `_run_one_batch`

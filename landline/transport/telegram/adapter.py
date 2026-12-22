@@ -15,6 +15,8 @@ outbound spool replayer.
   seeded back at start: a redelivered, already-committed update is
   committed as a skip and never re-run (a launching command behind a held
   cursor must not run twice after a crash or restart).
+- ``commit_item`` raises when the state file could not be written: a
+  commit that is not durable is not a commit.
 - An update whose triage raises ``MAX_TRIAGE_FAILURES`` times is committed
   as a skip, so one poison update cannot hold the cursor.
 - Only the owner chat is served (``chat.id`` compared as an int with the
@@ -49,7 +51,7 @@ from landline.transport.telegram import spool as outbound_spool
 from landline.transport.telegram.download import download_file
 from landline.transport.telegram.health import NetworkOutageLatch, swap_poller
 from landline.transport.telegram.capabilities import TELEGRAM_CAPABILITIES, TRANSPORT_NAME
-from landline.transport.telegram.cursor import ContiguousCursor
+from landline.transport.telegram.cursor import ContiguousCursor, settle_and_persist
 from landline.transport.telegram.parse import (
     ParseSkip,
     extract_user_id,
@@ -129,7 +131,7 @@ class TelegramTransport:
         self._network_latch = NetworkOutageLatch()
         self._cursor = ContiguousCursor()
         self._cursor.seed(
-            context.state.get(SETTLED_AHEAD_STATE_KEY) or [],
+            context.state.get(SETTLED_AHEAD_STATE_KEY),
             context.state.get("last_update_id", 0),
         )
         self._triage_failures: Dict[int, int] = {}
@@ -286,33 +288,30 @@ class TelegramTransport:
         return parsed.item, None
 
     def commit_item(self, item: InboundItem) -> None:
-        """Durably advance the cursor past ``item`` (never redelivered after this)."""
-        self._commit_update_id(int(item.item_id))
+        """Durably advance the cursor past ``item`` (never redelivered after this).
 
-    def _commit_update_id(self, update_id: int) -> None:
+        Raises:
+            OSError: the state file could not be written, so the commit is
+                not durable (a commit-first command then does not run).
+        """
+        if not self._commit_update_id(int(item.item_id)):
+            raise OSError("Telegram cursor state could not be persisted")
+
+    def _commit_update_id(self, update_id: int) -> bool:
         """Settle ``update_id``; advance + persist the cursor as far as is contiguous.
 
-        - The cursor stops below the lowest outstanding (handed out, not yet
-          committed) update, so an earlier item can never be skipped.
-        - Persist on every advance: an unclean exit must never leave Telegram
-          confirmed past the on-disk cursor (duplicate replies on restart).
+        Returns False when the persist failed. The cursor stops below the
+        lowest outstanding (handed out, not yet committed) update, so an
+        earlier item can never be skipped (``cursor.settle_and_persist``).
         """
         self._triage_failures.pop(update_id, None)
-        target = self._cursor.settle(update_id)
-        state = self._context.state
-        settled_ahead = self._cursor.settled_ahead_ids()
-        changed = (state.get(SETTLED_AHEAD_STATE_KEY) or []) != settled_ahead
-        if settled_ahead:
-            state[SETTLED_AHEAD_STATE_KEY] = settled_ahead
-        else:
-            state.pop(SETTLED_AHEAD_STATE_KEY, None)
-        if target is not None and target > state.get("last_update_id", 0):
-            state["last_update_id"] = target
-            changed = True
-        if changed:
-            self._context.persist_state(state)
+        target, persisted = settle_and_persist(
+            self._cursor, self._context.state, update_id,
+            self._context.persist_state, SETTLED_AHEAD_STATE_KEY,
+        )
         if target is not None and self._poller is not None:
             self._poller.advance_processed_cursor(target)
+        return persisted
 
     def _alert_foreign_chat_once(self) -> None:
         """One health alert per process when owner-identity messages arrive from another chat."""

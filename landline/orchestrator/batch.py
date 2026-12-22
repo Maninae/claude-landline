@@ -6,19 +6,29 @@
 - Output always goes through the item's own ``Sink`` (``daemon._sink_for_item``);
   daemon-initiated output with no item goes to ``daemon._owner_sink()``.
 - Commit order is load-bearing: notices go out BEFORE the items they answer
-  are committed, so a failed send leaves them redeliverable.
+  are committed; a failed send raises into item isolation (retry, then
+  dead-letter), never leaving an item neither committed nor released.
+- An item is marked finished (``daemon._mark_finished``) once its side
+  effect happened, so a retry only commits it (``finished_items``).
+- The unlock gate (passphrase tries, LOCKED_HELP) lives in ``lock_gate``.
 """
 
 import time
-from collections import OrderedDict
 from datetime import datetime
 from typing import List, Optional
 
-from landline.config import INJECT_QUEUE_DIR, LOCKED_HELP, TIMEZONE, UNLOCKED_REPLY, USER_NAME
+from landline.config import INJECT_QUEUE_DIR, LOCKED_HELP, TIMEZONE, USER_NAME
 from landline.media.document import process_document_batch
 from landline.media.photo import process_photo_batch
 from landline.media.video import process_video_batch
 from landline.media.voice import process_voice_batch
+from landline.orchestrator.lock_gate import (  # noqa: F401 (re-exported host API)
+    check_lock_gate,
+    commit_unlocking_items,
+    group_by_conversation,
+    process_unlock_attempts,
+    try_passphrase_once,
+)
 from landline.runtime.batch_classifier import classify_items
 from landline.runtime.inject import drain_inject_queue
 from landline.runtime.logging import log
@@ -33,15 +43,6 @@ def _command_name(text: Optional[str]) -> str:
     """The command word only (never its argument text) for a notice."""
     words = (text or "").split()
     return words[0].lower()[:40] if words else "The command"
-
-
-def group_by_conversation(daemon, items: List[InboundItem]) -> "OrderedDict[str, List[InboundItem]]":
-    """Items keyed by their sink's ``conversation_key``, in first-seen order."""
-    groups: "OrderedDict[str, List[InboundItem]]" = OrderedDict()
-    for item in items:
-        key = daemon._sink_for_item(item).conversation_key
-        groups.setdefault(key, []).append(item)
-    return groups
 
 
 def process_item_batch(daemon, items: List[InboundItem]) -> None:
@@ -137,7 +138,7 @@ def consume_stranded_pause_flag(daemon) -> None:
     try:
         sink.send_text(NOTHING_TO_PAUSE_REPLY)
     except Exception as pause_notify_error:
-        log("Failed to send deferred /pause notice: %s" % pause_notify_error)
+        log("Failed to send deferred /pause notice: %s" % type(pause_notify_error).__name__)
 
 
 def handle_pause_items(daemon, pause_items: List[InboundItem], dispatch_pending: bool) -> None:
@@ -177,29 +178,6 @@ def handle_pause_items(daemon, pause_items: List[InboundItem], dispatch_pending:
         # else: the flag was already consumed (e.g. by _finalize_response).
 
 
-def process_unlock_attempts(daemon, unlock_items: List[InboundItem]) -> None:
-    """Passphrases from a dedicated unlock field: never logged, never dispatched.
-
-    - Same replies as a passphrase typed as plain text while locked: a match
-      gets UNLOCKED_REPLY, a miss gets the (batch-coalesced) LOCKED_HELP.
-    - Already unlocked: UNLOCKED_REPLY without checking the passphrase.
-    - The item commits BEFORE the reply: a failed reply must never make the
-      redelivered passphrase run again (it would then be read as a message).
-    """
-    for item in unlock_items:
-        if not daemon.running:
-            break
-        daemon._lock_manager.check_expiry()
-        if daemon._lock_manager.is_locked and not daemon._lock_manager.try_silent_unlock(
-            (item.text or "").strip()
-        ):
-            daemon._check_lock_gate([item])
-            continue
-        daemon._commit_item(item)
-        daemon._dispatcher.last_process_time = time.time()
-        daemon._sink_for_item(item).send_text(UNLOCKED_REPLY)
-
-
 def process_commands(daemon, command_items: List[InboundItem]) -> None:
     """Route slash commands in order; each reply goes to its own conversation.
 
@@ -213,7 +191,7 @@ def process_commands(daemon, command_items: List[InboundItem]) -> None:
         committed_first = daemon._command_router.has_side_effect(item.text)
         if committed_first:
             try:
-                daemon._commit_item(item)
+                daemon._commit_item_first(item)
             except Exception:
                 # Not recorded, so not run: say so, then let the batch retry it.
                 try:
@@ -228,41 +206,6 @@ def process_commands(daemon, command_items: List[InboundItem]) -> None:
         if not committed_first:
             daemon._commit_item(item)
         daemon._dispatcher.last_process_time = time.time()
-
-
-def check_lock_gate(daemon, items: List[InboundItem]) -> bool:
-    """Check lock expiry; when locked, send LOCKED_HELP once per conversation and commit.
-
-    Returns:
-        True if locked (caller bails out), False if unlocked.
-
-    - Coalescing via ``daemon._batch_locked_help_conversations``: a mixed
-      (photo+voice+doc+text) batch gets one LOCKED_HELP per conversation.
-      Outside a batch the tracker is None and every call sends.
-    - Send BEFORE committing: a raised send logs and returns True with
-      nothing committed, so the items are redelivered.
-    - Acks are the caller's job.
-    """
-    daemon._lock_manager.check_expiry()
-    if not daemon._lock_manager.is_locked:
-        return False
-    tracker = daemon._batch_locked_help_conversations
-    for conversation_key, conversation_items in group_by_conversation(daemon, items).items():
-        if not (isinstance(tracker, set) and conversation_key in tracker):
-            try:
-                daemon._sink_for_item(conversation_items[0]).send_text(LOCKED_HELP)
-            except Exception as notify_error:
-                log(
-                    f"Failed to send LOCKED_HELP for {len(conversation_items)} update(s) — "
-                    f"leaving un-advanced for Telegram re-delivery: {notify_error}"
-                )
-                return True
-            if isinstance(tracker, set):
-                tracker.add(conversation_key)
-        for item in conversation_items:
-            daemon._commit_item(item)
-    daemon._dispatcher.last_process_time = time.time()
-    return True
 
 
 def inject_and_dispatch(
@@ -297,6 +240,8 @@ def inject_and_dispatch(
         ack_refs=[item.ack_ref for item in items if item.ack_ref is not None],
     )
     daemon._batch_dispatch_attempted = bool(claude_invoked)
+    # The turn ran: a retry of these items only commits them, never re-dispatches.
+    daemon._mark_finished(items)
     for item in items:
         daemon._commit_item(item)
 
@@ -312,13 +257,8 @@ def process_text_batch(daemon, text_items: List[InboundItem]) -> None:
 
     daemon._lock_manager.check_expiry()
     if daemon._lock_manager.is_locked and len(text_items) == 1:
-        if daemon._lock_manager.try_silent_unlock((text_items[0].text or "").strip()):
-            # Commit before the reply: a redelivered passphrase must not be dispatched.
-            for item in text_items:
-                daemon._commit_item(item)
-            daemon._dispatcher.last_process_time = time.time()
-            daemon._ack(text_items, AckState.CLEARED)
-            sink.send_text(UNLOCKED_REPLY)
+        if try_passphrase_once(daemon, text_items[0]):
+            commit_unlocking_items(daemon, text_items, sink, clear_acks=True)
             return
 
     if daemon._check_lock_gate(text_items):

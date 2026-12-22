@@ -420,3 +420,35 @@ def process_telegram_updates(daemon, updates: List[Dict[str, Any]]) -> None:
 def no_retry_backoff(monkeypatch):
     """Batch-retry backoff is real seconds; tests opt back in with their own patch."""
     monkeypatch.setattr("landline.orchestrator.item_isolation.RETRY_BACKOFF_SECONDS", (0.0, 0.0))
+
+
+@pytest.fixture(autouse=True)
+def track_webchat_writers(monkeypatch):
+    """Record every web chat writer so ``webchat_helpers.read_events`` can flush queued writes.
+
+    Every ``WebChatSink`` write is queued on a background writer; tests that
+    read the log right after a sink call must wait for the queue first.
+    """
+    from landline.tests import webchat_helpers
+    from landline.transport.webchat import background_writer
+
+    real_init = background_writer.OrderedEventWriter.__init__
+
+    def tracking_init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        webchat_helpers.LIVE_WRITERS.add(self)
+
+    monkeypatch.setattr(background_writer.OrderedEventWriter, "__init__", tracking_init)
+    yield
+    for writer in list(webchat_helpers.LIVE_WRITERS):
+        writer.stop()
+    webchat_helpers.LIVE_WRITERS.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_quarantine_imessage(monkeypatch):
+    """The quarantine health alert is a real iMessage; tests record it instead."""
+    sent = []
+    monkeypatch.setattr("landline.orchestrator.item_isolation.send_health_alert",
+                        lambda subject, body: sent.append((subject, body)) or True)
+    yield sent

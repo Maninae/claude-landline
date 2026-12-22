@@ -1,0 +1,104 @@
+"""One ``drain`` pass over the web chat spool: read, map, reject, throttle.
+
+``WebChatTransport.drain`` lists the spool and hands the names here; this
+module turns each file into an ``InboundItem`` or rejects it, and never raises
+for a single file.
+
+- A file it cannot judge is rejected (deleted, reason recorded) through
+  ``spool_disposal``; a pause file is reported back so the transport can
+  signal it once.
+- A file whose rejection itself fails (an unwritable ``inbound/``) is not
+  re-read or re-rejected on every loop: ``RejectRetryThrottle`` skips it for
+  ``REJECT_RETRY_SECONDS`` and logs it once per name.
+- Logs carry counts and kinds only, never text or filenames' content.
+
+Python 3.9, stdlib only.
+"""
+
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Sequence, Tuple
+
+from landline.runtime.logging import log
+from landline.transport.base import InboundItem
+from landline.transport.webchat import spool, spool_disposal
+from landline.transport.webchat.inbound_items import item_from_message
+
+REJECT_RETRY_SECONDS = 60.0
+
+
+class RejectRetryThrottle:
+    """Spool names whose rejection failed: skipped until their retry is due."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._retry_at: Dict[str, float] = {}
+
+    def is_waiting(self, name: str) -> bool:
+        retry_at = self._retry_at.get(name)
+        return retry_at is not None and self._clock() < retry_at
+
+    def record_failure(self, name: str, error: BaseException) -> None:
+        if name not in self._retry_at:
+            log("webchat: could not reject a spool file (%s); retrying it every %.0f s"
+                % (type(error).__name__, REJECT_RETRY_SECONDS))
+        self._retry_at[name] = self._clock() + REJECT_RETRY_SECONDS
+
+    def record_success(self, name: str) -> None:
+        self._retry_at.pop(name, None)
+
+    def forget_missing(self, present: Sequence[str]) -> None:
+        present_names = set(present)
+        for name in list(self._retry_at):
+            if name not in present_names:
+                del self._retry_at[name]
+
+
+def scan_spool_files(
+    inbound_dir: Path,
+    names: Sequence[str],
+    is_in_flight: Callable[[str], bool],
+    throttle: RejectRetryThrottle,
+) -> Tuple[List[Tuple[str, InboundItem]], List[str]]:
+    """Read every name not in flight, oldest first.
+
+    Returns:
+        ``(name, item)`` pairs for the valid files, and the names of pause files among them.
+    """
+    throttle.forget_missing(names)
+    found: List[Tuple[str, InboundItem]] = []
+    pause_names: List[str] = []
+    rejected_count = 0
+    for name in names:
+        if is_in_flight(name) or throttle.is_waiting(name):
+            continue
+        try:
+            message = spool.read_spool_file(inbound_dir, name)
+            item = item_from_message(message)
+        except FileNotFoundError:
+            continue
+        except Exception as rejection:
+            reason = rejection.args[0] if isinstance(rejection, spool.SpoolRejected) else "unreadable"
+            try:
+                spool_disposal.reject_spool_file(inbound_dir, name, reason)
+                throttle.record_success(name)
+            except Exception as reject_error:
+                throttle.record_failure(name, reject_error)
+            rejected_count += 1
+            continue
+        if spool.is_pause_message(message):
+            pause_names.append(name)
+        found.append((name, item))
+    if rejected_count:
+        log("webchat: rejected %d malformed spool file(s)" % rejected_count)
+        try:
+            spool_disposal.prune_rejected_dir(inbound_dir)
+        except OSError as prune_error:
+            log("webchat: pruning rejected/ failed: %s" % type(prune_error).__name__)
+    if found:
+        kind_counts: Dict[str, int] = {}
+        for _, item in found:
+            kind_counts[item.kind.value] = kind_counts.get(item.kind.value, 0) + 1
+        log("webchat: drained %d item(s): %s" % (len(found), ", ".join(
+            "%s=%d" % (kind, count) for kind, count in sorted(kind_counts.items()))))
+    return found, pause_names

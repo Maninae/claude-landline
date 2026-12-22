@@ -1590,8 +1590,8 @@ class TestNotifyAdvanceOrdering:
             "from": {"id": int(FAKE_CHAT_ID)},
             "date": int(time.time()),
         }}
-        with patch("landline.orchestrator.daemon.save_state"):
-            process_telegram_updates(daemon, [update])
+        with patch("landline.orchestrator.daemon.save_state"), pytest.raises(RuntimeError):
+            process_telegram_updates(daemon, [update])   # r3 S9: raised into item isolation
         # Send was attempted.
         mocks["send_response"].assert_called_once()
         # Cursor MUST NOT have advanced — the failure path must leave the
@@ -1608,8 +1608,8 @@ class TestNotifyAdvanceOrdering:
             "date": int(time.time()),
             "video": {"file_id": "fake", "duration": 1},
         }}
-        with patch("landline.orchestrator.daemon.save_state"):
-            process_telegram_updates(daemon, [update])
+        with patch("landline.orchestrator.daemon.save_state"), pytest.raises(RuntimeError):
+            process_telegram_updates(daemon, [update])   # r3 S9: raised into item isolation
         mocks["send_response"].assert_called_once()
         assert daemon.state["last_update_id"] == 0
 
@@ -1635,8 +1635,9 @@ class TestNotifyAdvanceOrdering:
         daemon._lock_manager._lock_state = "locked"
         update = make_telegram_update(80, "hello while locked")
         with patch("landline.orchestrator.daemon.save_state"), \
-             patch("landline.orchestrator.batch.drain_inject_queue", return_value=("", [])):
-            process_telegram_updates(daemon, [update])
+             patch("landline.orchestrator.batch.drain_inject_queue", return_value=("", [])), \
+             pytest.raises(RuntimeError):
+            process_telegram_updates(daemon, [update])   # r3 S9: raised into item isolation
         # LOCKED_HELP was attempted.
         mocks["send_response"].assert_called_once()
         text_sent = mocks["send_response"].call_args[0][2]

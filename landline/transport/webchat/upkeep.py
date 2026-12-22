@@ -26,11 +26,9 @@ def publish_lock_state(sink: WebChatSink, observe: Callable[[], str]) -> None:
 
 
 def close_turns_left_open(sink: WebChatSink, reason: str) -> None:
-    """End every turn the log still shows open (a stop mid-turn)."""
+    """Queue the end of every turn the log still shows open (a stop mid-turn, a lost end)."""
     try:
-        closed = sink.close_open_turns(reason)
-        if closed:
-            log("webchat: closed %d turn(s) left open by the last run" % closed)
+        sink.close_open_turns(reason)
     except Exception as close_error:
         log("webchat: closing open turns failed: %s" % type(close_error).__name__)
 

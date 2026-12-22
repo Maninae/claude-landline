@@ -250,7 +250,9 @@ class TransportContext:
     """Shared core state a transport may persist into (Telegram: the cursor).
 
     Attributes:
-        state / persist_state: the daemon state dict and its saver.
+        state / persist_state: the daemon state dict and its saver; the saver
+            returns False when the write failed (None from a test double
+            counts as written).
         lock_state: OPTIONAL read of the session lock with unlock expiry
             applied: returns ``"locked"`` or ``"unlocked"``. Read-only, cheap,
             safe from any thread (the web chat's poll thread calls it). None
@@ -260,7 +262,7 @@ class TransportContext:
     """
 
     state: Dict[str, Any]
-    persist_state: Callable[[Dict[str, Any]], None]
+    persist_state: Callable[[Dict[str, Any]], Optional[bool]]
     lock_state: Optional[Callable[[], str]] = None
 
 

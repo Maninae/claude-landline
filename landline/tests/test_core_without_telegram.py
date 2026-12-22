@@ -116,10 +116,12 @@ class TestLockGate:
         assert (["ack-1", "ack-2"], AckState.CLEARED) in transport.acks()
         assert (["ack-3"], AckState.CLEARED) in transport.acks()
 
-    def test_locked_help_send_failure_leaves_items_uncommitted(self, core):
+    def test_locked_help_send_failure_raises_and_leaves_items_uncommitted(self, core):
+        # r3 S9: raised into item isolation, never left neither committed nor released.
         daemon, transport, _ = core
         transport.sink_for(FAKE_OWNER_CONVERSATION).fail_send_text = True
-        daemon._process_item_batch([make_item(1, text="a")])
+        with pytest.raises(RuntimeError):
+            daemon._process_item_batch([make_item(1, text="a")])
         assert transport.committed_ids() == []
 
     def test_mixed_media_batch_gets_one_locked_help(self, core):

@@ -7,8 +7,8 @@
   dispatcher can mark it DONE).
 - Transport-local skips (edits, anonymous or non-owner senders) never reach
   here: the transport consumed them during ``drain()``.
-- Every notice is sent BEFORE the item is committed, so a failed send leaves
-  it uncommitted for redelivery.
+- Every notice is sent BEFORE the item is committed; a failed send raises
+  into item isolation (retry, then dead-letter).
 - ``video_note`` arrives as VOICE (the voice pipeline transcribes it), and a
   video-mimed document arrives as VIDEO: the transport's parser decides kinds.
 - The core never reads ``InboundItem.native``; everything here works from the
@@ -84,18 +84,17 @@ def is_acceptable_document(media: Optional[MediaRef]) -> bool:
 def send_unsupported_notice(daemon, item: InboundItem, has_media: bool) -> None:
     """Tell the sender we cannot process ``item``, then commit it.
 
-    - A raised send leaves the item uncommitted so the transport redelivers
-      it rather than dropping it silently.
+    - A raised send propagates (logged by class) into item isolation, which
+      retries the item and dead-letters it after repeated failures: it is
+      never left neither committed nor released.
     """
     notice = UNSUPPORTED_WITH_MEDIA_NOTICE if has_media else UNSUPPORTED_NOTICE
     try:
         daemon._sink_for_item(item).send_text(notice)
     except Exception as notify_error:
-        log(
-            f"Failed to send non-text skip notice for update {item.item_id} — "
-            f"leaving un-advanced for Telegram re-delivery: {notify_error}"
-        )
-        return
+        log(f"Failed to send the unsupported notice for item {item.item_id}: "
+            f"{type(notify_error).__name__}")
+        raise
     daemon._commit_item(item)
 
 

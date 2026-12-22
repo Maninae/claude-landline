@@ -12,8 +12,8 @@ File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock", "client_msg_id": str,
 - Everything here is stateless: the transport owns in-flight bookkeeping.
 - A file that is not a private regular file (symlink, fifo, other owner,
   group/other bits), oversize, not JSON (NaN/Infinity included), wrong
-  version, with a bad id, a non-finite or implausible ``received_at``, or
-  text that cannot be encoded as UTF-8 (lone surrogates) is rejected. ANY
+  version, with a bad id, a non-finite or implausible ``received_at``, an
+  ``unlock`` more than ``MAX_UNLOCK_AGE_SECONDS`` from now, or text that cannot be encoded as UTF-8 (lone surrogates) is rejected. ANY
   unexpected error while reading or validating is a rejection too, so one
   file can never wedge the drain. The reason is a fixed short label.
 - Rejected files are deleted; only a reason + timestamp record is kept (see
@@ -48,6 +48,8 @@ MAX_REJECTED_FILES = 50
 # day ahead of this machine's clock.
 MIN_RECEIVED_AT_EPOCH = 946684800.0
 MAX_RECEIVED_AT_FUTURE_SECONDS = 86400.0
+# An unlock is only honoured close to when it was typed (either side of now).
+MAX_UNLOCK_AGE_SECONDS = 300.0
 
 KIND_TEXT = "text"
 KIND_PAUSE = "pause"
@@ -254,6 +256,8 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
         MIN_RECEIVED_AT_EPOCH <= received_at <= time.time() + MAX_RECEIVED_AT_FUTURE_SECONDS
     ):
         raise SpoolRejected("bad_received_at")
+    if kind == KIND_UNLOCK and abs(time.time() - received_at) > MAX_UNLOCK_AGE_SECONDS:
+        raise SpoolRejected("stale_unlock")
     user_msg_seq = payload.get("user_msg_seq")
     if user_msg_seq is not None and (isinstance(user_msg_seq, bool) or not isinstance(user_msg_seq, int)):
         raise SpoolRejected("bad_user_msg_seq")

@@ -2,6 +2,8 @@
 
 import json
 import os
+import time
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -33,12 +35,16 @@ def write_spool_file(
     mode: int = 0o600,
     filename: Optional[str] = None,
 ) -> Path:
-    """Write one spool file the way the web app does (staging + atomic replace)."""
+    """Write one spool file the way the web app does (staging + atomic replace).
+
+    An ``unlock`` gets the current time as ``received_at`` (the daemon
+    rejects unlocks that are not recent); its filename keeps ``epoch_ms``.
+    """
     payload: Dict[str, Any] = {
         "v": 1,
         "kind": kind,
         "client_msg_id": client_msg_id,
-        "received_at": epoch_ms / 1000.0,
+        "received_at": time.time() if kind == "unlock" else epoch_ms / 1000.0,
         "user_msg_seq": None,
     }
     if kind != "pause":
@@ -59,7 +65,18 @@ def write_spool_file(
     return final_path
 
 
+# Every OrderedEventWriter built during a test (filled by conftest.track_webchat_writers).
+LIVE_WRITERS: "weakref.WeakSet" = weakref.WeakSet()
+
+
+def flush_webchat_writers(timeout: float = 5.0) -> None:
+    """Wait for every queued web chat write to land (sink writes are asynchronous)."""
+    for writer in list(LIVE_WRITERS):
+        writer.flush(timeout)
+
+
 def read_events(chat_dir: Path) -> List[Dict[str, Any]]:
+    flush_webchat_writers()
     return list(event_log.iter_log_events(chat_dir / event_log.LOG_FILENAME))
 
 

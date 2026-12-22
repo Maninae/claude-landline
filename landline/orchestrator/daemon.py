@@ -7,9 +7,11 @@
   leaves through ``Sink``s.
 - Sibling modules take the daemon as their first arg: ``batch.py`` (per-batch
   pipeline), ``restart.py`` (restart continuation).
-- The host API below (``_sink_for_item``, ``_commit_item``, ``_fetch_media``,
-  ``_check_lock_gate``, ``_inject_and_dispatch``, ``_ack``) is what the media
-  handlers in ``landline.media`` call.
+- The host API below (``_sink_for_item``, ``_commit_item``, ``_mark_finished``,
+  ``_commit_item_first``, ``_fetch_media``, ``_check_lock_gate``,
+  ``_inject_and_dispatch``, ``_ack``) is what the media handlers in
+  ``landline.media`` call. ``_commit_item`` marks the item finished first:
+  from then on only its commit is retried (``finished_items``).
 - Daemon-initiated output (overflow, internal error, restart continuation,
   a stranded /pause with no item) goes to the primary transport's owner
   conversation.
@@ -28,13 +30,14 @@ from landline.claude.pause_flag import PauseFlag
 from landline.config import (
     COALESCENCE_WINDOW_SECONDS,
     INJECT_QUEUE_DIR,
-    MAX_QUEUED_UPDATES,
     STARTUP_DELAY,
 )
 from landline.media.cache import MediaCacheSweeper, sweep_media_caches
 from landline.orchestrator import batch
 from landline.orchestrator import item_isolation
+from landline.orchestrator import overflow
 from landline.orchestrator import restart
+from landline.orchestrator.finished_items import FinishedItems
 from landline import claude as claude_facade
 from landline.runtime import notifications
 from landline.runtime.commands import CommandRouter
@@ -56,8 +59,6 @@ WAKE_WAIT_SECONDS = 1.0
 
 # Re-exported: the one notice a dead-lettered (poison) item earns.
 DEAD_LETTER_NOTICE = item_isolation.DEAD_LETTER_NOTICE
-# Longest exception text a log line may carry.
-MAX_LOGGED_ERROR_CHARS = 200
 
 
 def _reset_persistent_claude_for_new() -> None:
@@ -135,6 +136,10 @@ class LandlineDaemon:
         # (transport, item_id) committed during the current main-loop batch;
         # the batch-error path releases every item NOT in here.
         self._batch_committed_keys: Optional[Set[Tuple[str, str]]] = None
+        # Items whose side effect happened: from then on only their commit is retried.
+        self._finished_items = FinishedItems()
+        # Items whose passphrase guess was already counted (never counted twice).
+        self._counted_passphrase_guesses: Set[Tuple[str, str]] = set()
 
         self._dispatcher = ClaudeDispatcher(
             state=self.state,
@@ -167,9 +172,13 @@ class LandlineDaemon:
 
     # State + lifecycle
 
-    def _persist_state(self, state: Optional[Dict[str, Any]] = None) -> None:
-        """Write the state file (looked up at call time so tests can patch ``save_state``)."""
-        save_state(self.state if state is None else state)
+    def _persist_state(self, state: Optional[Dict[str, Any]] = None) -> bool:
+        """Write the state file; False when it could not be written.
+
+        ``save_state`` is looked up at call time so tests can patch it; a
+        patched one returning None counts as written.
+        """
+        return save_state(self.state if state is None else state) is not False
 
     def _shutdown(self, signum: int, frame: Any) -> None:
         log(f"Shutdown signal received ({signum})")
@@ -236,9 +245,20 @@ class LandlineDaemon:
         primary = self._primary_transport
         return primary.sink_for(primary.owner_conversation_id())
 
+    def _mark_finished(self, items: Sequence[InboundItem]) -> None:
+        """``items``' side effect happened: a retry or redelivery only commits them."""
+        self._finished_items.mark(items)
+
     def _commit_item(self, item: InboundItem) -> None:
-        """Durably mark ``item`` processed and record it on the batch tracker."""
+        """Durably mark ``item`` processed (finished first) and record it on the batch tracker."""
+        self._finished_items.mark([item])
+        self._commit_item_first(item)
+        self._finished_items.forget(item)
+
+    def _commit_item_first(self, item: InboundItem) -> None:
+        """Commit BEFORE a side effect (launching commands): a failed commit means "not run yet"."""
         self._transport_for(item).commit_item(item)
+        self._counted_passphrase_guesses.discard((item.transport_name, item.item_id))
         # Recorded only once the commit returned: a failed commit stays retryable.
         if self._batch_committed_keys is not None:
             self._batch_committed_keys.add((item.transport_name, item.item_id))
@@ -293,7 +313,7 @@ class LandlineDaemon:
             try:
                 items.extend(transport.drain())
             except Exception as drain_error:
-                log(f"Transport {transport.name} drain failed: {drain_error}")
+                log(f"Transport {transport.name} drain failed: {type(drain_error).__name__}")
         return items
 
     def _check_transport_health(self) -> None:
@@ -302,57 +322,11 @@ class LandlineDaemon:
             try:
                 transport.check_health()
             except Exception as health_error:
-                log(f"Transport {transport.name} health check failed: {health_error}")
+                log(f"Transport {transport.name} health check failed: {type(health_error).__name__}")
 
     def _apply_overflow_cap(self, items: List[InboundItem]) -> List[InboundItem]:
-        """Keep the first ``MAX_QUEUED_UPDATES`` items; notify, then commit the rest.
-
-        - One budget across every kind and transport, so photo spam can't
-          bypass it. Counts items only: transport-local skips are consumed
-          during drain and never use the budget.
-        - The notice goes to the owner conversation AND to every other
-          conversation that lost items (each transport's own owner), never to
-          a stranger (drained items are owner-verified).
-        - The owner notice is sent BEFORE committing the dropped items; if it
-          fails nothing is committed. Other conversations' notices are best effort.
-        """
-        if len(items) <= MAX_QUEUED_UPDATES:
-            return items
-        dropped = items[MAX_QUEUED_UPDATES:]
-        notice = (
-            f"(Received {len(items)} messages while busy — "
-            f"processing the first {MAX_QUEUED_UPDATES}, "
-            f"dropped {len(dropped)}.)"
-        )
-        owner_sink = self._owner_sink()
-        try:
-            owner_sink.send_text(notice)
-        except Exception as overflow_notify_error:
-            log(
-                f"CRITICAL: Failed to send overflow notice — leaving {len(dropped)} "
-                f"dropped updates un-advanced for re-delivery: "
-                f"{type(overflow_notify_error).__name__}: "
-                f"{str(overflow_notify_error)[:MAX_LOGGED_ERROR_CHARS]}"
-            )
-            return items[:MAX_QUEUED_UPDATES]
-        notified_keys = {owner_sink.conversation_key}
-        for dropped_item in dropped:
-            sink = self._sink_for_item(dropped_item)
-            if sink.conversation_key in notified_keys:
-                continue
-            notified_keys.add(sink.conversation_key)
-            try:
-                sink.send_text(notice)
-            except Exception as notify_error:
-                log(f"Overflow notice to {dropped_item.transport_name} failed: "
-                    f"{type(notify_error).__name__}")
-        for dropped_item in dropped:
-            try:
-                self._commit_item(dropped_item)
-            except Exception as commit_error:
-                log(f"Overflow commit failed for {dropped_item.transport_name}:"
-                    f"{dropped_item.item_id}: {type(commit_error).__name__}")
-        return items[:MAX_QUEUED_UPDATES]
+        """Keep the first ``MAX_QUEUED_UPDATES`` items (see ``overflow.apply_overflow_cap``)."""
+        return overflow.apply_overflow_cap(self, items)
 
     def _run_one_batch(self, items: List[InboundItem]) -> None:
         """Process ``items`` with per-item failure isolation (see ``item_isolation``).
@@ -394,6 +368,7 @@ class LandlineDaemon:
                 self._wake_event.wait(WAKE_WAIT_SECONDS)
                 self._wake_event.clear()
                 self._check_transport_health()
+                item_isolation.retry_due_commits(self)
                 items = self._drain_all()
                 if not items:
                     continue

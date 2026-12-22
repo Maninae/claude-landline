@@ -20,15 +20,18 @@ conversation (``"owner"``).
   most once per ``LOCK_CHECK_INTERVAL_SECONDS``, so an unlock or relock shows
   within ~1 s even while the main loop is busy in a Claude turn. This is the
   ONLY writer of lock state; no sink infers it from message text.
-- At start, any turn the log still shows open (a stop mid-turn) is closed
-  with a ``turn_end`` carrying ``meta.reason = "restart"``.
+- At start (and on every recovery: ``"recovered"``), any turn the log still
+  shows open is closed with a ``turn_end`` carrying ``meta.reason =
+  "restart"``. ``stop`` ends the live turn, clears open receipts, and flushes
+  the sinks' ordered writers (bounded by ``WRITER_FLUSH_SECONDS``).
 - Privacy: ``drain`` checks the chat dir and spool dirs before reading, and
-  the poll thread re-checks every ``PRIVACY_RECHECK_SECONDS``. Only a real
+  the poll thread re-checks every ``PRIVACY_RECHECK_SECONDS``. A real
   refusal (mode, owner, symlink) makes the transport inert; other errors are
-  retried on the next tick. While inert the poll thread keeps re-checking
-  every ``INERT_RECHECK_SECONDS`` and recovers when the dirs are private
-  again. Going inert publishes "locked" (best effort) and tells the owner
-  once per episode (``TransportHooks.notify_owner``).
+  retried on the next tick, and a long streak of them goes inert too. While
+  inert the poll thread keeps re-checking every ``INERT_RECHECK_SECONDS`` and
+  recovers when the dirs are private again. Going inert publishes "locked"
+  (best effort) and tells the owner at most once per episode and per
+  cool-down (``TransportHooks.notify_owner``).
 - ``drain`` contains every per-file failure: a file it cannot judge is
   rejected, never raised.
 - Logs carry counts, kinds and item ids only, never text or passphrases.
@@ -48,9 +51,9 @@ from landline.transport.base import (
     TransportContext,
     TransportHooks,
 )
-from landline.transport.webchat import event_log, spool, spool_disposal, upkeep
-from landline.transport.webchat.inbound_items import item_from_message
+from landline.transport.webchat import drain_scan, spool, spool_disposal, upkeep
 from landline.transport.webchat.privacy_lifecycle import (  # noqa: F401 (re-exported constants)
+    INERT_OWNER_NOTICE,
     PRIVACY_RECHECK_SECONDS,
     RESTART_TURN_END_REASON,
     PrivacyLifecycleMixin,
@@ -64,6 +67,8 @@ from landline.transport.webchat.sink import WebChatSink
 
 POLL_THREAD_JOIN_SECONDS = 2.0
 LOCK_CHECK_INTERVAL_SECONDS = 1.0
+# Bounded wait at stop for queued chat writes to land.
+WRITER_FLUSH_SECONDS = 3.0
 
 
 class WebChatTransport(PrivacyLifecycleMixin):
@@ -103,7 +108,10 @@ class WebChatTransport(PrivacyLifecycleMixin):
         self._inert_lock = threading.Lock()
         self._inert_notified = False
         self._privacy_error_streak = False
+        self._privacy_error_count = 0
+        self._last_inert_notice_at: Optional[float] = None
         self._open_turns_repaired = False
+        self._reject_throttle = drain_scan.RejectRetryThrottle()
 
     @property
     def is_inert(self) -> bool:
@@ -125,7 +133,7 @@ class WebChatTransport(PrivacyLifecycleMixin):
         if status == upkeep.PRIVACY_OK:
             self._become_active()
         elif status == upkeep.PRIVACY_REFUSED:
-            self._go_inert()
+            self._go_inert(INERT_OWNER_NOTICE)
         else:
             self._inert = True   # transient: the first poll tick retries
             log("webchat: chat dir not ready yet; retrying")
@@ -142,10 +150,25 @@ class WebChatTransport(PrivacyLifecycleMixin):
         self._stop_event.set()
 
     def stop(self) -> None:
+        """Join the poll thread, end a turn cut off by the stop, then let queued writes land (bounded).
+
+        Shutdown closes the core's senders before a running turn's end is
+        queued, so the transport ends it itself (reason "restart") and
+        clears receipts left at RECEIVED.
+        """
         self._stop_event.set()
         thread = self._poll_thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=POLL_THREAD_JOIN_SECONDS)
+        with self._sinks_lock:
+            sinks = list(self._sinks.values())
+        deadline = self._monotonic() + WRITER_FLUSH_SECONDS
+        for sink in sinks:
+            sink.end_at_stop(RESTART_TURN_END_REASON)
+        for sink in sinks:
+            if not sink.flush(max(0.0, deadline - self._monotonic())):
+                log("webchat: %d chat write(s) not landed at stop" % sink.writer.pending_count)
+            sink.writer.stop()
 
     # Poll thread (pause fast path + wake)
 
@@ -216,44 +239,17 @@ class WebChatTransport(PrivacyLifecycleMixin):
                 log("webchat: cannot list spool: %s" % type(listing_error).__name__)
             return []
         self._listing_error_logged = False
-        items: List[InboundItem] = []
-        rejected_count = 0
-        for name in names:
-            with self._lock:
-                if name in self._in_flight:
-                    continue
-            try:
-                message = spool.read_spool_file(self.inbound_dir, name)
-                item = item_from_message(message)
-            except FileNotFoundError:
-                continue
-            except Exception as rejection:
-                reason = rejection.args[0] if isinstance(rejection, spool.SpoolRejected) else "unreadable"
-                try:
-                    spool_disposal.reject_spool_file(self.inbound_dir, name, reason)
-                except Exception as reject_error:
-                    log("webchat: could not reject a spool file: %s" % type(reject_error).__name__)
-                rejected_count += 1
-                continue
-            if spool.is_pause_message(message):
-                # Drain can beat the poll thread to a new file while idle.
-                self._signal_pause_once(name)
-            with self._lock:
-                self._in_flight.add(name)
-            items.append(item)
-        if rejected_count:
-            log("webchat: rejected %d malformed spool file(s)" % rejected_count)
-            try:
-                spool_disposal.prune_rejected_dir(self.inbound_dir)
-            except OSError as prune_error:
-                log("webchat: pruning rejected/ failed: %s" % type(prune_error).__name__)
-        if items:
-            kind_counts: Dict[str, int] = {}
-            for item in items:
-                kind_counts[item.kind.value] = kind_counts.get(item.kind.value, 0) + 1
-            log("webchat: drained %d item(s): %s" % (len(items), ", ".join(
-                "%s=%d" % (kind, count) for kind, count in sorted(kind_counts.items()))))
-        return items
+        found, pause_names = drain_scan.scan_spool_files(
+            self.inbound_dir, names, self._is_in_flight, self._reject_throttle)
+        for name in pause_names:
+            self._signal_pause_once(name)   # drain can beat the poll thread to a new file
+        with self._lock:
+            self._in_flight.update(name for name, _ in found)
+        return [item for _, item in found]
+
+    def _is_in_flight(self, name: str) -> bool:
+        with self._lock:
+            return name in self._in_flight
 
     def has_pending(self) -> bool:
         """True when the spool holds a file not yet handed out."""

@@ -2,6 +2,10 @@
 
 - ``daemon.py``: the coordinator (state, host API, main loop).
 - ``batch.py``: classify + process one drained batch of ``InboundItem``s.
+- ``lock_gate.py``: passphrase tries, unlock replies, LOCKED_HELP.
+- ``overflow.py``: the per-batch item cap.
+- ``item_isolation.py`` + ``finished_items.py``: per-item failure isolation,
+  commit-only retries for finished items.
 - ``restart.py``: the restart-continuation two-phase commit.
 
 Tests patch names on the module that uses them (e.g.

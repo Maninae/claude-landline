@@ -97,26 +97,28 @@ class TestContent:
         sink.send_text_delta("partial", "bubble")
         assert read_events(chat_dir) == []
 
-    def test_send_text_raises_on_disk_error(self, sink, chat_dir):
+    def test_send_text_never_raises_and_lands_once_private_again(self, sink, chat_dir):
         os.chmod(str(chat_dir), 0o755)  # no longer private: the log helper refuses
         try:
-            with pytest.raises(PermissionError):
-                sink.send_text("hi")
+            sink.send_text("hi")            # queued, never raised
+            assert sink.flush(0.3) is False  # still retrying, in order
         finally:
             os.chmod(str(chat_dir), 0o700)
+        assert sink.flush()
+        assert [event["body"] for event in read_events(chat_dir)] == ["hi"]
 
 
 class TestFireAndForget:
     def test_ack_event(self, sink, chat_dir):
         sink.ack(["c1", "c2"], AckState.RECEIVED)
-        assert sink.receipt_writer.wait_idle()
+        assert sink.flush()
         event = only_event(chat_dir)
         assert event["type"] == "ack"
         assert event["meta"] == {"client_msg_ids": ["c1", "c2"], "state": "received"}
 
     def test_empty_ack_writes_nothing(self, sink, chat_dir):
         sink.ack([], AckState.DONE)
-        assert sink.receipt_writer.wait_idle()
+        assert sink.flush()
         assert read_events(chat_dir) == []
 
     def test_typing_rate_limited(self, sink, chat_dir, clock):
@@ -127,7 +129,7 @@ class TestFireAndForget:
         sink.send_typing()
         clock.now += 0.2
         sink.send_typing()
-        assert sink.receipt_writer.wait_idle()
+        assert sink.flush()
         typing = [event for event in read_events(chat_dir) if event["type"] == "typing"]
         assert len(typing) == 2
         assert all(event["turn_id"] == "cccccccccccc" for event in typing)
@@ -150,9 +152,10 @@ class TestFireAndForget:
         os.chmod(str(chat_dir), 0o755)
         try:
             call(sink)
-            assert sink.receipt_writer.wait_idle()
+            sink.flush(0.3)
         finally:
             os.chmod(str(chat_dir), 0o700)
+        assert sink.flush()
         assert "PermissionError" in (tmp_path / "daemon.log").read_text()
 
 
@@ -213,7 +216,9 @@ class TestPublishLockState:
         assert lock_values == ["locked", "unlocked"]
 
     def test_seeds_from_the_log_after_a_restart(self, chat_dir, clock):
-        WebChatSink(chat_dir, "owner", clock=clock).publish_lock_state("unlocked")
+        first = WebChatSink(chat_dir, "owner", clock=clock)
+        first.publish_lock_state("unlocked")
+        assert first.flush()
         restarted = WebChatSink(chat_dir, "owner", clock=clock)
         assert restarted.publish_lock_state("unlocked") is False
         assert restarted.publish_lock_state("locked") is True
@@ -258,6 +263,7 @@ class TestR1Bodies:
         with pytest.MonkeyPatch.context() as patcher:
             patcher.setattr(event_log, "append_event", refuse_bubbles)
             sink.send_text("will not fit")
+            assert sink.flush()
         event = only_event(chat_dir)
         assert event["type"] == "notice"
         assert event["meta"] == {"level": "warning"}
@@ -269,12 +275,15 @@ class TestR1S4CloseOpenTurns:
         sink.turn_boundary("aaaaaaaaaaaa", True)
         sink.turn_boundary("aaaaaaaaaaaa", False)
         sink.turn_boundary("bbbbbbbbbbbb", True)   # daemon stopped here
+        assert sink.flush()
         fresh = WebChatSink(chat_dir, "owner", clock=clock)
-        assert fresh.close_open_turns("restart") == 1
+        fresh.close_open_turns("restart")
         last = read_events(chat_dir)[-1]
         assert last["type"] == "turn_end" and last["turn_id"] == "bbbbbbbbbbbb"
         assert last["meta"] == {"reason": "restart"}
-        assert fresh.close_open_turns("restart") == 0
+        count = len(read_events(chat_dir))
+        fresh.close_open_turns("restart")
+        assert len(read_events(chat_dir)) == count
 
 
 class TestR2S6ReceiptsOffTheCaller:
@@ -291,26 +300,28 @@ class TestR2S6ReceiptsOffTheCaller:
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
-        assert sink.receipt_writer.wait_idle()
+        assert sink.flush()
 
     def test_r2_s6_receipts_keep_their_order(self, sink, chat_dir):
         for index in range(20):
             sink.ack(["c%d" % index], AckState.RECEIVED)
-        assert sink.receipt_writer.wait_idle()
+        assert sink.flush()
         assert [e["meta"]["client_msg_ids"][0] for e in read_events(chat_dir)] == ["c%d" % i for i in range(20)]
 
-    def test_r2_s6_lock_timeout_on_send_text_is_raised_not_turned_into_a_notice(self, sink, chat_dir):
+    def test_r2_s6_lock_timeout_on_send_text_is_retried_not_turned_into_a_notice(self, sink, chat_dir):
         from landline.transport.webchat import event_log
 
         real_append = event_log.append_event
+        busy_left = [2]
 
         def busy_for_bubbles(chat_dir_arg, event_type, origin, **fields):
-            if event_type == "bubble_final":
+            if event_type == "bubble_final" and busy_left[0]:
+                busy_left[0] -= 1
                 raise event_log.ChatEventLogLockTimeout("busy")
             return real_append(chat_dir_arg, event_type, origin, **fields)
 
         with pytest.MonkeyPatch.context() as patcher:
             patcher.setattr(event_log, "append_event", busy_for_bubbles)
-            with pytest.raises(event_log.ChatEventLogLockTimeout):
-                sink.send_text("hello")
-        assert read_events(chat_dir) == []   # no "could not be stored" notice for a busy lock
+            sink.send_text("hello")          # never raised to the caller
+            assert sink.flush()
+        assert [(e["type"], e.get("body")) for e in read_events(chat_dir)] == [("bubble_final", "hello")]

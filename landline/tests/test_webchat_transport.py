@@ -82,7 +82,9 @@ class TestDrainMapping:
         assert item.conversation_id == OWNER_CONVERSATION_ID
         assert item.sender_identity == SENDER_IDENTITY
         assert item.transport_name == "webchat"
-        assert item.received_at_epoch == pytest.approx(1797800000.0)
+        # An unlock must be recent (n25), so the helper stamps it with the current time.
+        expected_received_at = time.time() if kind == "unlock" else 1797800000.0
+        assert item.received_at_epoch == pytest.approx(expected_received_at, abs=60)
 
     def test_oldest_first(self, started, chat_dir):
         transport, _ = started
@@ -395,8 +397,8 @@ class TestR1Upkeep:
         transport, _ = started
         write_spool_file(chat_dir, "goodgood01", epoch_ms=1797800000002)
         write_spool_file(chat_dir, "poison0001", epoch_ms=1797800000001)
-        from landline.transport.webchat import transport as transport_module
-        real_map = transport_module.item_from_message
+        from landline.transport.webchat import drain_scan as drain_scan_module
+        real_map = drain_scan_module.item_from_message
 
         def explode_on_poison(message):
             if message.client_msg_id == "poison0001":
@@ -404,7 +406,7 @@ class TestR1Upkeep:
             return real_map(message)
 
         with pytest.MonkeyPatch.context() as patcher:
-            patcher.setattr(transport_module, "item_from_message", explode_on_poison)
+            patcher.setattr(drain_scan_module, "item_from_message", explode_on_poison)
             items = transport.drain()
         assert [item.ack_ref for item in items] == ["goodgood01"]
         assert spool_filename("poison0001") not in spool.list_spool_names(chat_dir / "inbound")

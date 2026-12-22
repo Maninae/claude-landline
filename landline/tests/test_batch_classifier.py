@@ -145,13 +145,15 @@ class TestInlineNotices:
             ("commit", "3", "3"),
         ]
 
-    def test_unsupported_notice_failure_leaves_item_uncommitted(self):
+    def test_unsupported_notice_failure_raises_and_leaves_item_uncommitted(self):
+        # r3 S9: raised into item isolation (retry, then dead-letter), never stranded.
         daemon, transport = _make_daemon()
         transport.sink_for("owner-conv").fail_send_text = True
         with patch("landline.runtime.batch_classifier.log") as mock_log:
-            classify_items(daemon, [make_item(4, kind=InboundKind.UNSUPPORTED)])
+            with pytest.raises(RuntimeError):
+                classify_items(daemon, [make_item(4, kind=InboundKind.UNSUPPORTED)])
         assert transport.committed_ids() == []
-        assert "Failed to send non-text skip notice for update 4" in mock_log.call_args[0][0]
+        assert "Failed to send the unsupported notice for item 4: RuntimeError" in mock_log.call_args[0][0]
 
     def test_too_long_text_notice_then_commit(self):
         daemon, transport = _make_daemon()

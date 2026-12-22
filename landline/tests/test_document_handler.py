@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from landline.media.document import dispatch_document, process_document_batch
 from landline.media.extract import ExtractionResult
 from landline.tests.media_items import (
@@ -956,8 +958,8 @@ class TestDispatchArchiveNoticeSendFailure:
     """
 
     def test_dir_prep_send_failure_does_not_advance_cursor(self, tmp_path):
-        """dir-prep raises, the notice send raises → item NOT committed
-        (the transport redelivers it)."""
+        """dir-prep raises, the notice send raises → item NOT committed and
+        the error reaches item isolation (r3 S9: never stranded)."""
         daemon = _make_daemon_stub()
         daemon.sink.send_text = MagicMock(
             side_effect=RuntimeError("telegram network out"),
@@ -970,7 +972,7 @@ class TestDispatchArchiveNoticeSendFailure:
             side_effect=OSError("readonly cache"),
         ), patch(
             "landline.media.document.log_conversation",
-        ):
+        ), pytest.raises(RuntimeError):
             dispatch_document(daemon, item_from_message(msg, 95))
         # Notice attempted, failed.
         assert daemon.sink.send_text.call_count == 1
