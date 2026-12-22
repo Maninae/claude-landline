@@ -151,3 +151,52 @@ def test_current_seq_ignores_a_seq_file_ahead_of_the_log(tmp_path):
     event_log.append_event(chat_dir, "notice", "webchat")
     (chat_dir / event_log.SEQ_FILENAME).write_text("9")
     assert event_log.current_seq(chat_dir) == 1
+
+
+def test_torn_tail_is_sealed_and_does_not_swallow_the_next_event(tmp_path):
+    chat_dir = tmp_path / "chat"
+    event_log.append_event(chat_dir, "notice", "webchat", body="one")
+    with open(chat_dir / event_log.LOG_FILENAME, "ab") as handle:
+        handle.write(b'{"v":1,"seq":2,"ty')
+    appended = event_log.append_event(chat_dir, "notice", "webchat", body="three")
+    seqs = [event["seq"] for event in event_log.iter_log_events(chat_dir / event_log.LOG_FILENAME)]
+    assert appended["seq"] in seqs and seqs[0] == 1
+
+
+def test_rolled_back_seq_file_never_duplicates(tmp_path):
+    chat_dir = tmp_path / "chat"
+    for _ in range(5):
+        event_log.append_event(chat_dir, "notice", "webchat")
+    (chat_dir / event_log.SEQ_FILENAME).write_text("2")
+    assert event_log.append_event(chat_dir, "notice", "webchat")["seq"] == 6
+
+
+def test_lone_surrogate_body_is_stored_readably(tmp_path):
+    chat_dir = tmp_path / "chat"
+    event_log.append_event(chat_dir, "bubble_final", "webchat", body="a\ud800b")
+    events = list(event_log.iter_log_events(chat_dir / event_log.LOG_FILENAME))
+    assert events[0]["body"] == "a?b"
+
+
+def test_compaction_failure_does_not_fail_the_append(tmp_path, monkeypatch):
+    chat_dir = tmp_path / "chat"
+
+    def broken_compaction(_chat_dir):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(event_log, "_compact_locked", broken_compaction)
+    event = event_log.append_event(chat_dir, "user_msg", "webchat", body="kept")
+    assert [e["seq"] for e in event_log.iter_log_events(chat_dir / event_log.LOG_FILENAME)] == [event["seq"]]
+
+
+def test_archive_keeps_the_newest_lock_event(tmp_path, monkeypatch):
+    monkeypatch.setattr(event_log, "COMPACT_THRESHOLD_BYTES", 1000)
+    monkeypatch.setattr(event_log, "ARCHIVE_TRIGGER_BYTES", 500)
+    monkeypatch.setattr(event_log, "ARCHIVE_KEEP_BYTES", 250)
+    chat_dir = tmp_path / "chat"
+    event_log.append_event(chat_dir, "notice", "webchat", body="locked", meta={"lock": "locked"})
+    for _ in range(30):
+        event_log.append_event(chat_dir, "user_msg", "webchat", body="y" * 80)
+    events = list(event_log.iter_log_events(chat_dir / event_log.LOG_FILENAME))
+    assert events[0]["meta"] == {"lock": "locked"} and events[0]["seq"] == 1
+    assert [e["seq"] for e in events] == sorted(e["seq"] for e in events)

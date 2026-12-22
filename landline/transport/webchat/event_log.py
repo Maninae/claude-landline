@@ -166,6 +166,31 @@ def _write_seq_file(chat_dir: Path, seq: int) -> None:
         os.close(fd)
 
 
+def _inspect_log_tail(log_path: Path) -> Tuple[int, bool]:
+    """(highest seq among the log's last complete lines, file ends mid-line).
+
+    Reads at most two maximum-size lines from the end, so an append stays
+    cheap however long the log is.
+    """
+    try:
+        with open(log_path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size == 0:
+                return 0, False
+            handle.seek(max(0, size - 2 * MAX_EVENT_LINE_BYTES))
+            tail = handle.read()
+    except FileNotFoundError:
+        return 0, False
+    ends_mid_line = not tail.endswith(b"\n")
+    highest = 0
+    for raw_line in tail.split(b"\n"):
+        event = _parse_line(raw_line + b"\n")
+        if event is not None:
+            highest = max(highest, event["seq"])
+    return highest, ends_mid_line
+
+
 def _last_seq_in_log(log_path: Path) -> int:
     """Highest seq in the log's last complete lines (seq-file recovery path)."""
     last = 0
@@ -197,9 +222,12 @@ def append_event(
             ``MAX_EVENT_LINE_BYTES``.
         PermissionError: the chat dir is not private (see ``ensure_chat_dir``).
 
-    - The seq file is written BEFORE the line, so a crash between the two
-      leaves a gap, never a duplicate. A missing seq file is rebuilt from the
-      log's highest seq.
+    - The seq is max(seq file, highest seq in the log's tail) + 1, and the seq
+      file is written BEFORE the line: a crash leaves a gap, and a lost or
+      rolled-back seq file can never hand out a duplicate.
+    - A torn last line (a writer died mid-write) is sealed with a newline
+      first. A body with a lone surrogate is stored with "?" in its place.
+    - Compaction failures never fail the append (the line is already written).
     - Compaction runs opportunistically after the append, under the same lock.
     """
     if event_type not in EVENT_TYPES:
@@ -211,10 +239,8 @@ def append_event(
     chat_dir = ensure_chat_dir(Path(chat_dir))
     log_path = chat_dir / LOG_FILENAME
     with _ExclusiveLock(chat_dir):
-        seq_from_file = _read_seq_file(chat_dir)
-        if seq_from_file == 0 and log_path.exists():
-            seq_from_file = _last_seq_in_log(log_path)
-        seq = seq_from_file + 1
+        last_in_log, log_ends_mid_line = _inspect_log_tail(log_path)
+        seq = max(_read_seq_file(chat_dir), last_in_log) + 1
         event: Dict[str, Any] = {
             "v": CHAT_EVENT_LOG_FORMAT_VERSION,
             "seq": seq,
@@ -230,16 +256,22 @@ def append_event(
             event["body"] = body
         if meta:
             event["meta"] = meta
-        line = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        # "replace" turns a lone surrogate into "?" instead of an unreadable line.
+        line = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
         if len(line) > MAX_EVENT_LINE_BYTES:
             raise ChatEventLogError(f"event line too large: {len(line)} bytes")
+        if log_ends_mid_line:
+            line = b"\n" + line   # seal a torn line so it cannot swallow this event
         _write_seq_file(chat_dir, seq)
         fd = open_private_file(log_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
         try:
             _write_all(fd, line)
         finally:
             os.close(fd)
-        _compact_locked(chat_dir)
+        try:
+            _compact_locked(chat_dir)
+        except Exception:   # the event is already durable; compaction retries next time
+            pass
     return event
 
 
@@ -376,10 +408,20 @@ def _compact_locked(chat_dir: Path) -> None:
         if index >= recent_floor or event.get("type") in CONVERSATION_EVENT_TYPES
     ]
     kept_lines = [
-        (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
         for event in kept
     ]
-    if sum(len(line) for line in kept_lines) > ARCHIVE_TRIGGER_BYTES:
+    archive_whole_file = sum(len(line) for line in kept_lines) > ARCHIVE_TRIGGER_BYTES
+    if archive_whole_file:
+        kept_lines = _newest_lines_within(kept_lines, ARCHIVE_KEEP_BYTES)
+        kept_lines = _with_newest_lock_event(events, kept_lines)
+    temp_path = chat_dir / (LOG_FILENAME + ".compact.tmp")
+    fd = open_private_file(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    try:
+        _write_all(fd, b"".join(kept_lines))
+    finally:
+        os.close(fd)
+    if archive_whole_file:
         archive_dir = chat_dir / ARCHIVE_DIRNAME
         if not archive_dir.exists():
             archive_dir.mkdir()
@@ -387,11 +429,20 @@ def _compact_locked(chat_dir: Path) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         archived = archive_dir / f"events-{stamp}-seq{events[-1]['seq']}.jsonl"
         os.replace(log_path, archived)
-        kept_lines = _newest_lines_within(kept_lines, ARCHIVE_KEEP_BYTES)
-    temp_path = chat_dir / (LOG_FILENAME + ".compact.tmp")
-    fd = open_private_file(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-    try:
-        _write_all(fd, b"".join(kept_lines))
-    finally:
-        os.close(fd)
     os.replace(temp_path, log_path)
+
+
+def _with_newest_lock_event(events: List[Dict[str, Any]], kept_lines: List[bytes]) -> List[bytes]:
+    """Keep the newest event carrying ``meta.lock`` even when archiving trims it.
+
+    Readers derive the session's lock state from the log; losing that event
+    would make a locked session look unknown. It is older than everything
+    kept, so prepending keeps seq order.
+    """
+    lock_events = [event for event in events if isinstance(event.get("meta"), dict) and "lock" in event["meta"]]
+    if not lock_events:
+        return kept_lines
+    newest_line = (json.dumps(lock_events[-1], ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", "replace")
+    if newest_line in kept_lines:
+        return kept_lines
+    return [newest_line] + kept_lines
