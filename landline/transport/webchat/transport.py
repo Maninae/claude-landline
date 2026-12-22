@@ -14,10 +14,19 @@ conversation (``"owner"``).
 - Fail closed, never fatal: if the chat dir cannot be set up or is not private,
   ``start`` logs once and the transport stays inert (``drain`` returns []),
   so Telegram and the daemon keep running.
-- Lock state: when the core provides ``TransportContext.lock_state``, a
-  change is published to the log as a lock ``notice`` (via the owner sink,
-  which dedups against lock meta it already wrote): at start, then from
-  ``check_health`` at most once per ``LOCK_CHECK_INTERVAL_SECONDS``.
+- Lock state: when the core provides ``TransportContext.lock_state`` (a
+  read-only, any-thread call), a change is published to the log as a lock
+  ``notice`` through the owner sink: at start, then from the poll thread at
+  most once per ``LOCK_CHECK_INTERVAL_SECONDS``, so an unlock or relock shows
+  within ~1 s even while the main loop is busy in a Claude turn. This is the
+  ONLY writer of lock state; no sink infers it from message text.
+- At start, any turn the log still shows open (a stop mid-turn) is closed
+  with a ``turn_end`` carrying ``meta.reason = "restart"``.
+- The poll thread re-checks the chat dir and spool dirs every
+  ``PRIVACY_RECHECK_SECONDS``; if they are no longer private the transport
+  goes inert for good (fail closed) and logs once.
+- ``drain`` contains every per-file failure: a file it cannot judge is
+  rejected, never raised.
 - Logs carry counts, kinds and item ids only, never text or passphrases.
 
 Python 3.9, stdlib only.
@@ -35,7 +44,7 @@ from landline.transport.base import (
     TransportContext,
     TransportHooks,
 )
-from landline.transport.webchat import event_log, spool, spool_disposal
+from landline.transport.webchat import event_log, spool, spool_disposal, upkeep
 from landline.transport.webchat.inbound_items import item_from_message
 from landline.transport.webchat.capabilities import (
     OWNER_CONVERSATION_ID,
@@ -46,6 +55,8 @@ from landline.transport.webchat.sink import WebChatSink
 
 POLL_THREAD_JOIN_SECONDS = 2.0
 LOCK_CHECK_INTERVAL_SECONDS = 1.0
+PRIVACY_RECHECK_SECONDS = 10.0
+RESTART_TURN_END_REASON = "restart"
 
 
 class WebChatTransport:
@@ -73,10 +84,15 @@ class WebChatTransport:
         self._in_flight: Set[str] = set()       # filenames handed out by drain()
         self._seen_by_poller: Set[str] = set()  # filenames the poll thread already woke for
         self._pause_signaled: Set[str] = set()  # pause files that already called request_pause
-        self._sinks: Dict[str, WebChatSink] = {}
+        # The owner sink exists up front: the poll thread and the main loop both use it.
+        self._sinks: Dict[str, WebChatSink] = {
+            OWNER_CONVERSATION_ID: WebChatSink(self.chat_dir, OWNER_CONVERSATION_ID),
+        }
+        self._sinks_lock = threading.Lock()
         self._listing_error_logged = False
         self._monotonic = time.monotonic
         self._last_lock_check_at: Optional[float] = None
+        self._last_privacy_check_at: Optional[float] = None
 
     @property
     def is_inert(self) -> bool:
@@ -96,6 +112,8 @@ class WebChatTransport:
             self._inert = True
             return
         self._inert = False
+        self._last_privacy_check_at = self._monotonic()
+        upkeep.close_turns_left_open(self.sink_for(OWNER_CONVERSATION_ID), RESTART_TURN_END_REASON)
         self._publish_lock_state()
         self._start_poll_thread()
         log("webchat: spool poller started")
@@ -118,12 +136,24 @@ class WebChatTransport:
     # Poll thread (pause fast path + wake)
 
     def _poll_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                self.poll_once()
-            except Exception as poll_error:
-                log("webchat: spool poll failed: %s" % type(poll_error).__name__)
+        while not self._stop_event.is_set() and not self._inert:
+            self.poll_tick()
             self._stop_event.wait(self._poll_seconds)
+
+    def poll_tick(self) -> None:
+        """One poll-thread round: privacy re-check, lock publish, spool scan (never raises)."""
+        now = self._monotonic()
+        if self._last_privacy_check_at is None or now - self._last_privacy_check_at >= PRIVACY_RECHECK_SECONDS:
+            self._last_privacy_check_at = now
+            if not upkeep.chat_dir_still_private(self.chat_dir):
+                self._inert = True
+                return
+        if self._last_lock_check_at is None or now - self._last_lock_check_at >= LOCK_CHECK_INTERVAL_SECONDS:
+            self._publish_lock_state()
+        try:
+            self.poll_once()
+        except Exception as poll_error:
+            log("webchat: spool poll failed: %s" % type(poll_error).__name__)
 
     def poll_once(self) -> None:
         """One spool scan: request a pause per new pause file, then wake once for new files."""
@@ -175,10 +205,15 @@ class WebChatTransport:
                     continue
             try:
                 message = spool.read_spool_file(self.inbound_dir, name)
+                item = item_from_message(message)
             except FileNotFoundError:
                 continue
-            except spool.SpoolRejected as rejection:
-                spool_disposal.reject_spool_file(self.inbound_dir, name, sensitive=rejection.sensitive)
+            except Exception as rejection:
+                reason = rejection.args[0] if isinstance(rejection, spool.SpoolRejected) else "unreadable"
+                try:
+                    spool_disposal.reject_spool_file(self.inbound_dir, name, reason)
+                except Exception as reject_error:
+                    log("webchat: could not reject a spool file: %s" % type(reject_error).__name__)
                 rejected_count += 1
                 continue
             if spool.is_pause_message(message):
@@ -186,7 +221,7 @@ class WebChatTransport:
                 self._signal_pause_once(name)
             with self._lock:
                 self._in_flight.add(name)
-            items.append(item_from_message(message))
+            items.append(item)
         if rejected_count:
             log("webchat: rejected %d malformed spool file(s)" % rejected_count)
             try:
@@ -244,11 +279,12 @@ class WebChatTransport:
     # Outbound
 
     def sink_for(self, conversation_id: str) -> WebChatSink:
-        sink = self._sinks.get(conversation_id)
-        if sink is None:
-            sink = WebChatSink(self.chat_dir, conversation_id)
-            self._sinks[conversation_id] = sink
-        return sink
+        with self._sinks_lock:
+            sink = self._sinks.get(conversation_id)
+            if sink is None:
+                sink = WebChatSink(self.chat_dir, conversation_id)
+                self._sinks[conversation_id] = sink
+            return sink
 
     def owner_conversation_id(self) -> str:
         return OWNER_CONVERSATION_ID
@@ -257,25 +293,16 @@ class WebChatTransport:
 
     def _publish_lock_state(self) -> None:
         """Publish the core's lock state if it changed (never raises)."""
-        observe = self._context.lock_state
-        if observe is None or self._inert:
+        if self._context.lock_state is None or self._inert:
             return
         self._last_lock_check_at = self._monotonic()
-        try:
-            lock_state = observe()
-            if self.sink_for(OWNER_CONVERSATION_ID).publish_lock_state(lock_state):
-                log("webchat: published lock state %s" % lock_state)
-        except Exception as lock_error:
-            log("webchat: lock state publish failed: %s" % type(lock_error).__name__)
+        upkeep.publish_lock_state(self.sink_for(OWNER_CONVERSATION_ID), self._context.lock_state)
 
     def check_health(self) -> None:
-        """Restart a dead poll thread; publish lock changes at most once a second (never raises)."""
+        """Restart a dead poll thread (it owns lock publishing and privacy checks); never raises."""
         try:
             if self._inert or self._stop_event.is_set():
                 return
-            last_check = self._last_lock_check_at
-            if last_check is None or self._monotonic() - last_check >= LOCK_CHECK_INTERVAL_SECONDS:
-                self._publish_lock_state()
             thread = self._poll_thread
             if thread is None or not thread.is_alive():
                 log("webchat: spool poll thread not running, restarting it")

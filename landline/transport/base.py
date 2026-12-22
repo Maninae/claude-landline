@@ -244,11 +244,12 @@ class TransportContext:
 
     Attributes:
         state / persist_state: the daemon state dict and its saver.
-        lock_state: OPTIONAL read of the session lock, after the core applied
-            unlock expiry: returns ``"locked"`` or ``"unlocked"``. Main-loop
-            thread only (``start`` / ``check_health`` / ``drain``). None when
-            the core does not provide it (tests); Telegram ignores it, the web
-            chat publishes changes to its log.
+        lock_state: OPTIONAL read of the session lock with unlock expiry
+            applied: returns ``"locked"`` or ``"unlocked"``. Read-only, cheap,
+            safe from any thread (the web chat's poll thread calls it). None
+            when the core does not provide it (tests); Telegram ignores it,
+            the web chat publishes changes to its log. It is the ONLY source
+            of lock state a transport may publish.
     """
 
     state: Dict[str, Any]

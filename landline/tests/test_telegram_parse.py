@@ -71,8 +71,9 @@ class TestExtractUserId:
     def test_int(self):
         assert extract_user_id({"from": {"id": 42}}) == 42
 
-    def test_string_coerced(self):
-        assert extract_user_id({"from": {"id": "42"}}) == 42
+    @pytest.mark.parametrize("bad_id", ["42", 42.0, 42.9, True, None])
+    def test_r1_n8_only_real_ints_accepted(self, bad_id):
+        assert extract_user_id({"from": {"id": bad_id}}) is None
 
     @pytest.mark.parametrize("message", [{}, {"from": {}}, {"from": "x"}, {"from": {"id": "nope"}}])
     def test_missing_or_invalid(self, message):
@@ -101,9 +102,9 @@ class TestItemFields:
         assert item.conversation_id == "-1001"
         assert item.sender_identity == "777"
 
-    def test_string_from_id_normalized(self):
-        item = _item(_update(**{"from": {"id": "42"}, "text": "hi"}))
-        assert item.sender_identity == "42"
+    def test_r1_n8_string_from_id_is_a_missing_from_id_skip(self):
+        result = parse_update(_update(**{"from": {"id": "42"}, "text": "hi"}))
+        assert result.item is None
 
     def test_missing_date_is_none(self):
         update = _update(text="hi")

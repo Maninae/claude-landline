@@ -123,8 +123,13 @@ class TestItemsFromUpdates:
 
     def test_guard_receives_int_from_id(self):
         transport, mocks = _make_transport()
-        transport.items_from_updates([{"update_id": 1, "message": {"chat": {"id": 5}, "from": {"id": "42"}, "text": "x"}}])
+        transport.items_from_updates([{"update_id": 1, "message": {"chat": {"id": 5}, "from": {"id": 42}, "text": "x"}}])
         mocks["guard"].assert_called_once_with(42)
+
+    def test_r1_n8_string_from_id_never_reaches_the_guard(self):
+        transport, mocks = _make_transport()
+        transport.items_from_updates([{"update_id": 1, "message": {"chat": {"id": 5}, "from": {"id": "42"}, "text": "x"}}])
+        mocks["guard"].assert_not_called()
 
     def test_order_preserved_and_skips_interleaved(self):
         guard = MagicMock(side_effect=lambda uid: uid != 666)

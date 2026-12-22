@@ -267,6 +267,8 @@ class TestProcessUpdateBatch:
         """/status goes through CommandRouter; reply contains the status
         header AND the lock status line; cursor advances."""
         daemon, mocks = _make_daemon()
+        daemon._lock_manager._lock_state = "unlocked"
+        daemon._lock_manager._state["unlock_timestamp"] = __import__("time").time()
         update = make_telegram_update(8, "/status")
         with patch("landline.orchestrator.daemon.save_state"), \
              patch("subprocess.run", return_value=MagicMock(stdout="", returncode=0)):

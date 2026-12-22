@@ -28,13 +28,12 @@ from landline.claude.pause_flag import PauseFlag
 from landline.config import (
     COALESCENCE_WINDOW_SECONDS,
     INJECT_QUEUE_DIR,
-    LOCKED,
     MAX_QUEUED_UPDATES,
     STARTUP_DELAY,
-    UNLOCKED,
 )
 from landline.media.cache import MediaCacheSweeper, sweep_media_caches
 from landline.orchestrator import batch
+from landline.orchestrator import item_isolation
 from landline.orchestrator import restart
 from landline.runtime.commands import CommandRouter
 from landline.runtime.lock import LockManager
@@ -53,9 +52,10 @@ from landline.transport.base import (
 # Upper bound on one idle main-loop wait; transports wake it sooner.
 WAKE_WAIT_SECONDS = 1.0
 
-INTERNAL_ERROR_NOTICE = (
-    "(Internal error processing your message — it was dropped. Please try again.)"
-)
+# Re-exported: the one notice a dead-lettered (poison) item earns.
+DEAD_LETTER_NOTICE = item_isolation.DEAD_LETTER_NOTICE
+# Longest exception text a log line may carry.
+MAX_LOGGED_ERROR_CHARS = 200
 
 
 def _reset_persistent_claude_for_new() -> None:
@@ -133,6 +133,8 @@ class LandlineDaemon:
         # (transport, item_id) committed during the current main-loop batch;
         # the batch-error path releases every item NOT in here.
         self._batch_committed_keys: Optional[Set[Tuple[str, str]]] = None
+        # Failed-attempt counts per (transport, item_id); see item_isolation.
+        self._item_attempts: "OrderedDict[Tuple[str, str], int]" = OrderedDict()
 
         self._dispatcher = ClaudeDispatcher(
             state=self.state,
@@ -188,9 +190,11 @@ class LandlineDaemon:
         self._wake_event.set()
 
     def _observed_lock_state(self) -> str:
-        """``TransportContext.lock_state`` hook: "locked" / "unlocked" after expiry (main loop only)."""
-        self._lock_manager.check_expiry()
-        return LOCKED if self._lock_manager.is_locked else UNLOCKED
+        """``TransportContext.lock_state`` hook: "locked" / "unlocked", expiry applied.
+
+        Read-only and safe from any thread (a transport's own poll thread calls it).
+        """
+        return self._lock_manager.effective_lock_state()
 
     def _request_pause(self, transport_name: str) -> None:
         """Transport hook (any thread, O(1)): an owner-verified /pause arrived."""
@@ -212,9 +216,11 @@ class LandlineDaemon:
 
     def _commit_item(self, item: InboundItem) -> None:
         """Durably mark ``item`` processed and record it on the batch tracker."""
+        key = (item.transport_name, item.item_id)
         if self._batch_committed_keys is not None:
-            self._batch_committed_keys.add((item.transport_name, item.item_id))
+            self._batch_committed_keys.add(key)
         self._transport_for(item).commit_item(item)
+        self._item_attempts.pop(key, None)
 
     def _fetch_media(
         self,
@@ -278,65 +284,60 @@ class LandlineDaemon:
                 log(f"Transport {transport.name} health check failed: {health_error}")
 
     def _apply_overflow_cap(self, items: List[InboundItem]) -> List[InboundItem]:
-        """Keep the first ``MAX_QUEUED_UPDATES`` items; notify the owner, then commit the rest.
+        """Keep the first ``MAX_QUEUED_UPDATES`` items; notify, then commit the rest.
 
-        - One budget across every kind, so photo spam can't bypass it. Counts
-          items only: transport-local skips (edits, strangers) are consumed during
-          drain and no longer use up the budget (before the transport seam, raw
-          updates counted, so a burst padded with edits could drop owner messages).
-        - The notice goes ONLY to the owner conversation, never to a sender.
-        - Send BEFORE committing the dropped items; a failed send leaves them uncommitted.
+        - One budget across every kind and transport, so photo spam can't
+          bypass it. Counts items only: transport-local skips are consumed
+          during drain and never use the budget.
+        - The notice goes to the owner conversation AND to every other
+          conversation that lost items (each transport's own owner), never to
+          a stranger (drained items are owner-verified).
+        - The owner notice is sent BEFORE committing the dropped items; if it
+          fails nothing is committed. Other conversations' notices are best effort.
         """
         if len(items) <= MAX_QUEUED_UPDATES:
             return items
-        overflow = len(items) - MAX_QUEUED_UPDATES
+        dropped = items[MAX_QUEUED_UPDATES:]
+        notice = (
+            f"(Received {len(items)} messages while busy — "
+            f"processing the first {MAX_QUEUED_UPDATES}, "
+            f"dropped {len(dropped)}.)"
+        )
+        owner_sink = self._owner_sink()
         try:
-            self._owner_sink().send_text(
-                f"(Received {len(items)} messages while busy — "
-                f"processing the first {MAX_QUEUED_UPDATES}, "
-                f"dropped {overflow}.)",
-            )
+            owner_sink.send_text(notice)
         except Exception as overflow_notify_error:
             log(
-                f"CRITICAL: Failed to send overflow notice — "
-                f"leaving {overflow} dropped updates un-advanced "
-                f"for Telegram re-delivery: {overflow_notify_error}"
+                f"CRITICAL: Failed to send overflow notice — leaving {len(dropped)} "
+                f"dropped updates un-advanced for re-delivery: "
+                f"{type(overflow_notify_error).__name__}: "
+                f"{str(overflow_notify_error)[:MAX_LOGGED_ERROR_CHARS]}"
             )
-        else:
-            for dropped_item in items[MAX_QUEUED_UPDATES:]:
-                self._commit_item(dropped_item)
+            return items[:MAX_QUEUED_UPDATES]
+        notified_keys = {owner_sink.conversation_key}
+        for dropped_item in dropped:
+            sink = self._sink_for_item(dropped_item)
+            if sink.conversation_key in notified_keys:
+                continue
+            notified_keys.add(sink.conversation_key)
+            try:
+                sink.send_text(notice)
+            except Exception as notify_error:
+                log(f"Overflow notice to {dropped_item.transport_name} failed: "
+                    f"{type(notify_error).__name__}")
+        for dropped_item in dropped:
+            self._commit_item(dropped_item)
         return items[:MAX_QUEUED_UPDATES]
 
     def _run_one_batch(self, items: List[InboundItem]) -> None:
-        """Process ``items``; on a batch-level error notify the owner and release the rest.
+        """Process ``items`` with per-item failure isolation (see ``item_isolation``).
 
         - Never bulk-commit on error: committed items already committed
-          themselves; the rest are released so the transport redelivers them.
+          themselves; a failing item is released for redelivery, and after
+          ``MAX_ITEM_ATTEMPTS`` it is dead-lettered (one notice to its own
+          conversation, then committed), so it can never block the others.
         """
-        self._batch_committed_keys = set()
-        try:
-            self._process_item_batch(items)
-        except Exception as batch_error:
-            log(f"_process_update_batch error: {batch_error}")
-            try:
-                self._owner_sink().send_text(INTERNAL_ERROR_NOTICE)
-            except Exception as notify_error:
-                log(f"Failed to send error notification: {notify_error}")
-            uncommitted = [
-                item for item in items
-                if (item.transport_name, item.item_id) not in self._batch_committed_keys
-            ]
-            if uncommitted:
-                for transport_name, transport in self._transports.items():
-                    owned = [item for item in uncommitted if item.transport_name == transport_name]
-                    if owned:
-                        transport.release_items(owned)
-                log(
-                    f"Batch error: freed {len(uncommitted)} "
-                    f"unprocessed update(s) for re-delivery on the next poll"
-                )
-        finally:
-            self._batch_committed_keys = None
+        item_isolation.run_one_batch(self, items)
 
     def run(self) -> None:
         log("Telegram daemon starting (streaming mode)")

@@ -191,14 +191,23 @@ def process_unlock_attempts(daemon, unlock_items: List[InboundItem]) -> None:
 
 
 def process_commands(daemon, command_items: List[InboundItem]) -> None:
-    """Route slash commands in order; each reply goes to its own conversation."""
+    """Route slash commands in order; each reply goes to its own conversation.
+
+    - ``/doctor`` and custom commands commit BEFORE they run (at-most-once side
+      effect); every other command commits after its reply (at-least-once).
+    """
     for item in command_items:
         if not daemon.running:
             break
+        # Launching commands commit first: a failed reply must never re-run them.
+        committed_first = daemon._command_router.has_side_effect(item.text)
+        if committed_first:
+            daemon._commit_item(item)
         response = daemon._command_router.handle(item.text)
         if response is not None:
             daemon._sink_for_item(item).send_text(response)
-        daemon._commit_item(item)
+        if not committed_first:
+            daemon._commit_item(item)
         daemon._dispatcher.last_process_time = time.time()
 
 

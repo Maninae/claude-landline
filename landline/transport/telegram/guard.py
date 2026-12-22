@@ -18,6 +18,7 @@ step (``chat_id == from_id`` for owner 1:1 chats).
 """
 
 import json
+import re
 import sys
 import time
 import urllib.request
@@ -123,10 +124,15 @@ def is_allowed(user_id) -> bool:
     if not allowed:
         print("telegram_guard: no allowlist found in Keychain — blocking all", file=sys.stderr)
         return False
-    try:
-        return int(user_id) in allowed
-    except (TypeError, ValueError):
+    if isinstance(user_id, bool):
         return False
+    if isinstance(user_id, str):
+        if not re.fullmatch(r"-?[0-9]+", user_id):
+            return False
+        user_id = int(user_id)
+    if not isinstance(user_id, int):
+        return False   # floats would truncate onto another id
+    return user_id in allowed
 
 
 def reject_message(token: str, chat_id, text: str = "This bot is private.") -> None:

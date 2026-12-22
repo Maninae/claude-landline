@@ -95,8 +95,8 @@ class TestDrainMapping:
         write_spool_file(chat_dir, "badbad0001", raw_bytes=b"{nope")
         items = transport.drain()
         assert [item.ack_ref for item in items] == ["goodgood01"]
-        rejected = os.listdir(str(chat_dir / "inbound" / "rejected"))
-        assert rejected == [spool_filename("badbad0001")]
+        (record,) = os.listdir(str(chat_dir / "inbound" / "rejected"))
+        assert "badbad0001" not in record
         daemon_log = (tmp_path / "daemon.log").read_text()
         assert "rejected 1 malformed spool file(s)" in daemon_log
         assert "keep me" not in daemon_log
@@ -248,19 +248,22 @@ class TestCommitDurability:
             with pytest.raises(OSError):
                 transport.commit_item(item)
 
-    def test_rejected_unlock_is_unlinked_and_rejected_dir_is_capped(self, started, chat_dir):
+    def test_rejected_files_leave_records_only_and_rejected_dir_is_capped(self, started, chat_dir):
         transport, _ = started
         rejected_dir = chat_dir / "inbound" / "rejected"
         for index in range(spool.MAX_REJECTED_FILES):
-            (rejected_dir / ("old%03d.json" % index)).write_text("x")
+            old = rejected_dir / ("old%03d.json" % index)
+            old.write_text("x")
+            os.utime(str(old), (1000 + index, 1000 + index))
         write_spool_file(chat_dir, "unlock0001", kind="unlock", text="pass words",
                          payload_overrides={"v": 9})
         write_spool_file(chat_dir, "badtext001", payload_overrides={"v": 9})
         assert transport.drain() == []
         names = os.listdir(str(rejected_dir))
         assert len(names) == spool.MAX_REJECTED_FILES
-        assert spool_filename("badtext001") in names
-        assert spool_filename("unlock0001") not in names
+        assert not any("unlock0001" in name or "badtext001" in name for name in names)
+        for name in names:
+            assert b"pass words" not in (rejected_dir / name).read_bytes()
         assert spool.list_spool_names(chat_dir / "inbound") == []
 
 
@@ -278,58 +281,129 @@ class FakeLockState:
         return self.state
 
 
+def start_without_poll_thread(transport, hooks=None):
+    """Start the transport but drive ``poll_tick`` by hand (no racing thread)."""
+    transport._start_poll_thread = lambda: None
+    transport.start((hooks or RecordingHooks()).as_hooks())
+
+
 class TestLockPublishing:
-    def test_start_publishes_then_health_publishes_changes_once_per_second(self, chat_dir):
+    def test_start_publishes_then_the_poll_tick_publishes_changes_once_per_second(self, chat_dir):
         observed = FakeLockState("locked")
-        transport = make_transport(chat_dir, poll_ms=2000, lock_state=observed)
+        transport = make_transport(chat_dir, lock_state=observed)
         now = [100.0]
         transport._monotonic = lambda: now[0]
+        start_without_poll_thread(transport)
+        assert [(e["body"], e["meta"]["lock"]) for e in read_events(chat_dir)] == [
+            (LOCKED_HELP, "locked")]
+        observed.state = "unlocked"
+        now[0] += 0.5
+        transport.poll_tick()
+        assert observed.calls == 1   # rate limited
+        now[0] += 0.6
+        transport.poll_tick()
+        transport.poll_tick()
+        assert observed.calls == 2
+        events = read_events(chat_dir)
+        assert events[-1]["meta"]["lock"] == "unlocked" and "body" not in events[-1]
+        now[0] += 5
+        transport.poll_tick()
+        assert len(read_events(chat_dir)) == 2   # unchanged: nothing new
+
+    def test_r1_s3_unlock_shows_within_1_5_s_from_the_real_poll_thread(self, chat_dir):
+        observed = FakeLockState("locked")
+        transport = make_transport(chat_dir, poll_ms=FAST_POLL_MS, lock_state=observed)
         transport.start(RecordingHooks().as_hooks())
         try:
-            assert [(e["body"], e["meta"]["lock"]) for e in read_events(chat_dir)] == [
-                (LOCKED_HELP, "locked")]
             observed.state = "unlocked"
-            now[0] += 0.5
-            transport.check_health()
-            assert observed.calls == 1   # rate limited
-            now[0] += 0.6
-            transport.check_health()
-            transport.check_health()
-            assert observed.calls == 2
-            events = read_events(chat_dir)
-            assert events[-1]["meta"]["lock"] == "unlocked" and "body" not in events[-1]
-            now[0] += 5
-            transport.check_health()
-            assert len(read_events(chat_dir)) == 2   # unchanged: nothing new
+            changed_at = time.monotonic()
+            wait_for(lambda: any(e.get("meta", {}).get("lock") == "unlocked" for e in read_events(chat_dir)))
+            assert time.monotonic() - changed_at < 1.5
         finally:
             transport.stop()
 
-    def test_unlock_reply_already_published_is_not_repeated(self, chat_dir):
+    def test_r1_s3_text_never_counts_as_published(self, chat_dir):
         from landline.config import UNLOCKED_REPLY
         observed = FakeLockState("locked")
-        transport = make_transport(chat_dir, poll_ms=2000, lock_state=observed)
+        transport = make_transport(chat_dir, lock_state=observed)
         now = [100.0]
         transport._monotonic = lambda: now[0]
-        transport.start(RecordingHooks().as_hooks())
-        try:
-            transport.sink_for("owner").send_text(UNLOCKED_REPLY)
-            observed.state = "unlocked"
-            now[0] += 2
-            transport.check_health()
-            assert [e["type"] for e in read_events(chat_dir)] == ["notice", "bubble_final"]
-        finally:
-            transport.stop()
+        start_without_poll_thread(transport)
+        transport.sink_for("owner").send_text(UNLOCKED_REPLY)
+        observed.state = "unlocked"
+        now[0] += 2
+        transport.poll_tick()
+        events = read_events(chat_dir)
+        assert [e["type"] for e in events] == ["notice", "bubble_final", "notice"]
+        assert events[-1]["meta"]["lock"] == "unlocked"
 
     def test_raising_observer_is_contained(self, chat_dir, tmp_path):
         def broken():
             raise RuntimeError("no")
-        transport = make_transport(chat_dir, poll_ms=2000, lock_state=broken)
-        transport.start(RecordingHooks().as_hooks())
-        transport.stop()
+        transport = make_transport(chat_dir, lock_state=broken)
+        start_without_poll_thread(transport)
         assert read_events(chat_dir) == []
         assert "lock state publish failed: RuntimeError" in (tmp_path / "daemon.log").read_text()
 
     def test_no_hook_publishes_nothing(self, started, chat_dir):
         transport, _ = started
-        transport.check_health()
+        transport.poll_tick()
         assert read_events(chat_dir) == []
+
+
+class TestR1Upkeep:
+    def test_r1_s4_start_closes_turns_left_open(self, chat_dir):
+        from landline.transport.webchat import event_log
+        event_log.append_event(chat_dir, "turn_start", "webchat", turn_id="abcabcabcabc")
+        transport = make_transport(chat_dir)
+        start_without_poll_thread(transport)
+        last = read_events(chat_dir)[-1]
+        assert (last["type"], last["turn_id"], last["meta"]) == (
+            "turn_end", "abcabcabcabc", {"reason": "restart"})
+
+    def test_r1_n11_loosened_dir_makes_the_transport_inert(self, chat_dir, tmp_path):
+        transport = make_transport(chat_dir)
+        now = [100.0]
+        transport._monotonic = lambda: now[0]
+        start_without_poll_thread(transport)
+        write_spool_file(chat_dir, "client0001")
+        os.chmod(str(chat_dir), 0o755)
+        try:
+            now[0] += 5
+            transport.poll_tick()
+            assert not transport.is_inert   # checked at most every 10 s
+            now[0] += 6
+            transport.poll_tick()
+            assert transport.is_inert
+            assert transport.drain() == []
+        finally:
+            os.chmod(str(chat_dir), 0o700)
+        assert "no longer private" in (tmp_path / "daemon.log").read_text()
+
+    def test_r1_n11_loosened_inbound_dir_also_counts(self, chat_dir):
+        transport = make_transport(chat_dir)
+        now = [100.0]
+        transport._monotonic = lambda: now[0]
+        start_without_poll_thread(transport)
+        os.chmod(str(chat_dir / "inbound"), 0o755)
+        now[0] += 11
+        transport.poll_tick()
+        assert transport.is_inert
+
+    def test_r1_b1_unexpected_per_file_error_is_contained(self, started, chat_dir):
+        transport, _ = started
+        write_spool_file(chat_dir, "goodgood01", epoch_ms=1797800000002)
+        write_spool_file(chat_dir, "poison0001", epoch_ms=1797800000001)
+        from landline.transport.webchat import transport as transport_module
+        real_map = transport_module.item_from_message
+
+        def explode_on_poison(message):
+            if message.client_msg_id == "poison0001":
+                raise RuntimeError("boom")
+            return real_map(message)
+
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(transport_module, "item_from_message", explode_on_poison)
+            items = transport.drain()
+        assert [item.ack_ref for item in items] == ["goodgood01"]
+        assert spool_filename("poison0001") not in spool.list_spool_names(chat_dir / "inbound")

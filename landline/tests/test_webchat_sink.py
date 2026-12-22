@@ -56,22 +56,17 @@ class TestContent:
         sink.send_text("direct reply")
         assert "turn_id" not in only_event(chat_dir)
 
-    def test_unlocked_reply_is_flagged(self, sink, chat_dir):
-        sink.send_text(UNLOCKED_REPLY)
+    @pytest.mark.parametrize("text", [UNLOCKED_REPLY, LOCKED_HELP])
+    def test_r1_s3_lock_texts_are_plain_bubbles_without_lock_meta(self, sink, chat_dir, text):
+        sink.send_text(text)
         event = only_event(chat_dir)
-        assert event["type"] == "bubble_final"
-        assert event["meta"] == {"lock": "unlocked"}
+        assert event["type"] == "bubble_final" and event["body"] == text
+        assert "meta" not in event
 
-    def test_locked_help_via_send_text_is_a_locked_notice(self, sink, chat_dir):
-        sink.send_text(LOCKED_HELP)
-        event = only_event(chat_dir)
-        assert event["type"] == "notice"
-        assert event["body"] == LOCKED_HELP
-        assert event["meta"] == {"level": "info", "lock": "locked"}
-
-    def test_locked_help_via_send_notice_is_flagged(self, sink, chat_dir):
+    def test_r1_s3_notice_and_status_with_lock_text_carry_no_lock_meta(self, sink, chat_dir):
         sink.send_notice(LOCKED_HELP)
-        assert only_event(chat_dir)["meta"]["lock"] == "locked"
+        sink.send_status([StatusLine(StatusKind.NOTICE, label=LOCKED_HELP)])
+        assert all("lock" not in event.get("meta", {}) for event in read_events(chat_dir))
 
     def test_notice_level(self, sink, chat_dir):
         sink.send_notice("(Paused.)", NoticeLevel.WARNING)
@@ -180,7 +175,7 @@ class TestStatusSplit:
         assert events[1]["body"] == "(Paused.)"
         assert events[1]["meta"] == {"level": "warning", "repeat_count": 2}
         assert [line["label"] for line in events[2]["meta"]["lines"]] == ["Agent"]
-        assert events[3]["meta"] == {"level": "info", "lock": "locked"}
+        assert events[3]["meta"] == {"level": "info"}
         assert "turn_id" not in events[1]
 
     def test_notice_only_batch_writes_no_status_event(self, sink, chat_dir):
@@ -205,12 +200,13 @@ class TestPublishLockState:
         assert "body" not in unlocked
         assert unlocked["meta"] == {"level": "info", "lock": "unlocked"}
 
-    def test_sink_lock_meta_counts_as_published(self, sink, chat_dir):
+    def test_r1_s3_model_text_never_suppresses_a_real_publish(self, sink, chat_dir):
+        sink.send_text(UNLOCKED_REPLY)   # e.g. prompt-injected model output
+        assert sink.publish_lock_state("locked") is True
         sink.send_text(LOCKED_HELP)
-        assert sink.publish_lock_state("locked") is False
-        sink.send_text(UNLOCKED_REPLY)
-        assert sink.publish_lock_state("unlocked") is False
-        assert len(read_events(chat_dir)) == 2
+        assert sink.publish_lock_state("unlocked") is True
+        lock_values = [e["meta"]["lock"] for e in read_events(chat_dir) if "lock" in e.get("meta", {})]
+        assert lock_values == ["locked", "unlocked"]
 
     def test_seeds_from_the_log_after_a_restart(self, chat_dir, clock):
         WebChatSink(chat_dir, "owner", clock=clock).publish_lock_state("unlocked")
@@ -221,3 +217,57 @@ class TestPublishLockState:
     def test_unknown_state_rejected(self, sink):
         with pytest.raises(ValueError):
             sink.publish_lock_state("maybe")
+
+
+class TestR1Bodies:
+    def test_r1_n6_huge_body_splits_into_several_bubbles(self, sink, chat_dir):
+        body = ("line of reply text\n" * 30000) + "end"   # ~570k chars
+        sink.send_text(body)
+        bubbles = read_events(chat_dir)
+        assert len(bubbles) >= 3
+        assert all(event["type"] == "bubble_final" for event in bubbles)
+        assert "".join(event["body"] for event in bubbles) == body
+        assert len({event["bubble_id"] for event in bubbles}) == len(bubbles)
+
+    def test_r1_n6_wide_characters_stay_under_the_line_cap(self, sink, chat_dir):
+        body = "\u6f22" * 300000   # 3 bytes each: 900 KB
+        sink.send_text(body)
+        assert "".join(event["body"] for event in read_events(chat_dir)) == body
+
+    def test_r1_n6_lone_surrogates_are_replaced_not_dropped(self, sink, chat_dir):
+        sink.turn_boundary("aaaaaaaaaaaa", True)
+        sink.send_text("half an emoji \ud83d here")
+        sink.send_status([StatusLine(StatusKind.TOOL, label="Shell", code="echo \ud83d")])
+        bubble, status = read_events(chat_dir)[1:]
+        assert bubble["body"] == "half an emoji ? here"
+        assert status["meta"]["lines"][0]["code"] == "echo ?"
+
+    def test_r1_n6_refused_event_becomes_a_warning_notice(self, sink, chat_dir):
+        from landline.transport.webchat import event_log
+        real_append = event_log.append_event
+
+        def refuse_bubbles(chat_dir_arg, event_type, origin, **fields):
+            if event_type == "bubble_final":
+                raise event_log.ChatEventLogError("too large")
+            return real_append(chat_dir_arg, event_type, origin, **fields)
+
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(event_log, "append_event", refuse_bubbles)
+            sink.send_text("will not fit")
+        event = only_event(chat_dir)
+        assert event["type"] == "notice"
+        assert event["meta"] == {"level": "warning"}
+        assert "could not be stored" in event["body"]
+
+
+class TestR1S4CloseOpenTurns:
+    def test_r1_s4_open_turns_get_a_restart_end(self, sink, chat_dir, clock):
+        sink.turn_boundary("aaaaaaaaaaaa", True)
+        sink.turn_boundary("aaaaaaaaaaaa", False)
+        sink.turn_boundary("bbbbbbbbbbbb", True)   # daemon stopped here
+        fresh = WebChatSink(chat_dir, "owner", clock=clock)
+        assert fresh.close_open_turns("restart") == 1
+        last = read_events(chat_dir)[-1]
+        assert last["type"] == "turn_end" and last["turn_id"] == "bbbbbbbbbbbb"
+        assert last["meta"] == {"reason": "restart"}
+        assert fresh.close_open_turns("restart") == 0

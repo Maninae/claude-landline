@@ -4,28 +4,32 @@ Layout under the private chat dir (see ``event_log.ensure_chat_dir``)::
 
     inbound/<epoch_ms 13 digits>-<client_msg_id>.json   one message, mode 0600
     inbound/.tmp/                                       web app's atomic-write staging
-    inbound/rejected/                                   malformed files moved here
+    inbound/rejected/                                   one reason+timestamp record per rejected file
 
 File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock", "client_msg_id": str,
 "text": str (text/unlock), "received_at": float, "user_msg_seq": int|null}``.
 
 - Everything here is stateless: the transport owns in-flight bookkeeping.
 - A file that is not a private regular file (symlink, fifo, other owner,
-  group/other bits), oversize, not JSON, wrong version, or with a bad id is
-  rejected; the rejection reason is a fixed short label, never file content.
+  group/other bits), oversize, not JSON (NaN/Infinity included), wrong
+  version, with a bad id, a non-finite or implausible ``received_at``, or
+  text that cannot be encoded as UTF-8 (lone surrogates) is rejected. ANY
+  unexpected error while reading or validating is a rejection too, so one
+  file can never wedge the drain. The reason is a fixed short label.
+- Rejected files are deleted; only a reason + timestamp record is kept (see
+  ``spool_disposal``), never content.
 - ``unlock`` text is a passphrase and ``text`` is conversation content:
-  nothing in this module logs, and callers must never log either. A rejected
-  file that is (or may be) an ``unlock`` is flagged ``sensitive`` and is
-  unlinked instead of quarantined; ``rejected/`` keeps the newest
-  ``MAX_REJECTED_FILES`` entries.
+  nothing in this module logs, and callers must never log either.
 
 Python 3.9, stdlib only.
 """
 
 import json
+import math
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -40,28 +44,26 @@ SPOOL_DIR_MODE = 0o700
 MAX_SPOOL_FILE_BYTES = 32 * 1024
 MAX_REJECTED_FILES = 50
 
+# received_at must be finite and plausible: after 2000-01-01, and at most a
+# day ahead of this machine's clock.
+MIN_RECEIVED_AT_EPOCH = 946684800.0
+MAX_RECEIVED_AT_FUTURE_SECONDS = 86400.0
+
 KIND_TEXT = "text"
 KIND_PAUSE = "pause"
 KIND_UNLOCK = "unlock"
 SPOOL_KINDS = frozenset({KIND_TEXT, KIND_PAUSE, KIND_UNLOCK})
 
 CLIENT_MSG_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
-SPOOL_FILENAME_PATTERN = re.compile(r"(\d{13})-([A-Za-z0-9_-]{8,64})\.json")
+# [0-9], never \d: \d also matches non-ASCII digits.
+SPOOL_FILENAME_PATTERN = re.compile(r"([0-9]{13})-([A-Za-z0-9_-]{8,64})\.json")
 SPOOL_FILE_SUFFIX = ".json"
 
 PAUSE_COMMAND = "/pause"
 
 
 class SpoolRejected(Exception):
-    """A spool file that must leave the spool; ``args[0]`` is a fixed label.
-
-    ``sensitive`` is True when the file is, or may be, an ``unlock`` (it may
-    hold a passphrase): such files are unlinked, never quarantined.
-    """
-
-    def __init__(self, label: str, sensitive: bool = False) -> None:
-        super().__init__(label)
-        self.sensitive = sensitive
+    """A spool file that must leave the spool; ``args[0]`` is a fixed label (never content)."""
 
 
 @dataclass(frozen=True)
@@ -156,20 +158,31 @@ def read_spool_file(inbound_dir: Path, filename: str) -> SpoolMessage:
         SpoolRejected: with a fixed label (never content) for any defect.
         FileNotFoundError: the file vanished (committed elsewhere); not a rejection.
     """
-    raw_bytes = read_private_regular_file(Path(inbound_dir) / filename)
     try:
-        payload = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        # Unparseable: treat it as a possible passphrase if it mentions unlock.
-        raise SpoolRejected("bad_json", sensitive=KIND_UNLOCK.encode("ascii") in raw_bytes) from None
-    sensitive = isinstance(payload, dict) and payload.get("kind") == KIND_UNLOCK
+        return read_and_validate(Path(inbound_dir), filename)
+    except (SpoolRejected, FileNotFoundError):
+        raise
+    except Exception:
+        # Deep nesting (RecursionError), MemoryError, odd OSErrors, ...:
+        # a file we cannot judge is a rejected file, never a crashed drain.
+        raise SpoolRejected("unreadable") from None
+
+
+def reject_json_constant(name: str) -> None:
+    """``json.loads`` hook: NaN / Infinity / -Infinity are not valid spool JSON."""
+    raise ValueError("non-finite JSON constant")
+
+
+def read_and_validate(inbound_dir: Path, filename: str) -> SpoolMessage:
     name_match = SPOOL_FILENAME_PATTERN.fullmatch(filename)
     if name_match is None:
-        raise SpoolRejected("bad_filename", sensitive=sensitive)
+        raise SpoolRejected("bad_filename")
+    raw_bytes = read_private_regular_file(inbound_dir / filename)
     try:
-        return validate_payload(filename, name_match.group(2), payload)
-    except SpoolRejected as rejection:
-        raise SpoolRejected(rejection.args[0], sensitive=sensitive) from None
+        payload = json.loads(raw_bytes.decode("utf-8"), parse_constant=reject_json_constant)
+    except (UnicodeDecodeError, ValueError):
+        raise SpoolRejected("bad_json") from None
+    return validate_payload(filename, name_match.group(2), payload)
 
 
 def read_private_regular_file(path: Path) -> bytes:
@@ -225,8 +238,21 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
         text = None
     elif not isinstance(text, str):
         raise SpoolRejected("bad_text")
+    else:
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SpoolRejected("bad_text") from None   # lone surrogates
     received_at = payload.get("received_at")
     if isinstance(received_at, bool) or not isinstance(received_at, (int, float)):
+        raise SpoolRejected("bad_received_at")
+    try:
+        received_at = float(received_at)
+    except OverflowError:
+        raise SpoolRejected("bad_received_at") from None
+    if not math.isfinite(received_at) or not (
+        MIN_RECEIVED_AT_EPOCH <= received_at <= time.time() + MAX_RECEIVED_AT_FUTURE_SECONDS
+    ):
         raise SpoolRejected("bad_received_at")
     user_msg_seq = payload.get("user_msg_seq")
     if user_msg_seq is not None and (isinstance(user_msg_seq, bool) or not isinstance(user_msg_seq, int)):
@@ -236,6 +262,6 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
         kind=kind,
         client_msg_id=client_msg_id,
         text=text,
-        received_at=float(received_at),
+        received_at=received_at,
         user_msg_seq=user_msg_seq,
     )

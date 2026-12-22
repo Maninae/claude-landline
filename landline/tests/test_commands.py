@@ -4,6 +4,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from landline.runtime.commands import (
     _parse_command,
     _status_text,
@@ -348,6 +350,7 @@ class TestCommandRouter:
         from landline.config import AGENT_NAME
         state = {"session_id": None, "turn_count": 0}
         router = self._make_router(state=state, workspace=tmp_workspace)
+        _unlock_router(router)
         result = router.handle("/status")
         assert result is not None
         assert AGENT_NAME in result
@@ -355,6 +358,7 @@ class TestCommandRouter:
     def test_context_routes_to_context_text(self):
         state = {"session_id": "abcdefghijklmnop", "turn_count": 9}
         router = self._make_router(state=state)
+        _unlock_router(router)
         with patch(
             "landline.runtime.commands.get_context_percent", return_value=40.0,
         ):
@@ -365,8 +369,34 @@ class TestCommandRouter:
 
     def test_context_no_session_returns_notice(self):
         router = self._make_router(state={"session_id": None, "turn_count": 0})
+        _unlock_router(router)
         result = router.handle("/context")
         assert "No active session" in result
+
+    @pytest.mark.parametrize("command", ["/status", "/context", "/STATUS"])
+    def test_r1_n12_status_and_context_refused_while_locked(self, command, no_subprocess, tmp_workspace):
+        router = self._make_router(state={"session_id": "abc", "turn_count": 4}, workspace=tmp_workspace)
+        result = router.handle(command)
+        assert result == "🔒 %s is available after unlock." % command.lower()
+        assert "turns" not in result and "Lock:" not in result
+
+    def test_r1_n12_new_still_runs_while_locked(self):
+        router = self._make_router(state={"session_id": "abc", "turn_count": 4})
+        assert "locked" in router.handle("/new").lower()
+
+    def test_r1_s1_expired_unlock_refuses_doctor_and_status(self, no_subprocess, tmp_workspace):
+        import time as _time
+        state = {"session_id": "abc", "turn_count": 1}
+        router = self._make_router(state=state, workspace=tmp_workspace)
+        _unlock_router(router)
+        # Unlock went stale without any other path applying expiry.
+        router._lock_manager._state["unlock_timestamp"] = _time.time() - 10 ** 7
+        with patch("landline.runtime.commands.DOCTOR_SCRIPT", "/bin/echo"), \
+             patch("landline.runtime.commands.subprocess.Popen") as popen:
+            assert "after unlock" in router.handle("/doctor fix it")
+            assert "after unlock" in router.handle("/status")
+        popen.assert_not_called()
+        assert router._lock_manager.is_locked
 
     def test_unlock_is_unknown_command(self):
         """/unlock is removed — passphrase is typed directly after /new."""
@@ -388,6 +418,7 @@ class TestCommandRouter:
         from landline.config import AGENT_NAME
         state = {"session_id": None, "turn_count": 0}
         router = self._make_router(state=state, workspace=tmp_workspace)
+        _unlock_router(router)
         r1 = router.handle("/STATUS")
         r2 = router.handle("/Status")
         assert AGENT_NAME in r1
@@ -841,3 +872,10 @@ class TestCustomCommands:
         self._install_script(monkeypatch, tmp_path)
         router = self._make_router(tmp_path)
         assert router.handle("/nothing") == "Unknown command: /nothing"
+
+
+def _unlock_router(router):
+    """Mark the router's lock manager freshly unlocked."""
+    import time as _time
+    router._lock_manager._lock_state = "unlocked"
+    router._lock_manager._state["unlock_timestamp"] = _time.time()

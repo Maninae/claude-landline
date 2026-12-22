@@ -26,7 +26,7 @@ Transport-local skips (edits, anonymous senders, non-owner senders, non-message 
 | `NoticeLevel` | Notice severity | `INFO`, `WARNING` |
 | `TransportCapabilities` | What the wire can render | `max_message_chars`, `markup`, `renders_tables`, `streams_deltas`, `supports_ack_reactions`, `can_send_media`, `push_when_away` |
 | `TransportHooks` | Callbacks the core hands a transport at `start` | `wake()`, `request_pause(transport_name)` |
-| `TransportContext` | Shared core state a transport may persist into, plus an optional lock read | `state` dict, `persist_state(state)`, `lock_state` (optional `() -> "locked" \| "unlocked"`, expiry already applied, main-loop thread only; None in tests; Telegram ignores it) |
+| `TransportContext` | Shared core state a transport may persist into, plus an optional lock read | `state` dict, `persist_state(state)`, `lock_state` (optional `() -> "locked" \| "unlocked"`, expiry applied, read-only and safe from any thread; None in tests; Telegram ignores it; the only lock source a transport may publish) |
 | `Transport` | One backend (protocol) | `start`, `signal_stop`, `stop`, `drain`, `has_pending`, `commit_item`, `release_items`, `fetch_media`, `sink_for`, `owner_conversation_id`, `check_health` |
 | `Sink` | One conversation's output (protocol) | `conversation_key`, `send_text`, `send_text_delta`, `send_status`, `send_notice`, `send_media`, `send_typing`, `ack`, `turn_boundary` |
 
@@ -51,7 +51,7 @@ flowchart TD
     sinkout --> wake
 ```
 
-A batch-level exception notifies the owner conversation, then calls `release_items` for every item not yet committed (`_run_one_batch`).
+A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`orchestrator/item_isolation.py`) retries each uncommitted item alone, releases an item that fails by itself, and on its third failure dead-letters it (one notice to its own conversation, then commit).
 
 ## Invariants
 
@@ -59,7 +59,8 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 - **Wake after queue.** A transport calls `hooks.wake()` only after the item is queued where `drain()` will find it.
 - **`request_pause` is O(1), any thread, owner-verified.** Call it only for a `/pause` from the owner identity; a stranger's stranded flag would interrupt the operator's next turn. The PAUSE item still arrives through `drain()` too (the core commits or defers it).
 - **Commit after notice.** The core sends a notice (unsupported, LOCKED_HELP, overflow, too-long) BEFORE committing the item it answers; a failed send leaves the item uncommitted for redelivery. `commit_item` must be durable before it returns.
-- **Release on batch error.** Never bulk-commit on error; uncommitted items are released and must be redelivered.
+- **Release on batch error, dead-letter poison.** Never bulk-commit on error; an item that fails alone is released and must be redelivered, up to 3 attempts, then it is committed with one notice to its own conversation. Launching commands (`/doctor`, custom) commit before they run.
+- **Lock state comes from the core only.** A transport publishes lock state only from `TransportContext.lock_state`; no sink infers it from text.
 - **Core never builds markup.** The core hands sinks markdown text, `StatusLine`s, and plain notice text. All HTML (or any other wire markup) is built inside the backend.
 - **Unsolicited output goes to the last dispatched sink.** Background-turn output (no dispatched turn) routes through `pump.set_idle_route(sink)`, set on every dispatch, so it lands in the conversation that last spoke.
 - **Daemon-initiated output goes to the primary transport's owner conversation** (`primary_transport.sink_for(owner_conversation_id())`): overflow, internal error, restart continuation, a stranded `/pause` with no item.
@@ -76,7 +77,7 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 | `item_id` / `conversation_id` / `sender_identity` / `ack_ref` | `str(update_id)` / `str(chat.id)` / `str(from.id)` / `str(message_id)` (None if not an int) |
 | `received_at_epoch` | `message["date"]`, None when missing or 0 |
 | Kind precedence | photo (largest size only), then voice/audio/video_note (in `VOICE_ACCEPT_TYPES`), then bare `video` or `video/*` document, then document, then text (`/pause` → PAUSE, `/...` → COMMAND, empty → UNSUPPORTED) |
-| Skips inside `drain()` | No message or an edit: commit silently. Missing chat.id or from.id: log, commit. Guard rejects from.id: log, commit, then `reject_fn` |
+| Skips inside `drain()` | No message or an edit: commit silently. Missing chat.id or from.id (from.id must be a real int): log, commit. Guard rejects from.id: log, commit, then `reject_fn`. Owner `from.id` in a chat other than the owner chat: log by chat id, commit silently |
 | Owner identity | `guard.is_allowed(from.id)` against Keychain `telegram-allowed-chat-ids` (cached, fail-closed); owner conversation is Keychain `telegram-chat-id` |
 | `commit_item` | Advance `state["last_update_id"]` (forward only), persist immediately, tell the poller `advance_processed_cursor` |
 | `release_items` | Poller `discard_queued_ids` so the next long-poll re-queues them (the dedup set is otherwise never pruned) |
@@ -98,14 +99,16 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 | Kind mapping | `text`: `/pause` rule (same as Telegram) → PAUSE, `/...` → COMMAND, blank → UNSUPPORTED, else TEXT; `unlock` → UNLOCK_ATTEMPT (passphrase, never logged); `pause` → PAUSE with text `/pause` |
 | Owner identity | The web app's passphrase gate; the chat dir is private to the running user (0700, owner-checked, symlinks refused) |
 | `commit_item` | Unlink the file, fsync `inbound/`. Raises only if the unlink fails; an fsync failure after it is logged (class name) and swallowed |
-| Rejections | Malformed files go to `inbound/rejected/` (newest 50 kept); a rejected file that is or may be an `unlock` is unlinked instead, never quarantined |
-| Lock state | From `TransportContext.lock_state`: at `start`, then in `check_health` at most once a second, a change is appended as a `notice` with `meta.lock` (`locked`: body = LOCKED help; `unlocked`: body null). The sink's own lock meta (LOCKED help notice, unlock reply) and the newest `meta.lock` already in the log count as published, so nothing repeats |
+| Rejections | Any file `drain` cannot judge (malformed, oversize, non-finite or implausible `received_at`, unencodable text, or any unexpected error) is deleted; `inbound/rejected/` keeps only a `{reason, rejected_at}` record (newest 50), never content |
+| Lock state | From `TransportContext.lock_state`: at `start`, then from the poll thread at most once a second (so a change shows within ~1 s even mid-turn), a change is appended as a `notice` with `meta.lock` (`locked`: body = LOCKED help; `unlocked`: body null). This is the only `meta.lock` writer; the newest `meta.lock` already in the log seeds the dedup after a restart |
+| Restart repair | At `start`, every turn the log tail still shows open gets a `turn_end` with `meta.reason = "restart"` |
+| Privacy | The poll thread re-checks the chat dir and spool dirs every 10 s; loosened permissions make the transport inert for good (logged once) |
 | `release_items` | Forget the in-flight filenames; the next `drain` hands them out again |
 | `fetch_media` | Returns None (no inbound media yet) |
 | `/pause` fast path | Poll thread (every `poll_ms`, default 150) calls `request_pause("webchat")` once per new pause file, then `wake()`; `drain` signals a pause file the poller has not seen yet (same once-per-file set) |
 | `check_health` | Restarts a dead poll thread; never raises |
 | `start` / `stop` | `ensure_chat_dir` + spool dirs; any failure logs once and leaves the transport inert (`drain` returns []), never fatal. Stop joins the poll thread |
-| `Sink` | `WebChatSink` (`webchat/sink.py`): each call appends one event to `events.jsonl` (`event_log.py`): `send_text` → `bubble_final` (current `turn_id`, `bubble_id`; `meta.lock="unlocked"` on the unlock reply, a `notice` with `meta.lock="locked"` for LOCKED_HELP); `send_status` → `status` for TOOL lines (`meta.lines`) and one `notice` per NOTICE line, order kept; events outside a turn carry no `turn_id` (`turn_end` clears it); `send_notice` → `notice` (`meta.level`); `send_typing` → `typing` (one per 15 s); `ack` → `ack` (`meta.client_msg_ids`, `meta.state`); `turn_boundary` → `turn_start` / `turn_end`; `send_media` raises |
+| `Sink` | `WebChatSink` (`webchat/sink.py`): each call appends one event to `events.jsonl` (`event_log.py`): `send_text` → `bubble_final` (current `turn_id`, `bubble_id`; a body over 200k chars becomes several bubbles; lone surrogates replaced; an event the log refuses becomes a warning notice, never a silent drop); `send_status` → `status` for TOOL lines (`meta.lines`) and one `notice` per NOTICE line, order kept; events outside a turn carry no `turn_id` (`turn_end` clears it); `send_notice` → `notice` (`meta.level`); `send_typing` → `typing` (one per 15 s); `ack` → `ack` (`meta.client_msg_ids`, `meta.state`); `turn_boundary` → `turn_start` / `turn_end`; `send_media` raises |
 | Capabilities | 64000 chars, `markdown`, tables, no deltas, acks, no media out, push when away |
 
 ## Config

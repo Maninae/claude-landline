@@ -23,6 +23,9 @@ from landline.runtime.lock import LockManager
 from landline.runtime.logging import log
 from landline.runtime.state import get_context_percent, get_session_age_seconds
 
+# Read-only commands that still reveal session details: refused while locked.
+LOCKED_REFUSED_COMMANDS = frozenset({"/status", "/context"})
+
 
 def _parse_command(text: str) -> Tuple[str, str]:
     """Split a message into (command, argument). Returns ("", "") if empty."""
@@ -199,14 +202,34 @@ class CommandRouter:
         # the subprocess on the old session).
         self._reset_claude_fn = reset_claude_fn
 
+    def has_side_effect(self, text: str) -> bool:
+        """True for commands that launch something (``/doctor``, custom commands).
+
+        The caller commits such an item BEFORE ``handle`` so a failed reply
+        can never make it run twice.
+        """
+        cmd, _ = _parse_command(text)
+        return cmd == "/doctor" or cmd in CUSTOM_COMMANDS
+
     def handle(self, text: str) -> Optional[str]:
-        """Process a slash command. Returns reply text, or None if not a command."""
+        """Process a slash command. Returns reply text, or None if not a command.
+
+        - Unlock expiry is applied before ANY command decision.
+        - While locked only ``/new`` runs; ``/status`` and ``/context`` are
+          refused (they reveal session details), and ``/doctor`` / custom
+          commands keep their own lock replies.
+        """
         cmd, arg = _parse_command(text)
         if not cmd.startswith("/"):
             return None
 
+        self._lock_manager.check_expiry()
+
         if cmd == "/new":
             return self._handle_new()
+
+        if cmd in LOCKED_REFUSED_COMMANDS and self._lock_manager.is_locked:
+            return f"🔒 {cmd} is available after unlock."
 
         if cmd == "/status":
             return _status_text(self._state, self._lock_manager, self._workspace)
@@ -283,9 +306,10 @@ class CommandRouter:
         and streams go to DEVNULL so the child can never block on a dead pipe.
         The operator's issue text rides as a single argv element (no shell).
 
-        Lock-gated: unlike /status, the doctor can CHANGE the system (it
-        applies safe fixes), so a locked session may not launch it.
+        Lock-gated (unlock expiry re-checked first): the doctor can CHANGE
+        the system (it applies safe fixes), so a locked session may not launch it.
         """
+        self._lock_manager.check_expiry()
         if self._lock_manager.is_locked:
             return "🩺 /doctor is available after unlock."
         if not DOCTOR_SCRIPT:

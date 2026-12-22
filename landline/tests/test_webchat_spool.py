@@ -66,6 +66,7 @@ class TestRejections:
         self.assert_rejected(chat_dir, spool_filename(GOOD_ID), "oversize")
 
     @pytest.mark.parametrize("filename", [
+        "\u0661797800000000-abcdefgh.json"[:0] + "\u0661" * 13 + "-abcdefgh.json",  # r1 n2: Arabic-Indic digits
         "123-abcdefgh.json",               # short epoch
         "1797800000000-short.json",        # id too short
         "1797800000000-bad id!!.json",     # bad characters
@@ -111,43 +112,18 @@ class TestRejections:
         write_spool_file(chat_dir, GOOD_ID, mode=0o644)
         self.assert_rejected(chat_dir, spool_filename(GOOD_ID), "not_private")
 
-    def test_reject_moves_into_rejected_dir(self, chat_dir):
-        write_spool_file(chat_dir, GOOD_ID, raw_bytes=b"junk")
-        spool_disposal.reject_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
+    def test_r1_n1_reject_deletes_and_keeps_only_reason_and_time(self, chat_dir):
+        write_spool_file(chat_dir, GOOD_ID, kind="unlock", text="pass words secret",
+                         payload_overrides={"v": 9})
+        spool_disposal.reject_spool_file(inbound(chat_dir), spool_filename(GOOD_ID), "bad_version")
         assert spool.list_spool_names(inbound(chat_dir)) == []
-        assert (inbound(chat_dir) / spool.REJECTED_DIRNAME / spool_filename(GOOD_ID)).exists()
-
-    def test_sensitive_reject_unlinks_instead_of_quarantining(self, chat_dir):
-        write_spool_file(chat_dir, GOOD_ID, kind="unlock", text="pass words")
-        spool_disposal.reject_spool_file(inbound(chat_dir), spool_filename(GOOD_ID), sensitive=True)
-        assert spool.list_spool_names(inbound(chat_dir)) == []
-        assert os.listdir(str(inbound(chat_dir) / spool.REJECTED_DIRNAME)) == []
-
-    @pytest.mark.parametrize("overrides,raw,expected", [
-        ({"v": 2}, None, True),                       # unlock with a bad version
-        ({"received_at": "x"}, None, True),           # unlock with a bad field
-        (None, b'{"kind": "unlock", "text": "pass', True),  # truncated unlock JSON
-        (None, b"{not json", False),
-    ])
-    def test_unlock_rejections_are_sensitive(self, chat_dir, overrides, raw, expected):
-        write_spool_file(chat_dir, GOOD_ID, kind="unlock", text="pass words",
-                         payload_overrides=overrides, raw_bytes=raw)
-        with pytest.raises(spool.SpoolRejected) as excinfo:
-            spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
-        assert excinfo.value.sensitive is expected
-
-    def test_unlock_with_bad_filename_is_sensitive(self, chat_dir):
-        name = "1797800000000-x.json"
-        write_spool_file(chat_dir, "abcdefgh", kind="unlock", text="pass words", filename=name)
-        with pytest.raises(spool.SpoolRejected) as excinfo:
-            spool.read_spool_file(inbound(chat_dir), name)
-        assert excinfo.value.args[0] == "bad_filename" and excinfo.value.sensitive
-
-    def test_text_rejection_is_not_sensitive(self, chat_dir):
-        write_spool_file(chat_dir, GOOD_ID, payload_overrides={"v": 2})
-        with pytest.raises(spool.SpoolRejected) as excinfo:
-            spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
-        assert not excinfo.value.sensitive
+        (record_name,) = os.listdir(str(inbound(chat_dir) / spool.REJECTED_DIRNAME))
+        assert GOOD_ID not in record_name
+        record_path = inbound(chat_dir) / spool.REJECTED_DIRNAME / record_name
+        record = json.loads(record_path.read_text())
+        assert set(record) == {"reason", "rejected_at"} and record["reason"] == "bad_version"
+        assert b"pass words" not in record_path.read_bytes()
+        assert os.stat(str(record_path)).st_mode & 0o777 == 0o600
 
     def test_prune_keeps_newest(self, chat_dir):
         rejected_dir = inbound(chat_dir) / spool.REJECTED_DIRNAME
@@ -193,3 +169,45 @@ class TestPauseRule:
         write_spool_file(chat_dir, GOOD_ID, text="  /PAUSE  ")
         message = spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
         assert spool.is_pause_message(message)
+
+
+class TestR1B1Poison:
+    """r1 B1: a file the reader cannot judge is always a SpoolRejected, never a crash."""
+
+    def write_raw(self, chat_dir, raw):
+        return write_spool_file(chat_dir, GOOD_ID, raw_bytes=raw)
+
+    def assert_rejected(self, chat_dir):
+        with pytest.raises(spool.SpoolRejected):
+            spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
+
+    def test_r1_b1_deep_nesting_rejected(self, chat_dir):
+        self.write_raw(chat_dir, b"[" * 30000)
+        self.assert_rejected(chat_dir)
+
+    @pytest.mark.parametrize("received_at", ["NaN", "Infinity", "-Infinity", "1e18", "0", "-5",
+                                             "1" + "0" * 400])
+    def test_r1_b1_non_finite_or_implausible_received_at_rejected(self, chat_dir, received_at):
+        raw = ('{"v":1,"kind":"text","client_msg_id":"%s","text":"hi","received_at":%s,'
+               '"user_msg_seq":null}' % (GOOD_ID, received_at)).encode()
+        self.write_raw(chat_dir, raw)
+        self.assert_rejected(chat_dir)
+
+    @pytest.mark.parametrize("kind,text", [("text", "/\\ud800"), ("unlock", "\\ud800")])
+    def test_r1_b1_lone_surrogate_text_rejected(self, chat_dir, kind, text):
+        raw = ('{"v":1,"kind":"%s","client_msg_id":"%s","text":"%s","received_at":1797800000.0,'
+               '"user_msg_seq":null}' % (kind, GOOD_ID, text)).encode()
+        self.write_raw(chat_dir, raw)
+        self.assert_rejected(chat_dir)
+
+    def test_r1_b1_unexpected_error_becomes_a_rejection(self, chat_dir):
+        write_spool_file(chat_dir, GOOD_ID)
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(spool, "validate_payload", lambda *a: (_ for _ in ()).throw(MemoryError()))
+            with pytest.raises(spool.SpoolRejected) as excinfo:
+                spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
+        assert excinfo.value.args[0] == "unreadable"
+
+    def test_r1_b1_sane_recent_timestamp_still_accepted(self, chat_dir):
+        write_spool_file(chat_dir, GOOD_ID)
+        assert spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID)).text == "hello"

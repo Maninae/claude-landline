@@ -184,9 +184,14 @@ def test_unlock_text_and_pause_round_trip(web_daemon, tmp_path):
                      epoch_ms=1797800000001)
     wait_until(lambda: not daemon._lock_manager.is_locked, "unlock")
     wait_until(lambda: spool_names(chat_dir) == [], "unlock file commit")
+    unlocked_at = time.monotonic()
     unlocked = [event for event in read_events(chat_dir) if event["type"] == "bubble_final"]
     assert unlocked[-1]["body"] == UNLOCKED_REPLY
-    assert unlocked[-1]["meta"] == {"lock": "unlocked"}
+    assert "meta" not in unlocked[-1]   # r1 S3: text never carries lock state
+    # The core's lock state reaches the log through the transport's publish, promptly.
+    wait_until(lambda: any((e.get("meta") or {}).get("lock") == "unlocked"
+                           for e in read_events(chat_dir)), "unlocked notice")
+    assert time.monotonic() - unlocked_at < 1.5
     time.sleep(1.2)  # past the 1 s lock-check limit: the poll must not repeat "unlocked"
     lock_events = [e["meta"]["lock"] for e in read_events(chat_dir) if "lock" in (e.get("meta") or {})]
     assert lock_events == ["locked", "unlocked"]

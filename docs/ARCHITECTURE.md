@@ -75,6 +75,7 @@ every other package is imported from its owning sub-module.
 | `daemon.py` | `LandlineDaemon` — state, transports, host API for handlers (`_sink_for_item`, `_owner_sink`, `_commit_item`, `_fetch_media`, `_check_lock_gate`, `_inject_and_dispatch`, `_ack`), overflow cap, batch-error release, main loop |
 | `batch.py` | Per-batch pipeline (`process_item_batch`, `classify_and_dispatch`, `handle_pause_items`, `process_unlock_attempts`, `process_commands`, `check_lock_gate`, `inject_and_dispatch`, `process_text_batch`, `coalesce_messages`, `consume_stranded_pause_flag`) — all take `daemon` as first arg; state stays on the daemon object |
 | `restart.py` | `handle_restart_continuation` — the two-phase trigger-file unlink |
+| `item_isolation.py` | `run_one_batch` — per-item retry of a failed batch, attempt counting, dead-letter (3 attempts, one notice to the item's own conversation) |
 
 ### `claude/` — Claude subprocess I/O + turn lifecycle
 
@@ -126,9 +127,11 @@ every other package is imported from its owning sub-module.
 | Module | Purpose |
 |---|---|
 | `transport.py` | `WebChatTransport` — spool poll thread (`/pause` fast path + wake), drain / durable commit / release, inert-on-bad-dir start |
-| `spool.py` | Stateless inbound spool reading: private-dir setup, listing, bounded read, validation (`SpoolRejected.sensitive` for possible passphrases) |
-| `spool_disposal.py` | Commit (unlink + dir fsync), reject (quarantine, or unlink when sensitive), prune `rejected/` to 50 |
+| `spool.py` | Stateless inbound spool reading: private-dir setup, listing, bounded read, validation (any unexpected error is a rejection) |
+| `spool_disposal.py` | Commit (unlink + dir fsync), reject (delete + reason/timestamp record), prune `rejected/` to 50 |
 | `inbound_items.py` | Pure spool message → `InboundItem` kind mapping |
+| `bodies.py` | Encodable text (lone surrogates replaced) and splitting of oversize bubble bodies |
+| `upkeep.py` | Lock-state publish, restart repair of open turns, privacy re-check (stateless, never raise) |
 | `sink.py` | `WebChatSink` — every sink call becomes one chat event (`bubble_final`, `status`, `notice`, `typing`, `ack`, `turn_start` / `turn_end`) |
 | `event_log.py` | Vendored chat event log (byte-identical copy in the web app); append under `flock`, followers by seq |
 | `capabilities.py` | Leaf — `TRANSPORT_NAME`, owner ids, `WEBCHAT_CAPABILITIES` |
@@ -898,10 +901,13 @@ extra writes are cheap.
   overflow — if the send raises, leave the item uncommitted so the
   transport re-delivers it. Advancing first would silently confirm the
   update while the user never learns it was dropped.
-- **No bulk-commit on batch-level exception.** Items that were
-  actually handled already committed themselves via `_commit_item` (and
-  were recorded in `_batch_committed_keys`). `_run_one_batch` passes the
-  rest to `Transport.release_items`; for Telegram that is the poller's
+- **No bulk-commit on batch-level exception; isolate per item.** Items
+  that were actually handled already committed themselves via
+  `_commit_item` (recorded in `_batch_committed_keys`). `_run_one_batch`
+  (`item_isolation.py`) retries each remaining item alone; one that fails
+  by itself goes to `Transport.release_items` until its third failure,
+  then it is dead-lettered (one notice to its own conversation, commit),
+  so a poison item cannot starve the loop or the other transport. Release for Telegram that is the poller's
   `discard_queued_ids`, so the next long-poll re-queues them —
   without this the cursor stays behind but the dedup set blocks
   re-delivery, silently dropping the messages.

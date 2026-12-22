@@ -20,7 +20,7 @@ import pytest
 from landline.claude.dispatch import ClaudeStreamResult
 from landline.config import LOCKED_HELP, MAX_QUEUED_UPDATES
 from landline.orchestrator import LandlineDaemon
-from landline.orchestrator.daemon import INTERNAL_ERROR_NOTICE
+from landline.orchestrator.daemon import DEAD_LETTER_NOTICE
 from landline.runtime.batch_classifier import UNSUPPORTED_NOTICE
 from landline.tests.conftest import FAKE_UNLOCK_PASSPHRASE, make_quiet_failure_tracker
 from landline.tests.fake_transport import FAKE_OWNER_CONVERSATION, FakeTransport, make_item
@@ -308,21 +308,53 @@ class TestMainLoopPaths:
         daemon._apply_overflow_cap([make_item(i, text="x") for i in range(MAX_QUEUED_UPDATES + 1)])
         assert transport.committed_ids() == []
 
-    def test_batch_error_notifies_owner_and_releases_only_uncommitted(self, core):
+    def test_r1_b1_batch_error_isolates_items_and_dead_letters_the_poison_one(self, core):
         daemon, transport, _ = core
         items = [make_item(i, text="t", conversation_id=OTHER_CONVERSATION) for i in (1, 2, 3)]
 
-        def fail_after_first(batch_items):
-            daemon._commit_item(batch_items[0])
-            raise RuntimeError("boom")
+        def poison_is_item_2(batch_items):
+            ids = [item.item_id for item in batch_items]
+            if "1" in ids:
+                daemon._commit_item(batch_items[ids.index("1")])
+            if "2" in ids:
+                raise RuntimeError("secret text must not reach the log")
+            for item in batch_items:
+                daemon._commit_item(item)
 
-        with patch.object(daemon, "_process_item_batch", side_effect=fail_after_first):
+        with patch.object(daemon, "_process_item_batch", side_effect=poison_is_item_2):
             daemon._run_one_batch(items)
-        assert transport.committed_ids() == ["1"]
-        assert transport.released_ids() == ["2", "3"]
-        assert transport.texts_sent() == [INTERNAL_ERROR_NOTICE]
-        assert transport.texts_sent(FAKE_OWNER_CONVERSATION) == [INTERNAL_ERROR_NOTICE]
+            # Healthy items went through in isolation; only the poison one is released.
+            assert transport.committed_ids() == ["1", "3"]
+            assert transport.released_ids() == ["2"]
+            assert transport.texts_sent() == []
+            daemon._run_one_batch([items[1]])
+            assert transport.released_ids() == ["2", "2"]
+            daemon._run_one_batch([items[1]])
+        assert transport.committed_ids() == ["1", "3", "2"]
+        assert transport.released_ids() == ["2", "2"]
+        # One notice, to the poison item's OWN conversation, not the owner's.
+        assert transport.texts_sent(OTHER_CONVERSATION) == [DEAD_LETTER_NOTICE]
+        assert transport.texts_sent(FAKE_OWNER_CONVERSATION) == []
         assert daemon._batch_committed_keys is None
+        assert daemon._item_attempts == {}
+
+    def test_r1_b1_success_forgets_earlier_failures(self, core):
+        daemon, transport, _ = core
+        item = make_item(5, text="t")
+        calls = {"count": 0}
+
+        def fail_once(batch_items):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("transient")
+            daemon._commit_item(batch_items[0])
+
+        with patch.object(daemon, "_process_item_batch", side_effect=fail_once):
+            daemon._run_one_batch([item])
+            assert daemon._item_attempts == {("fake", "5"): 1}
+            daemon._run_one_batch([item])
+        assert daemon._item_attempts == {}
+        assert transport.committed_ids() == ["5"]
 
 
 class TestRealRunLoop:

@@ -1,39 +1,60 @@
 """Spool disposal: removing files from the inbound spool (commit, reject, prune).
 
 - ``unlink_spool_file`` + ``fsync_dir`` make a commit durable.
-- ``reject_spool_file`` quarantines a malformed file in ``rejected/``, or
-  unlinks it when it is ``sensitive`` (a possible passphrase is never kept).
-- ``prune_rejected_dir`` keeps the newest ``MAX_REJECTED_FILES`` entries.
+- ``reject_spool_file`` deletes a malformed file and writes a small record
+  ``rejected/<ms>-<random>.json`` = ``{"reason", "rejected_at"}``. No content,
+  no filename (it carries the client id) is ever kept: a rejected ``unlock``
+  may hold a passphrase.
+- ``prune_rejected_dir`` keeps the newest ``MAX_REJECTED_FILES`` records.
 - Nothing here logs.
 
 Python 3.9, stdlib only.
 """
 
+import json
 import os
+import secrets
+import time
 from pathlib import Path
 
 from landline.transport.webchat.spool import MAX_REJECTED_FILES, REJECTED_DIRNAME
 
+REJECTION_RECORD_MODE = 0o600
 
-def reject_spool_file(inbound_dir: Path, filename: str, sensitive: bool = False) -> None:
-    """Move one entry into ``rejected/`` (the link itself for a symlink); unlink if that
-    fails or when ``sensitive`` (a possible passphrase is never kept)."""
-    source = Path(inbound_dir) / filename
-    if sensitive:
-        try:
-            os.unlink(str(source))
-        except OSError:
-            pass
-        return
+
+def reject_spool_file(inbound_dir: Path, filename: str, reason: str) -> None:
+    """Delete one spool entry (the link itself for a symlink) and record why.
+
+    The record write is best effort: the delete is what matters.
+    """
     try:
-        os.replace(str(source), str(Path(inbound_dir) / REJECTED_DIRNAME / filename))
+        os.unlink(str(Path(inbound_dir) / filename))
     except FileNotFoundError:
         return
     except OSError:
-        try:
-            os.unlink(str(source))
-        except OSError:
-            pass
+        pass
+    write_rejection_record(Path(inbound_dir), reason)
+
+
+def write_rejection_record(inbound_dir: Path, reason: str) -> None:
+    now = time.time()
+    record_name = "%013d-%s.json" % (int(now * 1000), secrets.token_hex(4))
+    payload = json.dumps({"reason": reason, "rejected_at": round(now, 3)}).encode("ascii")
+    try:
+        fd = os.open(
+            str(inbound_dir / REJECTED_DIRNAME / record_name),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            REJECTION_RECORD_MODE,
+        )
+    except OSError:
+        return
+    try:
+        os.fchmod(fd, REJECTION_RECORD_MODE)
+        os.write(fd, payload)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def prune_rejected_dir(inbound_dir: Path, keep: int = MAX_REJECTED_FILES) -> int:

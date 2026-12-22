@@ -68,21 +68,19 @@ def is_pause_text(text: str) -> bool:
 
 
 def extract_user_id(message: Dict) -> Optional[int]:
-    """Return ``from.id`` as int, or None when ``from``/``from.id`` is absent or non-numeric.
+    """Return ``from.id`` when it is a real (non-bool) int, else None.
 
-    This, never ``chat.id``, is the identity the guard authorizes: a group
-    sender's ``from.id`` differs from the group's ``chat.id``.
+    This is the identity the guard authorizes; the adapter separately
+    requires ``chat.id`` to be the owner chat. Floats, bools and strings are
+    refused (``int(123.9)`` would silently truncate to another id).
     """
     from_field = message.get("from")
     if not isinstance(from_field, dict):
         return None
     user_id = from_field.get("id")
-    if user_id is None:
+    if isinstance(user_id, bool) or not isinstance(user_id, int):
         return None
-    try:
-        return int(user_id)
-    except (TypeError, ValueError):
-        return None
+    return user_id
 
 
 def _media_ref(source_field: str, field: Dict) -> MediaRef:

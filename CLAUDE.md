@@ -310,8 +310,14 @@ before it returns (Telegram: advance `last_update_id`, persist
 immediately, tell the poller). The core sends notices (unsupported /
 LOCKED_HELP / overflow / too-long) BEFORE committing so a failed send
 leaves the item uncommitted. No bulk-commit on a batch-level exception:
-`_run_one_batch` calls `release_items` for everything not yet
-committed. See
+`_run_one_batch` (`orchestrator/item_isolation.py`) retries every
+uncommitted item of a failed multi-item batch ALONE, releases an item
+that fails by itself, and after `MAX_ITEM_ATTEMPTS` (3) dead-letters it:
+one `DEAD_LETTER_NOTICE` to its own conversation, then commit. A poison
+item can never block other items or the other transport. Launching
+commands (`/doctor`, custom commands) commit BEFORE they run; every
+command decision re-applies unlock expiry first, and `/status` /
+`/context` are refused while locked. See
 [ARCHITECTURE → Cursor advance](docs/ARCHITECTURE.md#cursor-advance--durability--at-least-once).
 
 ## Queueing + `/pause` — strict rules
@@ -376,6 +382,12 @@ Rules:
 - The web chat never logs spool text or `unlock` passphrases, and stays
   inert (never fatal) when its chat dir is not private. Rules:
   `landline/transport/webchat/CLAUDE.md`.
+- Lock state reaches a transport only through `TransportContext.lock_state`
+  (read-only, any thread). No sink infers lock state from text: model
+  output can equal LOCKED_HELP or the unlock reply word for word.
+- Telegram processes only messages whose `chat.id` is the owner chat (and
+  whose `from.id` is a real int on the allowlist); the owner speaking in
+  another chat is committed silently and logged by chat id.
 - The core never reads `InboundItem.native` and never builds backend
   markup: it hands sinks markdown, `StatusLine`s, and plain notice text.
 - Media is fetched lazily (`daemon._fetch_media`) and only AFTER
@@ -446,7 +458,7 @@ Before ANY change, run the full suite and verify it passes:
 cd claude-landline && /usr/bin/python3 -m pytest landline/tests/ -q
 ```
 
-The suite is 1 701 tests covering unit / integration / regression paths
+The suite is 1 751 tests covering unit / integration / regression paths
 for every subsystem, including the desync-regression tests that make
 `StreamPump` load-bearing. Test isolation (autouse fixtures that
 redirect the workspace, log path, Keychain, and network) is itself

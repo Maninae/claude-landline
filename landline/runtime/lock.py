@@ -99,6 +99,21 @@ class LockManager:
         else:
             self._lock_state = LOCKED
 
+    def effective_lock_state(self) -> str:
+        """Read-only lock state with unlock expiry applied; safe from any thread.
+
+        Never mutates or persists (``check_expiry`` does that on the main loop):
+        an unlock past ``UNLOCK_DURATION_SECONDS`` already reads LOCKED here.
+        """
+        if self._lock_state != UNLOCKED:
+            return LOCKED
+        stored_unlock_timestamp = float(self._state.get("unlock_timestamp", 0.0) or 0.0)
+        if stored_unlock_timestamp <= 0:
+            return LOCKED
+        if time.time() - stored_unlock_timestamp >= UNLOCK_DURATION_SECONDS:
+            return LOCKED
+        return UNLOCKED
+
     def check_expiry(self) -> bool:
         """Check whether the unlock has expired.  If so, re-lock and persist.
 
@@ -130,11 +145,15 @@ class LockManager:
         self._persist_lockout()
 
     def try_silent_unlock(self, text: str) -> bool:
-        """Try text as a direct passphrase without counting failures.
+        """Try text as a direct passphrase.
 
         Used when a plain message arrives while locked — lets the user type
         just the passphrase after /new instead of /unlock <passphrase>.
         Returns True if the passphrase matched and session is now unlocked.
+
+        - A miss COUNTS as a failed guess (ordinary texts sent while locked
+          included): ``UNLOCK_MAX_ATTEMPTS`` misses start an escalating lockout.
+        - During a lockout every attempt returns False without hashing.
         """
         # Gate on max(wall, monotonic) — a forward wall-clock jump must not
         # retire an active lockout early.

@@ -216,6 +216,12 @@ class TelegramTransport:
             )
             self._commit_update_id(update_id)
             return None, parsed.chat_id
+        if parsed.chat_id != self.chat_id:
+            # The owner speaking in another chat (a group) must not re-route
+            # replies or later background output there.
+            log(f"Ignored owner message from non-owner chat: chat_id={parsed.chat_id}")
+            self._commit_update_id(update_id)
+            return None, None
         return parsed.item, None
 
     def commit_item(self, item: InboundItem) -> None:
@@ -289,13 +295,16 @@ class TelegramTransport:
     def _on_update_queued(self, update: Dict) -> None:
         """Fast /pause path, then wake the core (the update is already queued).
 
-        - Only an allowlisted ``from.id`` may request a pause: a stranded flag
-          from a stranger would interrupt the operator's next call.
+        - Only an allowlisted ``from.id`` in the owner chat may request a
+          pause: a stranded flag from a stranger would interrupt the
+          operator's next call.
         """
         try:
             message = update.get("message") or {}
             text = (message.get("text") or "").strip().lower()
-            if is_pause_text(text):
+            chat = message.get("chat")
+            chat_id = str(chat.get("id", "")) if isinstance(chat, dict) else ""
+            if is_pause_text(text) and chat_id == self.chat_id:
                 user_id = extract_user_id(message)
                 if user_id is not None and self._guard_fn(user_id) and self._hooks is not None:
                     self._hooks.request_pause(TRANSPORT_NAME)
