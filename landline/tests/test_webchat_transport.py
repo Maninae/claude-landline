@@ -8,7 +8,9 @@ import pytest
 
 from landline.tests.webchat_helpers import make_chat_dir, spool_filename, write_spool_file
 from landline.transport.base import InboundKind, TransportContext, TransportHooks
-from landline.transport.webchat import spool
+from landline.config import LOCKED_HELP
+from landline.tests.webchat_helpers import read_events
+from landline.transport.webchat import spool, spool_disposal
 from landline.transport.webchat.capabilities import OWNER_CONVERSATION_ID, SENDER_IDENTITY
 from landline.transport.webchat.transport import WebChatTransport
 
@@ -30,9 +32,10 @@ class RecordingHooks:
         self.wakes.set()
 
 
-def make_transport(chat_dir, poll_ms=FAST_POLL_MS):
-    return WebChatTransport(TransportContext(state={}, persist_state=lambda s: None),
-                            chat_dir=chat_dir, poll_ms=poll_ms)
+def make_transport(chat_dir, poll_ms=FAST_POLL_MS, lock_state=None):
+    return WebChatTransport(
+        TransportContext(state={}, persist_state=lambda s: None, lock_state=lock_state),
+        chat_dir=chat_dir, poll_ms=poll_ms)
 
 
 @pytest.fixture
@@ -222,3 +225,111 @@ def test_sink_is_cached_per_conversation(started):
     sink = transport.sink_for(transport.owner_conversation_id())
     assert sink is transport.sink_for("owner")
     assert sink.conversation_key == "webchat:owner"
+
+
+class TestCommitDurability:
+    def test_fsync_failure_after_unlink_is_logged_not_raised(self, started, chat_dir, tmp_path):
+        transport, _ = started
+        path = write_spool_file(chat_dir, "client0001")
+        (item,) = transport.drain()
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(spool_disposal, "fsync_dir", _raise_os_error)
+            transport.commit_item(item)
+        assert not path.exists()
+        assert transport.drain() == []
+        assert "fsync failed after commit: OSError" in (tmp_path / "daemon.log").read_text()
+
+    def test_unlink_failure_still_raises(self, started, chat_dir):
+        transport, _ = started
+        write_spool_file(chat_dir, "client0001")
+        (item,) = transport.drain()
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(spool_disposal.os, "unlink", _raise_os_error)
+            with pytest.raises(OSError):
+                transport.commit_item(item)
+
+    def test_rejected_unlock_is_unlinked_and_rejected_dir_is_capped(self, started, chat_dir):
+        transport, _ = started
+        rejected_dir = chat_dir / "inbound" / "rejected"
+        for index in range(spool.MAX_REJECTED_FILES):
+            (rejected_dir / ("old%03d.json" % index)).write_text("x")
+        write_spool_file(chat_dir, "unlock0001", kind="unlock", text="pass words",
+                         payload_overrides={"v": 9})
+        write_spool_file(chat_dir, "badtext001", payload_overrides={"v": 9})
+        assert transport.drain() == []
+        names = os.listdir(str(rejected_dir))
+        assert len(names) == spool.MAX_REJECTED_FILES
+        assert spool_filename("badtext001") in names
+        assert spool_filename("unlock0001") not in names
+        assert spool.list_spool_names(chat_dir / "inbound") == []
+
+
+def _raise_os_error(*args, **kwargs):
+    raise OSError("boom")
+
+
+class FakeLockState:
+    def __init__(self, state="locked"):
+        self.state = state
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        return self.state
+
+
+class TestLockPublishing:
+    def test_start_publishes_then_health_publishes_changes_once_per_second(self, chat_dir):
+        observed = FakeLockState("locked")
+        transport = make_transport(chat_dir, poll_ms=2000, lock_state=observed)
+        now = [100.0]
+        transport._monotonic = lambda: now[0]
+        transport.start(RecordingHooks().as_hooks())
+        try:
+            assert [(e["body"], e["meta"]["lock"]) for e in read_events(chat_dir)] == [
+                (LOCKED_HELP, "locked")]
+            observed.state = "unlocked"
+            now[0] += 0.5
+            transport.check_health()
+            assert observed.calls == 1   # rate limited
+            now[0] += 0.6
+            transport.check_health()
+            transport.check_health()
+            assert observed.calls == 2
+            events = read_events(chat_dir)
+            assert events[-1]["meta"]["lock"] == "unlocked" and "body" not in events[-1]
+            now[0] += 5
+            transport.check_health()
+            assert len(read_events(chat_dir)) == 2   # unchanged: nothing new
+        finally:
+            transport.stop()
+
+    def test_unlock_reply_already_published_is_not_repeated(self, chat_dir):
+        from landline.config import UNLOCKED_REPLY
+        observed = FakeLockState("locked")
+        transport = make_transport(chat_dir, poll_ms=2000, lock_state=observed)
+        now = [100.0]
+        transport._monotonic = lambda: now[0]
+        transport.start(RecordingHooks().as_hooks())
+        try:
+            transport.sink_for("owner").send_text(UNLOCKED_REPLY)
+            observed.state = "unlocked"
+            now[0] += 2
+            transport.check_health()
+            assert [e["type"] for e in read_events(chat_dir)] == ["notice", "bubble_final"]
+        finally:
+            transport.stop()
+
+    def test_raising_observer_is_contained(self, chat_dir, tmp_path):
+        def broken():
+            raise RuntimeError("no")
+        transport = make_transport(chat_dir, poll_ms=2000, lock_state=broken)
+        transport.start(RecordingHooks().as_hooks())
+        transport.stop()
+        assert read_events(chat_dir) == []
+        assert "lock state publish failed: RuntimeError" in (tmp_path / "daemon.log").read_text()
+
+    def test_no_hook_publishes_nothing(self, started, chat_dir):
+        transport, _ = started
+        transport.check_health()
+        assert read_events(chat_dir) == []

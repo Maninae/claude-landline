@@ -8,14 +8,21 @@ streams the log to the browser. Mapping (the web client depends on it):
 | ``turn_boundary(id, True)``  | ``turn_start``| ``turn_id``                                         |
 | ``send_text``                | ``bubble_final`` | ``body`` markdown, current ``turn_id``, ``bubble_id`` (12 hex); ``meta.lock="unlocked"`` for the unlock reply |
 | ``send_text(LOCKED_HELP)``   | ``notice``    | ``meta.level="info"``, ``meta.lock="locked"``       |
-| ``send_status``              | ``status``    | ``turn_id``; ``meta.lines`` (enum values as strings)|
+| ``send_status``              | ``status``    | TOOL lines: ``turn_id``; ``meta.lines`` (enum values as strings) |
+| ``send_status`` NOTICE line  | ``notice``    | one per line, in order; ``meta.level``, lock detection |
 | ``send_notice``              | ``notice``    | ``meta.level``; ``meta.lock="locked"`` for LOCKED_HELP |
+| ``publish_lock_state``       | ``notice``    | only on change: ``meta.lock``; body LOCKED_HELP or null |
 | ``send_typing``              | ``typing``    | ``turn_id``; at most one per ``TYPING_MIN_INTERVAL_SECONDS`` |
 | ``ack``                      | ``ack``       | ``meta.client_msg_ids``, ``meta.state``             |
 | ``turn_boundary(id, False)`` | ``turn_end``  | ``turn_id`` (the sender queues it after the turn's last bubble) |
 
 - ``send_text`` / ``send_status`` / ``send_notice`` may raise on disk errors
   (the core handles it); ``ack`` / ``send_typing`` / ``turn_boundary`` never raise.
+- ``turn_id`` is null on every event outside a turn: ``turn_end`` always
+  clears the current turn.
+- Lock dedup: the last ``meta.lock`` this sink wrote (or found in the log
+  at first use) is remembered, so ``publish_lock_state`` never repeats what
+  the LOCKED help notice or the unlock reply already said.
 - Logs carry exception class names only: bodies are conversation text.
 
 Python 3.9, stdlib only.
@@ -29,7 +36,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 from landline.config import LOCKED_HELP, UNLOCKED_REPLY
 from landline.runtime.logging import log
-from landline.transport.base import AckState, NoticeLevel, StatusLine
+from landline.transport.base import AckState, NoticeLevel, StatusKind, StatusLine
 from landline.transport.webchat import event_log
 from landline.transport.webchat.capabilities import (
     EVENT_ORIGIN,
@@ -40,6 +47,9 @@ from landline.transport.webchat.capabilities import (
 TYPING_MIN_INTERVAL_SECONDS = 15.0
 LOCK_STATE_LOCKED = "locked"
 LOCK_STATE_UNLOCKED = "unlocked"
+LOCK_STATES = frozenset({LOCK_STATE_LOCKED, LOCK_STATE_UNLOCKED})
+# How far back the first lock check looks for an earlier meta.lock event.
+LOCK_SEED_TAIL_EVENTS = 2000
 
 
 def status_line_to_meta(line: StatusLine) -> Dict[str, Any]:
@@ -80,6 +90,8 @@ class WebChatSink:
         self._state_lock = threading.Lock()
         self._current_turn_id: Optional[str] = None
         self._last_typing_at: Optional[float] = None
+        self._last_lock_published: Optional[str] = None
+        self._lock_seeded = False
 
     @property
     def conversation_key(self) -> str:
@@ -99,33 +111,97 @@ class WebChatSink:
         if markdown == LOCKED_HELP:
             self._append_notice(markdown, NoticeLevel.INFO)
             return
-        meta = {"lock": LOCK_STATE_UNLOCKED} if markdown == UNLOCKED_REPLY else None
+        is_unlock_reply = markdown == UNLOCKED_REPLY
         self._append(
             "bubble_final",
             body=markdown,
             turn_id=self.current_turn_id,
             bubble_id=secrets.token_hex(6),
-            meta=meta,
+            meta={"lock": LOCK_STATE_UNLOCKED} if is_unlock_reply else None,
         )
+        if is_unlock_reply:
+            self._remember_lock(LOCK_STATE_UNLOCKED)
 
     def send_text_delta(self, markdown_so_far: str, bubble_id: str) -> None:
         """No-op: Phase 2 sends whole bubbles only (``streams_deltas`` is False)."""
 
     def send_status(self, lines: Sequence[StatusLine]) -> None:
+        """TOOL runs become ``status`` events; each NOTICE line its own ``notice``, order kept."""
+        tool_run = []
+        for line in lines:
+            if line.kind == StatusKind.TOOL:
+                tool_run.append(line)
+                continue
+            self._append_tool_status(tool_run)
+            tool_run = []
+            self._append_notice(line.label, line.level, repeat_count=line.repeat_count)
+        self._append_tool_status(tool_run)
+
+    def _append_tool_status(self, tool_lines: Sequence[StatusLine]) -> None:
+        if not tool_lines:
+            return
         self._append(
             "status",
             turn_id=self.current_turn_id,
-            meta={"lines": [status_line_to_meta(line) for line in lines]},
+            meta={"lines": [status_line_to_meta(line) for line in tool_lines]},
         )
 
     def send_notice(self, text: str, level: NoticeLevel = NoticeLevel.INFO) -> None:
         self._append_notice(text, level)
 
-    def _append_notice(self, text: str, level: NoticeLevel) -> None:
+    def _append_notice(self, text: str, level: NoticeLevel, repeat_count: int = 1) -> None:
         meta: Dict[str, Any] = {"level": NoticeLevel(level).value}
-        if text == LOCKED_HELP:
+        if repeat_count > 1:
+            meta["repeat_count"] = repeat_count
+        is_locked_help = text == LOCKED_HELP
+        if is_locked_help:
             meta["lock"] = LOCK_STATE_LOCKED
         self._append("notice", body=text, meta=meta)
+        if is_locked_help:
+            self._remember_lock(LOCK_STATE_LOCKED)
+
+    # Lock state (main loop: transport start / check_health)
+
+    def _remember_lock(self, lock_state: str) -> None:
+        with self._state_lock:
+            self._last_lock_published = lock_state
+            self._lock_seeded = True
+
+    def _seed_lock_from_log(self) -> None:
+        """First use: adopt the newest ``meta.lock`` already in the log (survives restarts)."""
+        with self._state_lock:
+            if self._lock_seeded:
+                return
+        latest: Optional[str] = None
+        for event in event_log.read_tail(self.chat_dir, LOCK_SEED_TAIL_EVENTS):
+            meta = event.get("meta")
+            if isinstance(meta, dict) and meta.get("lock") in LOCK_STATES:
+                latest = meta["lock"]
+        with self._state_lock:
+            if not self._lock_seeded:
+                self._last_lock_published = latest
+                self._lock_seeded = True
+
+    def publish_lock_state(self, lock_state: str) -> bool:
+        """Append a lock ``notice`` when ``lock_state`` differs from the last one published.
+
+        Returns:
+            True when an event was appended.
+        Raises:
+            ValueError for an unknown state; disk errors propagate (caller logs).
+        """
+        if lock_state not in LOCK_STATES:
+            raise ValueError("unknown lock state")
+        self._seed_lock_from_log()
+        with self._state_lock:
+            if self._last_lock_published == lock_state:
+                return False
+        body = LOCKED_HELP if lock_state == LOCK_STATE_LOCKED else None
+        self._append("notice", body=body, meta={
+            "level": NoticeLevel.INFO.value, "lock": lock_state,
+        })
+        self._remember_lock(lock_state)
+        return True
 
     def send_media(self, path: str, caption: Optional[str] = None) -> None:
         raise NotImplementedError("WebChatSink cannot send media yet")
@@ -160,10 +236,7 @@ class WebChatSink:
     def turn_boundary(self, turn_id: str, started: bool) -> None:
         try:
             with self._state_lock:
-                if started:
-                    self._current_turn_id = turn_id
-                elif self._current_turn_id == turn_id:
-                    self._current_turn_id = None
+                self._current_turn_id = turn_id if started else None
             self._append("turn_start" if started else "turn_end", turn_id=turn_id)
         except Exception as boundary_error:
             log("WebChatSink.turn_boundary failed (ignored): %s" % type(boundary_error).__name__)

@@ -14,7 +14,10 @@ File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock", "client_msg_id": str,
   group/other bits), oversize, not JSON, wrong version, or with a bad id is
   rejected; the rejection reason is a fixed short label, never file content.
 - ``unlock`` text is a passphrase and ``text`` is conversation content:
-  nothing in this module logs, and callers must never log either.
+  nothing in this module logs, and callers must never log either. A rejected
+  file that is (or may be) an ``unlock`` is flagged ``sensitive`` and is
+  unlinked instead of quarantined; ``rejected/`` keeps the newest
+  ``MAX_REJECTED_FILES`` entries.
 
 Python 3.9, stdlib only.
 """
@@ -35,6 +38,7 @@ REJECTED_DIRNAME = "rejected"
 SPOOL_DIR_MODE = 0o700
 
 MAX_SPOOL_FILE_BYTES = 32 * 1024
+MAX_REJECTED_FILES = 50
 
 KIND_TEXT = "text"
 KIND_PAUSE = "pause"
@@ -49,7 +53,15 @@ PAUSE_COMMAND = "/pause"
 
 
 class SpoolRejected(Exception):
-    """A spool file that must be moved to ``rejected/``; ``args[0]`` is a fixed label."""
+    """A spool file that must leave the spool; ``args[0]`` is a fixed label.
+
+    ``sensitive`` is True when the file is, or may be, an ``unlock`` (it may
+    hold a passphrase): such files are unlinked, never quarantined.
+    """
+
+    def __init__(self, label: str, sensitive: bool = False) -> None:
+        super().__init__(label)
+        self.sensitive = sensitive
 
 
 @dataclass(frozen=True)
@@ -144,15 +156,20 @@ def read_spool_file(inbound_dir: Path, filename: str) -> SpoolMessage:
         SpoolRejected: with a fixed label (never content) for any defect.
         FileNotFoundError: the file vanished (committed elsewhere); not a rejection.
     """
-    name_match = SPOOL_FILENAME_PATTERN.fullmatch(filename)
-    if name_match is None:
-        raise SpoolRejected("bad_filename")
     raw_bytes = read_private_regular_file(Path(inbound_dir) / filename)
     try:
         payload = json.loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        raise SpoolRejected("bad_json") from None
-    return validate_payload(filename, name_match.group(2), payload)
+        # Unparseable: treat it as a possible passphrase if it mentions unlock.
+        raise SpoolRejected("bad_json", sensitive=KIND_UNLOCK.encode("ascii") in raw_bytes) from None
+    sensitive = isinstance(payload, dict) and payload.get("kind") == KIND_UNLOCK
+    name_match = SPOOL_FILENAME_PATTERN.fullmatch(filename)
+    if name_match is None:
+        raise SpoolRejected("bad_filename", sensitive=sensitive)
+    try:
+        return validate_payload(filename, name_match.group(2), payload)
+    except SpoolRejected as rejection:
+        raise SpoolRejected(rejection.args[0], sensitive=sensitive) from None
 
 
 def read_private_regular_file(path: Path) -> bytes:
@@ -222,30 +239,3 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
         received_at=float(received_at),
         user_msg_seq=user_msg_seq,
     )
-
-
-def reject_spool_file(inbound_dir: Path, filename: str) -> None:
-    """Move one entry into ``rejected/`` (the link itself for a symlink); unlink if that fails."""
-    source = Path(inbound_dir) / filename
-    try:
-        os.replace(str(source), str(Path(inbound_dir) / REJECTED_DIRNAME / filename))
-    except FileNotFoundError:
-        return
-    except OSError:
-        try:
-            os.unlink(str(source))
-        except OSError:
-            pass
-
-
-def commit_spool_file(inbound_dir: Path, filename: str) -> None:
-    """Unlink one spool file and fsync the directory so the removal is durable."""
-    try:
-        os.unlink(str(Path(inbound_dir) / filename))
-    except FileNotFoundError:
-        pass
-    dir_fd = os.open(str(inbound_dir), os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)

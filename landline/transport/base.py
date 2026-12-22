@@ -240,10 +240,20 @@ class TransportHooks:
 
 @dataclass
 class TransportContext:
-    """Shared core state a transport may persist into (Telegram: the cursor)."""
+    """Shared core state a transport may persist into (Telegram: the cursor).
+
+    Attributes:
+        state / persist_state: the daemon state dict and its saver.
+        lock_state: OPTIONAL read of the session lock, after the core applied
+            unlock expiry: returns ``"locked"`` or ``"unlocked"``. Main-loop
+            thread only (``start`` / ``check_health`` / ``drain``). None when
+            the core does not provide it (tests); Telegram ignores it, the web
+            chat publishes changes to its log.
+    """
 
     state: Dict[str, Any]
     persist_state: Callable[[Dict[str, Any]], None]
+    lock_state: Optional[Callable[[], str]] = None
 
 
 class Transport(Protocol):

@@ -175,6 +175,10 @@ def spool_names(chat_dir: Path) -> List[str]:
 def test_unlock_text_and_pause_round_trip(web_daemon, tmp_path):
     daemon, chat_dir, processes, request_pause = web_daemon
 
+    # 0. Lock state: the transport published "locked" at start (from the core hook).
+    wait_until(lambda: any((e.get("meta") or {}).get("lock") == "locked"
+                           for e in read_events(chat_dir)), "locked notice")
+
     # 1. Unlock: the passphrase reaches the lock manager and never any file.
     write_spool_file(chat_dir, "unlock0001", kind="unlock", text=FAKE_UNLOCK_PASSPHRASE,
                      epoch_ms=1797800000001)
@@ -183,6 +187,9 @@ def test_unlock_text_and_pause_round_trip(web_daemon, tmp_path):
     unlocked = [event for event in read_events(chat_dir) if event["type"] == "bubble_final"]
     assert unlocked[-1]["body"] == UNLOCKED_REPLY
     assert unlocked[-1]["meta"] == {"lock": "unlocked"}
+    time.sleep(1.2)  # past the 1 s lock-check limit: the poll must not repeat "unlocked"
+    lock_events = [e["meta"]["lock"] for e in read_events(chat_dir) if "lock" in (e.get("meta") or {})]
+    assert lock_events == ["locked", "unlocked"]
 
     # 2. Text: turn_start, bubble_final, turn_end in order; the file is committed.
     write_spool_file(chat_dir, "textmsg001", text="How is the build?", epoch_ms=1797800000002,

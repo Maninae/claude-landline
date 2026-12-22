@@ -26,7 +26,7 @@ Transport-local skips (edits, anonymous senders, non-owner senders, non-message 
 | `NoticeLevel` | Notice severity | `INFO`, `WARNING` |
 | `TransportCapabilities` | What the wire can render | `max_message_chars`, `markup`, `renders_tables`, `streams_deltas`, `supports_ack_reactions`, `can_send_media`, `push_when_away` |
 | `TransportHooks` | Callbacks the core hands a transport at `start` | `wake()`, `request_pause(transport_name)` |
-| `TransportContext` | Shared core state a transport may persist into | `state` dict, `persist_state(state)` |
+| `TransportContext` | Shared core state a transport may persist into, plus an optional lock read | `state` dict, `persist_state(state)`, `lock_state` (optional `() -> "locked" \| "unlocked"`, expiry already applied, main-loop thread only; None in tests; Telegram ignores it) |
 | `Transport` | One backend (protocol) | `start`, `signal_stop`, `stop`, `drain`, `has_pending`, `commit_item`, `release_items`, `fetch_media`, `sink_for`, `owner_conversation_id`, `check_health` |
 | `Sink` | One conversation's output (protocol) | `conversation_key`, `send_text`, `send_text_delta`, `send_status`, `send_notice`, `send_media`, `send_typing`, `ack`, `turn_boundary` |
 
@@ -97,13 +97,15 @@ A batch-level exception notifies the owner conversation, then calls `release_ite
 | `received_at_epoch` | the file's `received_at` (web app receive time) |
 | Kind mapping | `text`: `/pause` rule (same as Telegram) → PAUSE, `/...` → COMMAND, blank → UNSUPPORTED, else TEXT; `unlock` → UNLOCK_ATTEMPT (passphrase, never logged); `pause` → PAUSE with text `/pause` |
 | Owner identity | The web app's passphrase gate; the chat dir is private to the running user (0700, owner-checked, symlinks refused) |
-| `commit_item` | Unlink the file, fsync `inbound/` |
+| `commit_item` | Unlink the file, fsync `inbound/`. Raises only if the unlink fails; an fsync failure after it is logged (class name) and swallowed |
+| Rejections | Malformed files go to `inbound/rejected/` (newest 50 kept); a rejected file that is or may be an `unlock` is unlinked instead, never quarantined |
+| Lock state | From `TransportContext.lock_state`: at `start`, then in `check_health` at most once a second, a change is appended as a `notice` with `meta.lock` (`locked`: body = LOCKED help; `unlocked`: body null). The sink's own lock meta (LOCKED help notice, unlock reply) and the newest `meta.lock` already in the log count as published, so nothing repeats |
 | `release_items` | Forget the in-flight filenames; the next `drain` hands them out again |
 | `fetch_media` | Returns None (no inbound media yet) |
 | `/pause` fast path | Poll thread (every `poll_ms`, default 150) calls `request_pause("webchat")` once per new pause file, then `wake()`; `drain` signals a pause file the poller has not seen yet (same once-per-file set) |
 | `check_health` | Restarts a dead poll thread; never raises |
 | `start` / `stop` | `ensure_chat_dir` + spool dirs; any failure logs once and leaves the transport inert (`drain` returns []), never fatal. Stop joins the poll thread |
-| `Sink` | `WebChatSink` (`webchat/sink.py`): each call appends one event to `events.jsonl` (`event_log.py`): `send_text` → `bubble_final` (current `turn_id`, `bubble_id`; `meta.lock="unlocked"` on the unlock reply, a `notice` with `meta.lock="locked"` for LOCKED_HELP); `send_status` → `status` (`meta.lines`); `send_notice` → `notice` (`meta.level`); `send_typing` → `typing` (one per 15 s); `ack` → `ack` (`meta.client_msg_ids`, `meta.state`); `turn_boundary` → `turn_start` / `turn_end`; `send_media` raises |
+| `Sink` | `WebChatSink` (`webchat/sink.py`): each call appends one event to `events.jsonl` (`event_log.py`): `send_text` → `bubble_final` (current `turn_id`, `bubble_id`; `meta.lock="unlocked"` on the unlock reply, a `notice` with `meta.lock="locked"` for LOCKED_HELP); `send_status` → `status` for TOOL lines (`meta.lines`) and one `notice` per NOTICE line, order kept; events outside a turn carry no `turn_id` (`turn_end` clears it); `send_notice` → `notice` (`meta.level`); `send_typing` → `typing` (one per 15 s); `ack` → `ack` (`meta.client_msg_ids`, `meta.state`); `turn_boundary` → `turn_start` / `turn_end`; `send_media` raises |
 | Capabilities | 64000 chars, `markdown`, tables, no deltas, acks, no media out, push when away |
 
 ## Config

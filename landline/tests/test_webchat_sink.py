@@ -84,14 +84,14 @@ class TestContent:
         sink.turn_boundary("bbbbbbbbbbbb", True)
         sink.send_status([
             StatusLine(StatusKind.TOOL, label="Shell", code="git status", repeat_count=3),
-            StatusLine(StatusKind.NOTICE, label="heads up", level=NoticeLevel.WARNING),
+            StatusLine(StatusKind.TOOL, label="Read", level=NoticeLevel.WARNING),
         ])
         status = read_events(chat_dir)[-1]
         assert status["type"] == "status"
         assert status["turn_id"] == "bbbbbbbbbbbb"
         assert status["meta"]["lines"] == [
             {"kind": "tool", "label": "Shell", "code": "git status", "repeat_count": 3, "level": "info"},
-            {"kind": "notice", "label": "heads up", "code": None, "repeat_count": 1, "level": "warning"},
+            {"kind": "tool", "label": "Read", "code": None, "repeat_count": 1, "level": "warning"},
         ]
 
     def test_send_media_not_implemented(self, sink):
@@ -162,3 +162,62 @@ def test_bodies_never_reach_the_daemon_log(sink, chat_dir, tmp_path):
     sink.send_notice("another private line")
     log_path = tmp_path / "daemon.log"
     assert not log_path.exists() or "private" not in log_path.read_text()
+
+
+class TestStatusSplit:
+    def test_notice_lines_become_notice_events_in_order(self, sink, chat_dir):
+        sink.turn_boundary("ffffffffffff", True)
+        sink.send_status([
+            StatusLine(StatusKind.TOOL, label="Shell", code="ls"),
+            StatusLine(StatusKind.TOOL, label="Read"),
+            StatusLine(StatusKind.NOTICE, label="(Paused.)", level=NoticeLevel.WARNING, repeat_count=2),
+            StatusLine(StatusKind.TOOL, label="Agent"),
+            StatusLine(StatusKind.NOTICE, label=LOCKED_HELP),
+        ])
+        events = read_events(chat_dir)[1:]
+        assert [event["type"] for event in events] == ["status", "notice", "status", "notice"]
+        assert [line["label"] for line in events[0]["meta"]["lines"]] == ["Shell", "Read"]
+        assert events[1]["body"] == "(Paused.)"
+        assert events[1]["meta"] == {"level": "warning", "repeat_count": 2}
+        assert [line["label"] for line in events[2]["meta"]["lines"]] == ["Agent"]
+        assert events[3]["meta"] == {"level": "info", "lock": "locked"}
+        assert "turn_id" not in events[1]
+
+    def test_notice_only_batch_writes_no_status_event(self, sink, chat_dir):
+        sink.send_status([StatusLine(StatusKind.NOTICE, label="(Paused.)")])
+        assert only_event(chat_dir)["type"] == "notice"
+
+    def test_status_after_turn_end_has_null_turn_id(self, sink, chat_dir):
+        sink.turn_boundary("111111111111", True)
+        sink.turn_boundary("222222222222", False)  # a mismatched end still clears
+        sink.send_status([StatusLine(StatusKind.TOOL, label="Shell")])
+        assert "turn_id" not in read_events(chat_dir)[-1]
+
+
+class TestPublishLockState:
+    def test_publishes_only_changes(self, sink, chat_dir):
+        assert sink.publish_lock_state("locked") is True
+        assert sink.publish_lock_state("locked") is False
+        assert sink.publish_lock_state("unlocked") is True
+        locked, unlocked = read_events(chat_dir)
+        assert locked["type"] == "notice" and locked["body"] == LOCKED_HELP
+        assert locked["meta"] == {"level": "info", "lock": "locked"}
+        assert "body" not in unlocked
+        assert unlocked["meta"] == {"level": "info", "lock": "unlocked"}
+
+    def test_sink_lock_meta_counts_as_published(self, sink, chat_dir):
+        sink.send_text(LOCKED_HELP)
+        assert sink.publish_lock_state("locked") is False
+        sink.send_text(UNLOCKED_REPLY)
+        assert sink.publish_lock_state("unlocked") is False
+        assert len(read_events(chat_dir)) == 2
+
+    def test_seeds_from_the_log_after_a_restart(self, chat_dir, clock):
+        WebChatSink(chat_dir, "owner", clock=clock).publish_lock_state("unlocked")
+        restarted = WebChatSink(chat_dir, "owner", clock=clock)
+        assert restarted.publish_lock_state("unlocked") is False
+        assert restarted.publish_lock_state("locked") is True
+
+    def test_unknown_state_rejected(self, sink):
+        with pytest.raises(ValueError):
+            sink.publish_lock_state("maybe")

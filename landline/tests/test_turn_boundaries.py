@@ -221,13 +221,13 @@ class RecordingSink:
             return list(self.calls)
 
 
-def drain_sender(sender):
+def wait_for_calls(sink, expected_count):
+    """Poll the recording sink until it has ``expected_count`` calls (no fixed sleeps)."""
     deadline = time.time() + WAIT_SECONDS
-    while not sender.q.empty():
+    while len(sink.snapshot()) < expected_count:
         if time.time() > deadline:
-            raise AssertionError("sender queue never drained")
+            raise AssertionError("sink saw %d calls, wanted %d" % (len(sink.snapshot()), expected_count))
         time.sleep(0.01)
-    time.sleep(0.05)
 
 
 class TestSenderBoundaries:
@@ -241,7 +241,7 @@ class TestSenderBoundaries:
             sender.text("the reply")
             sender.status(StatusLine(StatusKind.NOTICE, label="(Paused.)"))
             sender.turn_boundary("aaaaaaaaaaaa", False)
-            drain_sender(sender)
+            wait_for_calls(sink, 5)
             assert sink.snapshot() == [
                 ("start", "aaaaaaaaaaaa"),
                 ("status", ["Shell"]),
@@ -260,8 +260,9 @@ class TestSenderBoundaries:
                 sender.turn_boundary("bbbbbbbbbbbb", True)
             sender.text("still delivered")
             sender.flush()
-            drain_sender(sender)
-            assert sender.worker_alive
+            wait_for_calls(sink, 1)
+            sender.close()
+            assert not sender.worker_alive
             assert sink.snapshot() == [("text", "still delivered")]
             assert sender._consecutive_emit_failures == 0
             daemon_log = (tmp_path / "daemon.log").read_text()

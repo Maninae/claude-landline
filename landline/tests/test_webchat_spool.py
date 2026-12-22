@@ -7,7 +7,7 @@ import pytest
 
 from landline.tests.webchat_helpers import make_chat_dir, spool_filename, write_spool_file
 from landline.transport.telegram.parse import is_pause_text as telegram_is_pause_text
-from landline.transport.webchat import spool
+from landline.transport.webchat import spool, spool_disposal
 
 GOOD_ID = "abcDEF12_-"
 
@@ -113,9 +113,52 @@ class TestRejections:
 
     def test_reject_moves_into_rejected_dir(self, chat_dir):
         write_spool_file(chat_dir, GOOD_ID, raw_bytes=b"junk")
-        spool.reject_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
+        spool_disposal.reject_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
         assert spool.list_spool_names(inbound(chat_dir)) == []
         assert (inbound(chat_dir) / spool.REJECTED_DIRNAME / spool_filename(GOOD_ID)).exists()
+
+    def test_sensitive_reject_unlinks_instead_of_quarantining(self, chat_dir):
+        write_spool_file(chat_dir, GOOD_ID, kind="unlock", text="pass words")
+        spool_disposal.reject_spool_file(inbound(chat_dir), spool_filename(GOOD_ID), sensitive=True)
+        assert spool.list_spool_names(inbound(chat_dir)) == []
+        assert os.listdir(str(inbound(chat_dir) / spool.REJECTED_DIRNAME)) == []
+
+    @pytest.mark.parametrize("overrides,raw,expected", [
+        ({"v": 2}, None, True),                       # unlock with a bad version
+        ({"received_at": "x"}, None, True),           # unlock with a bad field
+        (None, b'{"kind": "unlock", "text": "pass', True),  # truncated unlock JSON
+        (None, b"{not json", False),
+    ])
+    def test_unlock_rejections_are_sensitive(self, chat_dir, overrides, raw, expected):
+        write_spool_file(chat_dir, GOOD_ID, kind="unlock", text="pass words",
+                         payload_overrides=overrides, raw_bytes=raw)
+        with pytest.raises(spool.SpoolRejected) as excinfo:
+            spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
+        assert excinfo.value.sensitive is expected
+
+    def test_unlock_with_bad_filename_is_sensitive(self, chat_dir):
+        name = "1797800000000-x.json"
+        write_spool_file(chat_dir, "abcdefgh", kind="unlock", text="pass words", filename=name)
+        with pytest.raises(spool.SpoolRejected) as excinfo:
+            spool.read_spool_file(inbound(chat_dir), name)
+        assert excinfo.value.args[0] == "bad_filename" and excinfo.value.sensitive
+
+    def test_text_rejection_is_not_sensitive(self, chat_dir):
+        write_spool_file(chat_dir, GOOD_ID, payload_overrides={"v": 2})
+        with pytest.raises(spool.SpoolRejected) as excinfo:
+            spool.read_spool_file(inbound(chat_dir), spool_filename(GOOD_ID))
+        assert not excinfo.value.sensitive
+
+    def test_prune_keeps_newest(self, chat_dir):
+        rejected_dir = inbound(chat_dir) / spool.REJECTED_DIRNAME
+        for index in range(spool.MAX_REJECTED_FILES + 5):
+            path = rejected_dir / ("r%03d.json" % index)
+            path.write_text("x")
+            os.utime(str(path), (1000 + index, 1000 + index))
+        assert spool_disposal.prune_rejected_dir(inbound(chat_dir)) == 5
+        kept = sorted(os.listdir(str(rejected_dir)))
+        assert len(kept) == spool.MAX_REJECTED_FILES
+        assert kept[0] == "r005.json"
 
 
 class TestPrivateDirs:

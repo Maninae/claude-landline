@@ -177,6 +177,22 @@ class TestSilentUnlock:
         assert transport.committed_ids() == ["1"]
 
 
+class TestLockStateHook:
+    def test_context_hook_reports_lock_state_after_expiry(self, core):
+        daemon, _, _ = core
+        captured = {}
+        with patch("landline.orchestrator.daemon.load_state", return_value={}), patch("signal.signal"):
+            LandlineDaemon(MagicMock(), MagicMock(), make_quiet_failure_tracker(),
+                           transport_factory=lambda c: captured.setdefault("ctx", c) and [FakeTransport()],
+                           primary_transport="fake")
+        assert captured["ctx"].lock_state() == "locked"
+        assert daemon._observed_lock_state() == "locked"
+        _unlock(daemon)
+        assert daemon._observed_lock_state() == "unlocked"
+        daemon._lock_manager._state["unlock_timestamp"] = 1.0  # long expired
+        assert daemon._observed_lock_state() == "locked"
+
+
 class TestDispatch:
     def test_text_reaches_claude_with_the_fake_sink(self, core):
         daemon, transport, run_claude = core

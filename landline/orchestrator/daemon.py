@@ -28,8 +28,10 @@ from landline.claude.pause_flag import PauseFlag
 from landline.config import (
     COALESCENCE_WINDOW_SECONDS,
     INJECT_QUEUE_DIR,
+    LOCKED,
     MAX_QUEUED_UPDATES,
     STARTUP_DELAY,
+    UNLOCKED,
 )
 from landline.media.cache import MediaCacheSweeper, sweep_media_caches
 from landline.orchestrator import batch
@@ -141,7 +143,11 @@ class LandlineDaemon:
             clear_pause_fn=self._pause_requested.clear,
         )
 
-        context = TransportContext(state=self.state, persist_state=self._persist_state)
+        context = TransportContext(
+            state=self.state,
+            persist_state=self._persist_state,
+            lock_state=self._observed_lock_state,
+        )
         self._transports: "OrderedDict[str, Transport]" = OrderedDict()
         for transport in transport_factory(context):
             if transport.name in self._transports:
@@ -180,6 +186,11 @@ class LandlineDaemon:
     def _wake(self) -> None:
         """Transport hook: inbound is queued; end the main loop's idle wait."""
         self._wake_event.set()
+
+    def _observed_lock_state(self) -> str:
+        """``TransportContext.lock_state`` hook: "locked" / "unlocked" after expiry (main loop only)."""
+        self._lock_manager.check_expiry()
+        return LOCKED if self._lock_manager.is_locked else UNLOCKED
 
     def _request_pause(self, transport_name: str) -> None:
         """Transport hook (any thread, O(1)): an owner-verified /pause arrived."""

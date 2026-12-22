@@ -126,7 +126,9 @@ every other package is imported from its owning sub-module.
 | Module | Purpose |
 |---|---|
 | `transport.py` | `WebChatTransport` — spool poll thread (`/pause` fast path + wake), drain / durable commit / release, inert-on-bad-dir start |
-| `spool.py` | Stateless inbound spool reading: private-dir setup, listing, bounded read, validation, reject / commit |
+| `spool.py` | Stateless inbound spool reading: private-dir setup, listing, bounded read, validation (`SpoolRejected.sensitive` for possible passphrases) |
+| `spool_disposal.py` | Commit (unlink + dir fsync), reject (quarantine, or unlink when sensitive), prune `rejected/` to 50 |
+| `inbound_items.py` | Pure spool message → `InboundItem` kind mapping |
 | `sink.py` | `WebChatSink` — every sink call becomes one chat event (`bubble_final`, `status`, `notice`, `typing`, `ack`, `turn_start` / `turn_end`) |
 | `event_log.py` | Vendored chat event log (byte-identical copy in the web app); append under `flock`, followers by seq |
 | `capabilities.py` | Leaf — `TRANSPORT_NAME`, owner ids, `WEBCHAT_CAPABILITIES` |
