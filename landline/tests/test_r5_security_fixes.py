@@ -25,7 +25,7 @@ from landline.tests.test_webchat_transport import (
     start_without_poll_thread,
 )
 from landline.tests.webchat_helpers import make_chat_dir, write_spool_file
-from landline.transport.webchat import drain_scan, event_log, pending_writes
+from landline.transport.webchat import drain_scan, event_log, outbox_store, pending_writes
 
 OUTBOX = "pending-writes.jsonl"
 
@@ -100,14 +100,14 @@ class TestN36PlantedOutbox:
     def test_r5_n36_undeletable_replayed_outbox_never_blocks_web_output(self, tmp_path, monkeypatch):
         chat_dir = make_chat_dir(tmp_path)
         plant_outbox(chat_dir, [json.dumps({"type": "bubble_final", "body": "ZZSAVED"})])
-        real_save = pending_writes.save_records
+        real_save = outbox_store.save_records
 
         def immutable_outbox(chat_dir_arg, records):
             if not records:
                 raise PermissionError(1, "Operation not permitted")   # chflags uchg
             return real_save(chat_dir_arg, records)
 
-        monkeypatch.setattr(pending_writes, "save_records", immutable_outbox)
+        monkeypatch.setattr(outbox_store, "save_records", immutable_outbox)
         transport = started_transport(chat_dir, lock="unlocked")
         transport.sink_for("owner").send_text("ZZAFTER")
         assert transport.sink_for("owner").flush(3)
@@ -128,9 +128,9 @@ class TestN37UnreadableOutboxIsKept:
 
     def test_r5_n37_save_is_capped(self, tmp_path, monkeypatch):
         chat_dir = make_chat_dir(tmp_path)
-        monkeypatch.setattr(pending_writes, "MAX_PENDING_FILE_BYTES", 200)
+        monkeypatch.setattr(outbox_store, "MAX_PENDING_FILE_BYTES", 200)
         records = [{"type": "bubble_final", "body": "x" * 60} for _ in range(10)]
-        dropped = pending_writes.save_records(chat_dir, records)
+        dropped = outbox_store.save_records(chat_dir, records)
         assert dropped > 0
         assert (chat_dir / OUTBOX).stat().st_size <= 200
 

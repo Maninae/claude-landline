@@ -17,14 +17,14 @@ outbound spool replayer.
   cursor must not run twice after a crash or restart).
 - ``commit_item`` raises when the state file could not be written: a
   commit that is not durable is not a commit.
-- An update whose triage raises ``MAX_TRIAGE_FAILURES`` times is committed
-  as a skip, so one poison update cannot hold the cursor. A skip whose commit
-  is not persisted is retried at the top of each drain (``skip_commits``).
+- Triage raising ``MAX_TRIAGE_FAILURES`` times commits the update as a skip;
+  a skip whose commit is not persisted is retried each drain (``skip_commits``);
+  a drain never loses or duplicates an update (``drain_recovery``), and a full
+  page with nothing new mid-turn alerts the owner (``flood_alert``).
 - Only the owner chat is served (``chat.id`` compared as an int with the
   Keychain owner id); the first owner message seen in another chat raises
   one health alert per process.
-- The poller dedup set is never pruned on commit; only ``release_items``
-  (batch error) discards ids so Telegram's re-delivery can re-queue them.
+- The poller dedup set is pruned only by ``release_items`` (batch error).
 - ``download_file``, ``BackgroundPoller``, ``keychain_get``, ``_send_chunk``
   and ``time`` are module globals looked up at call time so tests can patch
   them here (``send_network_alert`` is patched in ``health``).
@@ -35,7 +35,7 @@ Python 3.9, stdlib only.
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from landline import config
 from landline.runtime import notifications  # noqa: F401 (tests patch adapter.notifications)
@@ -59,6 +59,9 @@ from landline.transport.telegram.parse import (  # noqa: F401 (parse_chat_id re-
     parse_chat_id,
     parse_update,
 )
+from landline.transport.telegram.drain_recovery import (
+    attach_page_observer, dedupe_updates, requeue_after_failed_drain, send_reject_reply, set_poller_hints)
+from landline.transport.telegram.flood_alert import FloodAlert
 from landline.transport.telegram.skip_commits import PendingSkipCommits
 from landline.transport.telegram.poller import BackgroundPoller
 from landline.transport.telegram.sink import TelegramSink
@@ -127,6 +130,9 @@ class TelegramTransport:
         )
         self._triage_failures: Dict[int, int] = {}
         self._pending_skips = PendingSkipCommits(self._commit_update_id)
+        self._flood_alert = FloodAlert()
+        self._commit_failing = False        # an item commit's persist failed (pacing hint)
+        self._handed_to_core: Set[int] = set()   # returned as items, not yet committed or released
         self._owner_chat_int = parse_chat_id(self.chat_id)
         self._foreign_chat_alert_sent = False
 
@@ -135,13 +141,15 @@ class TelegramTransport:
     def _make_poller(self, **kwargs: Any) -> Any:
         """Construct a poller with this transport's callbacks wired in."""
         factory = self._poller_factory or BackgroundPoller
-        return factory(
+        poller = factory(
             token=self.token,
             on_update_queued=self._on_update_queued,
             on_network_error=self._network_latch.on_network_error,
             on_network_recovered=self._network_latch.on_network_recovered,
             **kwargs,
         )
+        attach_page_observer(poller, self._flood_alert.observe)
+        return poller
 
     def start(self, hooks: TransportHooks) -> None:
         """Reclaim orphaned spool files, then start the spool replayer and the poller.
@@ -183,22 +191,18 @@ class TelegramTransport:
     def drain(self) -> List[InboundItem]:
         """Non-blocking: drain the poller and return the owner-verified items.
 
-        An unexpected raise puts the popped updates back on the poller queue
-        (they are never lost); the poller paces duplicate pages only while
-        skip commits are pending (``skip_commits``).
+        A raise puts back only the updates not yet triaged (``drain_recovery``);
+        the poller paces duplicate pages while a commit is failing.
         """
         if self._poller is None:
             return []
-        updates = self._poller.drain()
+        updates = dedupe_updates(self._poller.drain())
         try:
             items = self.items_from_updates(updates)
         except Exception as drain_error:
-            log(f"Telegram drain failed ({type(drain_error).__name__}); re-queued {len(updates)} update(s)")
-            self._poller.preload_queue(updates)
+            requeue_after_failed_drain(self, updates, drain_error)
             raise
-        set_fault_pacing = getattr(self._poller, "set_fault_pacing", None)   # optional on poller doubles
-        if set_fault_pacing is not None:
-            set_fault_pacing(len(self._pending_skips) > 0)
+        set_poller_hints(self._poller, bool(len(self._pending_skips)) or self._commit_failing)
         return items
 
     def has_pending(self) -> bool:
@@ -209,10 +213,8 @@ class TelegramTransport:
         """Run transport-local skips inline, in update order; return the rest as items.
 
         - Stops early once a stop was signaled (the remainder stays uncommitted).
-        - Unauthorized: log, commit, THEN reject reply (into the sender's chat).
-          At most ``MAX_QUEUED_UPDATES`` reject replies per call, so a stranger's
-          flood cannot stall the main loop in ``rejection_mode: reply``.
-        - No reaction or reply is ever sent for a skip besides ``reject_fn``.
+        - Unauthorized: log, commit, THEN a best-effort reject reply, at most
+          ``MAX_QUEUED_UPDATES`` per call; no other reply is sent for a skip.
         - A raise while triaging one update (e.g. the state file cannot be
           written) is logged and that update is released for redelivery; the
           rest of the drain continues and the daemon never crashes here.
@@ -225,8 +227,8 @@ class TelegramTransport:
                 break
             redelivered_id = update.get("update_id") if isinstance(update, dict) else None
             if isinstance(redelivered_id, int) and not isinstance(redelivered_id, bool):
-                if redelivered_id in self._pending_skips:
-                    continue     # already triaged; only its commit is retried
+                if redelivered_id in self._pending_skips or redelivered_id in self._handed_to_core:
+                    continue     # already triaged (a pending skip) or already in the core's hands
                 if self._cursor.is_settled(redelivered_id):
                     log(f"Update {redelivered_id} was already committed; skipping the redelivery")
                     self._pending_skips.commit_skip(redelivered_id)
@@ -255,10 +257,11 @@ class TelegramTransport:
             if rejected_chat_id is not None:
                 if reject_replies_sent < config.MAX_QUEUED_UPDATES:
                     reject_replies_sent += 1
-                    self._reject_fn(self.token, rejected_chat_id)
+                    send_reject_reply(self._reject_fn, self.token, rejected_chat_id)
                 continue
             if item is not None:
                 self._cursor.hand_out(int(item.item_id))
+                self._handed_to_core.add(int(item.item_id))
                 items.append(item)
         return items
 
@@ -304,16 +307,14 @@ class TelegramTransport:
             OSError: the state file could not be written, so the commit is
                 not durable (a commit-first command then does not run).
         """
-        if not self._commit_update_id(int(item.item_id)):
+        persisted = self._commit_update_id(int(item.item_id))
+        self._commit_failing = not persisted
+        if not persisted:
             raise OSError("Telegram cursor state could not be persisted")
+        self._handed_to_core.discard(int(item.item_id))
 
     def _commit_update_id(self, update_id: int) -> bool:
-        """Settle ``update_id``; advance + persist the cursor as far as is contiguous.
-
-        Returns False when the persist failed. The cursor stops below the
-        lowest outstanding (handed out, not yet committed) update, so an
-        earlier item can never be skipped (``cursor.settle_and_persist``).
-        """
+        """Settle + persist ``update_id`` transactionally (``cursor.settle_and_persist``); False if not persisted."""
         target, persisted = settle_and_persist(
             self._cursor, self._context.state, update_id,
             self._context.persist_state, SETTLED_AHEAD_STATE_KEY,
@@ -330,6 +331,7 @@ class TelegramTransport:
         - They stay outstanding for the cursor, which therefore never
           confirms past them and Telegram keeps redelivering them.
         """
+        self._handed_to_core.difference_update(int(item.item_id) for item in items)
         if self._poller is None or not items:
             return
         self._poller.discard_queued_ids([int(item.item_id) for item in items])

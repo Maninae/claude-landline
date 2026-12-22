@@ -21,7 +21,7 @@ from landline.tests.test_r3_security_fixes import raw_events
 from landline.tests.test_telegram_adapter import _make_transport
 from landline.tests.test_webchat_transport import FakeLockState, RecordingHooks, make_transport, start_without_poll_thread
 from landline.tests.webchat_helpers import make_chat_dir
-from landline.transport.webchat import pending_writes
+from landline.transport.webchat import outbox_store, pending_writes
 
 OUTBOX = "pending-writes.jsonl"
 
@@ -132,7 +132,7 @@ class TestN46TempNameFallback:
         chat_dir = make_chat_dir(tmp_path)
         os.mkdir(str(chat_dir / pending_writes.PENDING_WRITES_TMP_FILENAME), 0o700)
         os.mkdir(str(chat_dir / pending_writes.PENDING_WRITES_TMP_FILENAME / "child"), 0o700)
-        assert pending_writes.save_records(chat_dir, [{"type": "bubble_final", "body": "kept"}]) == 0
+        assert outbox_store.save_records(chat_dir, [{"type": "bubble_final", "body": "kept"}]) == 0
         lines = (chat_dir / OUTBOX).read_text().splitlines()
         assert [json.loads(line)["body"] for line in lines] == ["kept"]
 
@@ -144,7 +144,7 @@ class TestN47TransientReadErrorKeepsTheOutbox:
         path = chat_dir / OUTBOX
         path.write_text(json.dumps({"type": "bubble_final", "body": "ZZSAVED"}) + "\n")
         os.chmod(str(path), 0o600)
-        real_load = pending_writes.load_records
+        real_load = outbox_store.load_records
         failures = [1]
 
         def eio_once(chat_dir_arg):
@@ -153,7 +153,7 @@ class TestN47TransientReadErrorKeepsTheOutbox:
                 raise OSError(5, "EIO")
             return real_load(chat_dir_arg)
 
-        monkeypatch.setattr(pending_writes, "load_records", eio_once)
+        monkeypatch.setattr(outbox_store, "load_records", eio_once)
         transport = make_transport(chat_dir, lock_state=FakeLockState("unlocked"))
         start_without_poll_thread(transport, RecordingHooks())
         assert transport.sink_for("owner").flush()

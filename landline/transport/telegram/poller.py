@@ -125,6 +125,7 @@ class BackgroundPoller:
         self._callback_error_count: int = 0
         self._stop = threading.Event()
         self._fault_pacing = threading.Event()   # set by the transport (set_fault_pacing)
+        self._page_observer: Optional[Callable[[bool], None]] = None
         # Silent-TCP-stall detector: last successful get_updates timestamp
         # (empty results count — an empty long-poll return proves the socket
         # round-tripped). Seeded to construction time so a fresh poller isn't
@@ -225,6 +226,10 @@ class BackgroundPoller:
         with self._already_queued_update_ids_lock:
             for update_id in update_ids:
                 self._already_queued_update_ids.pop(update_id, None)
+
+    def set_page_observer(self, observer: Optional[Callable[[bool], None]]) -> None:
+        """Called once per page with True for a full page that brought nothing new."""
+        self._page_observer = observer
 
     def set_fault_pacing(self, enabled: bool) -> None:
         """Transport hint: skip commits are pending, so pace pages that bring nothing new."""
@@ -350,8 +355,14 @@ class BackgroundPoller:
                                 f"{self._callback_error_count})"
                             )
 
-                if page and not new_in_page and (
-                        self._fault_pacing.is_set() or len(page) >= TELEGRAM_FULL_PAGE_SIZE):
+                full_and_stale = len(page) >= TELEGRAM_FULL_PAGE_SIZE and not new_in_page
+                observer = self._page_observer
+                if observer is not None:
+                    try:
+                        observer(full_and_stale)   # FloodAlert: /pause may be hidden behind this page
+                    except Exception as observer_error:
+                        log(f"page observer raised: {type(observer_error).__name__}")
+                if page and not new_in_page and (self._fault_pacing.is_set() or full_and_stale):
                     self._stop.wait(DUPLICATE_PAGE_PACE_SECONDS)
 
                 # Record success on EVERY return (empty results count — an

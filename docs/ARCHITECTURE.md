@@ -1150,7 +1150,7 @@ effect before any test runs:
   own autouse fixture. Not a nice-to-have — a leak here goes straight
   to production.
 
-The suite is 1 557 tests, fast (about a minute and a half), and
+The suite is fast (about a minute and a half to two minutes), and
 green. `--skip-tests` exists on `restart.sh` for iteration speed, not
 for shipping.
 

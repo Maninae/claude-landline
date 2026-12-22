@@ -13,21 +13,29 @@ what happens to queued web output across starts and stops:
   ``WRITER_STUCK_NOTICE_SECONDS``, tell the owner once per failure streak
   (and at most once per ``WRITER_STUCK_NOTICE_COOLDOWN_SECONDS``; an outage
   that starts inside the cool-down is told once it ends, not never).
-- A saved outbox that is refused or unreadable is moved aside (kept), not
-  replayed, with one health alert.
+- A saved outbox that is REFUSED is moved aside (kept), not replayed, with
+  one health alert. One that hits a read error stays in place and is retried
+  from the poll tick (``OUTBOX_RETRY_BACKOFF_SECONDS``); after
+  ``OUTBOX_RETRY_ALERT_AFTER`` failed reads, one health alert. A late replay
+  repairs open turns and forces a lock publish, like the start path.
 
 Expects on ``self``: ``chat_dir``, ``_hooks``, ``_sinks``, ``_sinks_lock``,
 ``_monotonic``, ``_open_turns_repaired``, ``_writer_stuck_notified``,
-``_last_writer_stuck_notice_at``, ``_outbox_replayed``, ``sink_for``.
+``_last_writer_stuck_notice_at``, ``_outbox_replayed``, ``_outbox_retry_at``,
+``_outbox_retry_failures``, ``sink_for``, ``_publish_lock_state``.
 Python 3.9, stdlib only.
 """
 
 from landline.runtime.logging import log
 from landline.runtime.notifications import send_health_alert
-from landline.transport.webchat import pending_writes
+from landline.transport.webchat import pending_writes, upkeep
 from landline.transport.webchat.capabilities import OWNER_CONVERSATION_ID, TRANSPORT_NAME
 
 WRITER_FLUSH_SECONDS = 3.0
+# Waits before retry 1, 2, ... of an outbox that could not be read; the last repeats.
+OUTBOX_RETRY_BACKOFF_SECONDS = (2.0, 4.0, 8.0, 16.0, 30.0, 60.0)
+OUTBOX_RETRY_ALERT_AFTER = 5
+RECOVERED_TURN_END_REASON = "recovered"
 WRITER_STUCK_NOTICE_SECONDS = 30.0
 WRITER_STUCK_NOTICE_COOLDOWN_SECONDS = 600.0
 STOP_TURN_END_REASON = "restart"
@@ -38,6 +46,10 @@ WRITER_STUCK_OWNER_NOTICE = (
 OUTBOX_ALERT_TEXT = (
     "%d web chat event(s) queued at this stop could not be saved and are lost "
     "(the chat folder was not writable or private). Older saved events, if any, are kept."
+)
+OUTBOX_RETRY_ALERT_TEXT = (
+    "The saved web chat outbox still cannot be read after several tries. It is kept on disk "
+    "and retried; events queued at the next stop are appended to it."
 )
 OUTBOX_UNREADABLE_ALERT_TEXT = (
     "The saved web chat outbox could not be read (wrong owner, mode or type, or unreadable). "
@@ -57,11 +69,30 @@ class OutputLifecycleMixin:
         if self._outbox_replayed:
             return False
         outcome = pending_writes.replay_at_start(self.chat_dir, self.sink_for(OWNER_CONVERSATION_ID))
-        # A stuck or unreadable outbox is retried later (next activation, or merged at stop).
+        # A stuck or unreadable outbox is retried from the poll tick (and merged at stop).
         self._outbox_replayed = outcome not in (pending_writes.OUTBOX_STUCK, pending_writes.OUTBOX_RETRY)
         if outcome in (pending_writes.OUTBOX_MOVED_ASIDE, pending_writes.OUTBOX_STUCK):
             self._send_health_alert("webchat-outbox-unreadable", OUTBOX_UNREADABLE_ALERT_TEXT)
+        if not self._outbox_replayed:
+            self._schedule_outbox_retry()
         return outcome == pending_writes.OUTBOX_REPLAYED
+
+    def _schedule_outbox_retry(self) -> None:
+        self._outbox_retry_failures += 1
+        backoff = OUTBOX_RETRY_BACKOFF_SECONDS[
+            min(self._outbox_retry_failures, len(OUTBOX_RETRY_BACKOFF_SECONDS)) - 1]
+        self._outbox_retry_at = self._monotonic() + backoff
+        if self._outbox_retry_failures == OUTBOX_RETRY_ALERT_AFTER:
+            self._send_health_alert("webchat-outbox-unreadable", OUTBOX_RETRY_ALERT_TEXT)
+
+    def _outbox_retry_tick(self) -> None:
+        """Poll thread: retry an outbox that could not be read at start (backoff, then one alert)."""
+        if self._outbox_replayed or self._outbox_retry_at is None or self._monotonic() < self._outbox_retry_at:
+            return
+        if self._replay_outbox_once():
+            log("webchat: the outbox was read on retry %d; replaying it" % self._outbox_retry_failures)
+            upkeep.close_turns_left_open(self.sink_for(OWNER_CONVERSATION_ID), RECOVERED_TURN_END_REASON)
+            self._publish_lock_state(force=True)   # the core's state lands after the replay
 
     def _send_health_alert(self, subject: str, body: str) -> None:
         try:

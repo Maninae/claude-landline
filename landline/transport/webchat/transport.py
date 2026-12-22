@@ -117,6 +117,8 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         self._owner_notice_thread: Optional[threading.Thread] = None
         self._inert_notice_pending: Optional[str] = None
         self._outbox_replayed = False
+        self._outbox_retry_at: Optional[float] = None
+        self._outbox_retry_failures = 0
         self._writer_stuck_notified = False
         self._last_writer_stuck_notice_at: Optional[float] = None
         self._reject_throttle = drain_scan.RejectRetryThrottle()
@@ -182,6 +184,7 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         if not self._privacy_tick(now):
             return
         self._writer_health_tick()
+        self._outbox_retry_tick()
         if self._last_lock_check_at is None or now - self._last_lock_check_at >= LOCK_CHECK_INTERVAL_SECONDS:
             self._publish_lock_state()
         try:
