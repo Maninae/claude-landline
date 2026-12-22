@@ -144,7 +144,11 @@ class TestItemsFromUpdates:
         assert [(i.item_id, i.kind) for i in items] == [
             ("1", InboundKind.TEXT), ("3", InboundKind.PAUSE), ("5", InboundKind.COMMAND),
         ]
-        assert mocks["context"].state["last_update_id"] == 4
+        # Skips 2 and 4 settle, but the cursor waits below outstanding item 1.
+        assert mocks["context"].state["last_update_id"] == 0
+        for item in items:
+            transport.commit_item(item)
+        assert mocks["context"].state["last_update_id"] == 5
 
     def test_stops_after_signal_stop(self):
         transport, mocks = _make_transport()

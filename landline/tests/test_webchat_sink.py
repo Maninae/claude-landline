@@ -195,7 +195,7 @@ class TestPublishLockState:
         assert sink.publish_lock_state("locked") is False
         assert sink.publish_lock_state("unlocked") is True
         locked, unlocked = read_events(chat_dir)
-        assert locked["type"] == "notice" and locked["body"] == LOCKED_HELP
+        assert locked["type"] == "notice" and "body" not in locked   # state carries no text
         assert locked["meta"] == {"level": "info", "lock": "locked"}
         assert "body" not in unlocked
         assert unlocked["meta"] == {"level": "info", "lock": "unlocked"}

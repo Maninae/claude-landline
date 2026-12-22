@@ -10,7 +10,7 @@ streams the log to the browser. Mapping (the web client depends on it):
 | ``send_status``              | ``status``    | TOOL lines: ``turn_id``; ``meta.lines`` (enum values as strings) |
 | ``send_status`` NOTICE line  | ``notice``    | one per line, in order; ``meta.level``              |
 | ``send_notice``              | ``notice``    | ``meta.level``                                      |
-| ``publish_lock_state``       | ``notice``    | only on change: ``meta.lock``; body LOCKED_HELP or null |
+| ``publish_lock_state``       | ``notice``    | only on change: ``meta.lock``; body always null (the core's own reply texts carry the words) |
 | ``close_open_turns``         | ``turn_end``  | per turn the log shows open; ``meta.reason``        |
 | ``send_typing``              | ``typing``    | ``turn_id``; at most one per ``TYPING_MIN_INTERVAL_SECONDS`` |
 | ``ack``                      | ``ack``       | ``meta.client_msg_ids``, ``meta.state``             |
@@ -37,7 +37,6 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from landline.config import LOCKED_HELP
 from landline.runtime.logging import log
 from landline.transport.base import AckState, NoticeLevel, StatusKind, StatusLine
 from landline.transport.webchat import event_log
@@ -204,8 +203,7 @@ class WebChatSink:
             with self._state_lock:
                 if self._last_lock_published == lock_state:
                     return False
-            body = LOCKED_HELP if lock_state == LOCK_STATE_LOCKED else None
-            self._append("notice", body=body, meta={
+            self._append("notice", body=None, meta={
                 "level": NoticeLevel.INFO.value, "lock": lock_state,
             })
             self._remember_lock(lock_state)

@@ -51,7 +51,7 @@ flowchart TD
     sinkout --> wake
 ```
 
-A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`orchestrator/item_isolation.py`) retries each uncommitted item alone, releases an item that fails by itself, and on its third failure dead-letters it (one notice to its own conversation, then commit).
+A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`orchestrator/item_isolation.py`) settles each uncommitted item in arrival order, retried alone up to 3 times and then dead-lettered (one notice to its own conversation, then commit), before any later item runs.
 
 ## Invariants
 
@@ -59,7 +59,7 @@ A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`
 - **Wake after queue.** A transport calls `hooks.wake()` only after the item is queued where `drain()` will find it.
 - **`request_pause` is O(1), any thread, owner-verified.** Call it only for a `/pause` from the owner identity; a stranger's stranded flag would interrupt the operator's next turn. The PAUSE item still arrives through `drain()` too (the core commits or defers it).
 - **Commit after notice.** The core sends a notice (unsupported, LOCKED_HELP, overflow, too-long) BEFORE committing the item it answers; a failed send leaves the item uncommitted for redelivery. `commit_item` must be durable before it returns.
-- **Release on batch error, dead-letter poison.** Never bulk-commit on error; an item that fails alone is released and must be redelivered, up to 3 attempts, then it is committed with one notice to its own conversation. Launching commands (`/doctor`, custom) commit before they run.
+- **Settle in order, dead-letter poison.** Never bulk-commit on error; failed items are settled in arrival order (3 solo attempts, then commit with one notice to their own conversation) before later items run. A transport must never make a later item's commit skip an earlier unsettled one (Telegram: `ContiguousCursor`). Launching commands (`/doctor`, custom) commit before they run.
 - **Lock state comes from the core only.** A transport publishes lock state only from `TransportContext.lock_state`; no sink infers it from text.
 - **Core never builds markup.** The core hands sinks markdown text, `StatusLine`s, and plain notice text. All HTML (or any other wire markup) is built inside the backend.
 - **Unsolicited output goes to the last dispatched sink.** Background-turn output (no dispatched turn) routes through `pump.set_idle_route(sink)`, set on every dispatch, so it lands in the conversation that last spoke.
@@ -79,7 +79,7 @@ A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`
 | Kind precedence | photo (largest size only), then voice/audio/video_note (in `VOICE_ACCEPT_TYPES`), then bare `video` or `video/*` document, then document, then text (`/pause` → PAUSE, `/...` → COMMAND, empty → UNSUPPORTED) |
 | Skips inside `drain()` | No message or an edit: commit silently. Missing chat.id or from.id (from.id must be a real int): log, commit. Guard rejects from.id: log, commit, then `reject_fn`. Owner `from.id` in a chat other than the owner chat: log by chat id, commit silently |
 | Owner identity | `guard.is_allowed(from.id)` against Keychain `telegram-allowed-chat-ids` (cached, fail-closed); owner conversation is Keychain `telegram-chat-id` |
-| `commit_item` | Advance `state["last_update_id"]` (forward only), persist immediately, tell the poller `advance_processed_cursor` |
+| `commit_item` | Settle the update in `ContiguousCursor`; advance `state["last_update_id"]` (forward only) only as far as no handed-out update is still uncommitted, persist immediately, tell the poller `advance_processed_cursor`. Triage that raises 3 times for one update commits it as a skip |
 | `release_items` | Poller `discard_queued_ids` so the next long-poll re-queues them (the dedup set is otherwise never pruned) |
 | `fetch_media` | `download.download_file` (`getFile` + byte-capped stream) |
 | `/pause` fast path | Poller's `on_update_queued` callback → `_on_update_queued`: text-only parse, guard on from.id, `request_pause("telegram")`, always `wake()` |
@@ -100,7 +100,7 @@ A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`
 | Owner identity | The web app's passphrase gate; the chat dir is private to the running user (0700, owner-checked, symlinks refused) |
 | `commit_item` | Unlink the file, fsync `inbound/`. Raises only if the unlink fails; an fsync failure after it is logged (class name) and swallowed |
 | Rejections | Any file `drain` cannot judge (malformed, oversize, non-finite or implausible `received_at`, unencodable text, or any unexpected error) is deleted; `inbound/rejected/` keeps only a `{reason, rejected_at}` record (newest 50), never content |
-| Lock state | From `TransportContext.lock_state`: at `start`, then from the poll thread at most once a second (so a change shows within ~1 s even mid-turn), a change is appended as a `notice` with `meta.lock` (`locked`: body = LOCKED help; `unlocked`: body null). This is the only `meta.lock` writer; the newest `meta.lock` already in the log seeds the dedup after a restart |
+| Lock state | From `TransportContext.lock_state`: at `start`, then from the poll thread at most once a second (so a change shows within ~1 s even mid-turn), a change is appended as a `notice` with `meta.lock` (`"locked"` or `"unlocked"`) and a null body; the core's own reply texts (the LOCKED help, the unlock reply) stay ordinary bubbles. This is the only `meta.lock` writer; the newest `meta.lock` already in the log seeds the dedup after a restart |
 | Restart repair | At `start`, every turn the log tail still shows open gets a `turn_end` with `meta.reason = "restart"` |
 | Privacy | The poll thread re-checks the chat dir and spool dirs every 10 s; loosened permissions make the transport inert for good (logged once) |
 | `release_items` | Forget the in-flight filenames; the next `drain` hands them out again |

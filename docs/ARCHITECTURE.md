@@ -75,7 +75,7 @@ every other package is imported from its owning sub-module.
 | `daemon.py` | `LandlineDaemon` — state, transports, host API for handlers (`_sink_for_item`, `_owner_sink`, `_commit_item`, `_fetch_media`, `_check_lock_gate`, `_inject_and_dispatch`, `_ack`), overflow cap, batch-error release, main loop |
 | `batch.py` | Per-batch pipeline (`process_item_batch`, `classify_and_dispatch`, `handle_pause_items`, `process_unlock_attempts`, `process_commands`, `check_lock_gate`, `inject_and_dispatch`, `process_text_batch`, `coalesce_messages`, `consume_stranded_pause_flag`) — all take `daemon` as first arg; state stays on the daemon object |
 | `restart.py` | `handle_restart_continuation` — the two-phase trigger-file unlink |
-| `item_isolation.py` | `run_one_batch` — per-item retry of a failed batch, attempt counting, dead-letter (3 attempts, one notice to the item's own conversation) |
+| `item_isolation.py` | `run_one_batch` — settles a failed batch's items one at a time in arrival order (3 solo attempts, then dead-letter with one notice to the item's own conversation) |
 
 ### `claude/` — Claude subprocess I/O + turn lifecycle
 
@@ -116,6 +116,7 @@ every other package is imported from its owning sub-module.
 | `transport.py` | HTTP path — `telegram_api`, `send_response`, 429 / Retry-After, bounded retry, `_send_chunk` + `_send_with_retry` |
 | `typing.py` | `send_typing` + thread-local pooled `HTTPSConnection` for `sendChatAction` |
 | `chunker.py` | Markdown chunker + tag-aware HTML chunker + `send_html` (Telegram 4096 / UTF-16 safe) |
+| `cursor.py` | `ContiguousCursor` — the update cursor never passes a handed-out, uncommitted update (30 min safety valve) |
 | `download.py` | `download_file` — `getFile` + byte-capped streaming |
 | `poller.py` | `BackgroundPoller` — long-poll thread, bounded dedup set, cursor advance |
 | `reactions.py` | 👀 received → 👌 done — single FIFO worker, fire-and-forget |
@@ -904,10 +905,13 @@ extra writes are cheap.
 - **No bulk-commit on batch-level exception; isolate per item.** Items
   that were actually handled already committed themselves via
   `_commit_item` (recorded in `_batch_committed_keys`). `_run_one_batch`
-  (`item_isolation.py`) retries each remaining item alone; one that fails
-  by itself goes to `Transport.release_items` until its third failure,
-  then it is dead-lettered (one notice to its own conversation, commit),
-  so a poison item cannot starve the loop or the other transport. Release for Telegram that is the poller's
+  (`item_isolation.py`) settles the remaining items one at a time in
+  arrival order: each is retried alone up to 3 times, then dead-lettered
+  (one notice to its own conversation, commit) before any later item runs,
+  so a poison item cannot starve the loop or the other transport and no
+  later item commits past it. Telegram's `ContiguousCursor` additionally
+  keeps the persisted cursor below any handed-out, uncommitted update.
+  Release (shutdown mid-settle only) for Telegram that is the poller's
   `discard_queued_ids`, so the next long-poll re-queues them —
   without this the cursor stays behind but the dedup set blocks
   re-delivery, silently dropping the messages.

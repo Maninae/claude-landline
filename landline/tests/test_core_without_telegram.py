@@ -308,12 +308,15 @@ class TestMainLoopPaths:
         daemon._apply_overflow_cap([make_item(i, text="x") for i in range(MAX_QUEUED_UPDATES + 1)])
         assert transport.committed_ids() == []
 
-    def test_r1_b1_batch_error_isolates_items_and_dead_letters_the_poison_one(self, core):
+    def test_r1_b1_batch_error_settles_items_in_order_and_dead_letters_the_poison_one(self, core):
         daemon, transport, _ = core
         items = [make_item(i, text="t", conversation_id=OTHER_CONVERSATION) for i in (1, 2, 3)]
+        solo_attempts = []
 
         def poison_is_item_2(batch_items):
             ids = [item.item_id for item in batch_items]
+            if len(ids) == 1:
+                solo_attempts.append(ids[0])
             if "1" in ids:
                 daemon._commit_item(batch_items[ids.index("1")])
             if "2" in ids:
@@ -323,22 +326,25 @@ class TestMainLoopPaths:
 
         with patch.object(daemon, "_process_item_batch", side_effect=poison_is_item_2):
             daemon._run_one_batch(items)
-            # Healthy items went through in isolation; only the poison one is released.
-            assert transport.committed_ids() == ["1", "3"]
-            assert transport.released_ids() == ["2"]
-            assert transport.texts_sent() == []
-            daemon._run_one_batch([items[1]])
-            assert transport.released_ids() == ["2", "2"]
-            daemon._run_one_batch([items[1]])
-        assert transport.committed_ids() == ["1", "3", "2"]
-        assert transport.released_ids() == ["2", "2"]
+        # 2 is retried alone 3 times and dead-lettered BEFORE 3 runs; nothing is released.
+        assert solo_attempts == ["2", "2", "2", "3"]
+        assert transport.committed_ids() == ["1", "2", "3"]
+        assert transport.released_ids() == []
         # One notice, to the poison item's OWN conversation, not the owner's.
         assert transport.texts_sent(OTHER_CONVERSATION) == [DEAD_LETTER_NOTICE]
         assert transport.texts_sent(FAKE_OWNER_CONVERSATION) == []
         assert daemon._batch_committed_keys is None
-        assert daemon._item_attempts == {}
 
-    def test_r1_b1_success_forgets_earlier_failures(self, core):
+    def test_r1_b1_single_item_gets_three_attempts_in_total(self, core):
+        daemon, transport, _ = core
+        item = make_item(5, text="t")
+        with patch.object(daemon, "_process_item_batch", side_effect=RuntimeError("x")) as process:
+            daemon._run_one_batch([item])
+        assert process.call_count == 3
+        assert transport.committed_ids() == ["5"]
+        assert transport.texts_sent() == [DEAD_LETTER_NOTICE]
+
+    def test_r1_b1_transient_failure_succeeds_on_retry(self, core):
         daemon, transport, _ = core
         item = make_item(5, text="t")
         calls = {"count": 0}
@@ -351,10 +357,23 @@ class TestMainLoopPaths:
 
         with patch.object(daemon, "_process_item_batch", side_effect=fail_once):
             daemon._run_one_batch([item])
-            assert daemon._item_attempts == {("fake", "5"): 1}
-            daemon._run_one_batch([item])
-        assert daemon._item_attempts == {}
+        assert calls["count"] == 2
         assert transport.committed_ids() == ["5"]
+        assert transport.texts_sent() == []
+
+    def test_r1_b1_shutdown_mid_settle_releases_the_rest(self, core):
+        daemon, transport, _ = core
+        items = [make_item(i, text="t") for i in (1, 2)]
+
+        def stop_on_first_solo(batch_items):
+            if len(batch_items) == 1:
+                daemon.running = False
+            raise RuntimeError("x")
+
+        with patch.object(daemon, "_process_item_batch", side_effect=stop_on_first_solo):
+            daemon._run_one_batch(items)
+        assert transport.committed_ids() == []
+        assert transport.released_ids() == ["1", "2"]
 
 
 class TestRealRunLoop:

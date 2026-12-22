@@ -310,11 +310,14 @@ before it returns (Telegram: advance `last_update_id`, persist
 immediately, tell the poller). The core sends notices (unsupported /
 LOCKED_HELP / overflow / too-long) BEFORE committing so a failed send
 leaves the item uncommitted. No bulk-commit on a batch-level exception:
-`_run_one_batch` (`orchestrator/item_isolation.py`) retries every
-uncommitted item of a failed multi-item batch ALONE, releases an item
-that fails by itself, and after `MAX_ITEM_ATTEMPTS` (3) dead-letters it:
-one `DEAD_LETTER_NOTICE` to its own conversation, then commit. A poison
-item can never block other items or the other transport. Launching
+`_run_one_batch` (`orchestrator/item_isolation.py`) settles every
+uncommitted item of a failed batch one at a time in arrival order: retried
+alone up to `MAX_ITEM_ATTEMPTS` (3), then dead-lettered (one
+`DEAD_LETTER_NOTICE` to its own conversation, then commit) BEFORE any later
+item runs. Nothing is released on that path except at shutdown, and
+Telegram's cursor (`telegram/cursor.py`) never advances past a handed-out
+update that is not committed, so no later item commits past an earlier
+one. A poison item can never block other items or the other transport. Launching
 commands (`/doctor`, custom commands) commit BEFORE they run; every
 command decision re-applies unlock expiry first, and `/status` /
 `/context` are refused while locked. See
@@ -458,7 +461,7 @@ Before ANY change, run the full suite and verify it passes:
 cd claude-landline && /usr/bin/python3 -m pytest landline/tests/ -q
 ```
 
-The suite is 1 751 tests covering unit / integration / regression paths
+The suite is 1 760 tests covering unit / integration / regression paths
 for every subsystem, including the desync-regression tests that make
 `StreamPump` load-bearing. Test isolation (autouse fixtures that
 redirect the workspace, log path, Keychain, and network) is itself

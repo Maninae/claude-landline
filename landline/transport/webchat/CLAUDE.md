@@ -23,7 +23,7 @@ The browser chat as a Landline transport. Inbound: the web app drops one JSON fi
 - Never `os.umask`. Dirs are created then `os.chmod(0o700)`; spool files must already be 0600 (anything else is rejected).
 - `commit_item` is durable (unlink + fsync of `inbound/`) and raises only if the unlink fails; an fsync error after it is logged by class name. `release_items` only forgets in-flight names so the next `drain` redelivers.
 - `rejected/` keeps the newest `MAX_REJECTED_FILES` (50) records.
-- Lock state comes only from `TransportContext.lock_state` (optional, read-only, any thread; absent means publish nothing). Published at `start` and from the poll thread at most once per second, through `WebChatSink.publish_lock_state` (the ONLY `meta.lock` writer), which dedups against the log's newest `meta.lock`.
+- Lock state comes only from `TransportContext.lock_state` (optional, read-only, any thread; absent means publish nothing). Published at `start` and from the poll thread at most once per second, through `WebChatSink.publish_lock_state` (the ONLY `meta.lock` writer; its notice body is always null), which dedups against the log's newest `meta.lock`.
 - At `start`, turns the log shows open get a `turn_end` with `meta.reason="restart"`. The poll thread re-checks dir privacy every 10 s and goes inert for good if loosened.
 - `read_spool_file` turns ANY unexpected error into `SpoolRejected`; `drain` also contains per-file errors. Rejected files are deleted; `rejected/` holds `{reason, rejected_at}` records only.
 - Bubble bodies are made encodable and split under the log's line cap (`bodies.py`); an event the log still refuses becomes a warning notice.

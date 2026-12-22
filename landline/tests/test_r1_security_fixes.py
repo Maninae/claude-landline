@@ -45,12 +45,10 @@ class TestB1PoisonIsolation:
 
         with patch.object(daemon._command_router, "handle", side_effect=handle):
             daemon._run_one_batch([poison, healthy])
-            assert transport.committed_ids() == ["h1"]            # healthy one went through
-            assert "hello from the owner" in run_claude.call_args.kwargs["message"]
-            daemon._run_one_batch([poison])
-            daemon._run_one_batch([poison])
-        assert second.released_ids() == ["p1", "p1"]
-        assert second.committed_ids() == ["p1"]                    # dead-lettered on attempt 3
+        assert transport.committed_ids() == ["h1"]                # healthy one went through
+        assert "hello from the owner" in run_claude.call_args.kwargs["message"]
+        assert second.released_ids() == []
+        assert second.committed_ids() == ["p1"]                    # dead-lettered after 3 solo tries
         assert second.texts_sent("second-owner") == [DEAD_LETTER_NOTICE]
         assert transport.texts_sent() == []                        # nothing to the primary owner
         daemon_log = (tmp_path / "daemon.log").read_text()
@@ -104,7 +102,6 @@ class TestB1PoisonIsolation:
         assert second.committed_ids() == ["d1"]
         assert transport.committed_ids() == ["h1"]
         assert transport.released_ids() == []
-        assert daemon._item_attempts == {}
 
 
 class TestS1ExpiryBeforeCommands:
@@ -188,3 +185,76 @@ class TestN10OverflowNotices:
         lines = [line for line in (tmp_path / "daemon.log").read_text().splitlines() if "overflow" in line]
         assert lines and all(len(line) < 600 for line in lines)
         assert transport.committed_ids() == []
+
+
+class TestR1OrderedSettlementTelegram:
+    """Decision after round 1: no later Telegram update commits past an earlier unsettled one."""
+
+    def build(self):
+        from landline.tests.conftest import make_telegram_daemon, telegram_transport_of
+        poller = MagicMock()
+        poller.drain.return_value = []
+        daemon = make_telegram_daemon(MagicMock(), poller_factory=lambda **kw: poller)
+        transport = telegram_transport_of(daemon)
+        transport.start(_hooks())
+        cursor_values = []
+        transport._context.persist_state = lambda state: cursor_values.append(state["last_update_id"])
+        _unlock(daemon)
+        return daemon, transport, poller, cursor_values
+
+    def run_updates(self, daemon, transport, updates, failing_text, failures):
+        items = transport.items_from_updates(updates)
+        real_handle = daemon._command_router.handle
+        remaining = {"count": failures}
+
+        def handle(text):
+            if text == failing_text and remaining["count"] > 0:
+                remaining["count"] -= 1
+                raise RuntimeError("boom")
+            return real_handle(text)
+
+        with patch.object(daemon._command_router, "handle", side_effect=handle), \
+             patch("landline.orchestrator.daemon.save_state"):
+            daemon._run_one_batch(items)
+
+    def test_r1_ordered_earlier_poison_dead_lettered_before_later_commits(self):
+        daemon, transport, poller, cursor_values = self.build()
+        send_response = transport._send_response
+        self.run_updates(daemon, transport,
+                         [make_telegram_update(11, "/bogus1"), make_telegram_update(12, "/bogus2")],
+                         failing_text="/bogus1", failures=99)
+        assert cursor_values == [11, 12]            # never 12 before 11
+        assert daemon.state["last_update_id"] == 12
+        poller.discard_queued_ids.assert_not_called()
+        notices = [c.args[2] for c in send_response.call_args_list if c.args[2] == DEAD_LETTER_NOTICE]
+        assert notices == [DEAD_LETTER_NOTICE]
+
+    def test_r1_ordered_later_command_cannot_skip_an_earlier_failing_text(self):
+        daemon, transport, poller, cursor_values = self.build()
+        # Commands run before texts, so 22 commits first; the cursor must wait for 21.
+        cursor_while_21_unsettled = []
+
+        def failing_dispatch(*args, **kwargs):
+            cursor_while_21_unsettled.append(daemon.state.get("last_update_id", 0))
+            raise RuntimeError("x")
+
+        with patch.object(daemon, "_inject_and_dispatch", side_effect=failing_dispatch):
+            self.run_updates(daemon, transport,
+                             [make_telegram_update(21, "hello"), make_telegram_update(22, "/bogus")],
+                             failing_text=None, failures=0)
+        assert cursor_while_21_unsettled == [0, 0, 0, 0]   # batch + 3 solo tries; cursor waits
+        assert cursor_values == [22]                # one jump, only after 21 settled
+        assert not transport._cursor.is_outstanding(21)
+        replies = [c.args[2] for c in transport._send_response.call_args_list]
+        assert replies == ["Unknown command: /bogus", DEAD_LETTER_NOTICE]
+
+    def test_r1_ordered_transient_failure_then_both_in_order(self):
+        daemon, transport, poller, cursor_values = self.build()
+        send_response = transport._send_response
+        self.run_updates(daemon, transport,
+                         [make_telegram_update(31, "/bogus1"), make_telegram_update(32, "/bogus2")],
+                         failing_text="/bogus1", failures=1)
+        assert cursor_values == [31, 32]
+        replies = [c.args[2] for c in send_response.call_args_list]
+        assert replies == ["Unknown command: /bogus1", "Unknown command: /bogus2"]
+        assert DEAD_LETTER_NOTICE not in replies

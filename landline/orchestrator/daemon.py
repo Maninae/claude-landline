@@ -133,8 +133,6 @@ class LandlineDaemon:
         # (transport, item_id) committed during the current main-loop batch;
         # the batch-error path releases every item NOT in here.
         self._batch_committed_keys: Optional[Set[Tuple[str, str]]] = None
-        # Failed-attempt counts per (transport, item_id); see item_isolation.
-        self._item_attempts: "OrderedDict[Tuple[str, str], int]" = OrderedDict()
 
         self._dispatcher = ClaudeDispatcher(
             state=self.state,
@@ -216,11 +214,9 @@ class LandlineDaemon:
 
     def _commit_item(self, item: InboundItem) -> None:
         """Durably mark ``item`` processed and record it on the batch tracker."""
-        key = (item.transport_name, item.item_id)
         if self._batch_committed_keys is not None:
-            self._batch_committed_keys.add(key)
+            self._batch_committed_keys.add((item.transport_name, item.item_id))
         self._transport_for(item).commit_item(item)
-        self._item_attempts.pop(key, None)
 
     def _fetch_media(
         self,
@@ -333,9 +329,10 @@ class LandlineDaemon:
         """Process ``items`` with per-item failure isolation (see ``item_isolation``).
 
         - Never bulk-commit on error: committed items already committed
-          themselves; a failing item is released for redelivery, and after
-          ``MAX_ITEM_ATTEMPTS`` it is dead-lettered (one notice to its own
-          conversation, then committed), so it can never block the others.
+          themselves; the rest are settled one at a time in arrival order
+          (retried alone, dead-lettered after ``MAX_ITEM_ATTEMPTS`` with one
+          notice to their own conversation), so a poison item never blocks
+          the others and no later item commits past an unsettled one.
         """
         item_isolation.run_one_batch(self, items)
 

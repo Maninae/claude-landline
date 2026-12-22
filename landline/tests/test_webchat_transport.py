@@ -8,7 +8,6 @@ import pytest
 
 from landline.tests.webchat_helpers import make_chat_dir, spool_filename, write_spool_file
 from landline.transport.base import InboundKind, TransportContext, TransportHooks
-from landline.config import LOCKED_HELP
 from landline.tests.webchat_helpers import read_events
 from landline.transport.webchat import spool, spool_disposal
 from landline.transport.webchat.capabilities import OWNER_CONVERSATION_ID, SENDER_IDENTITY
@@ -294,8 +293,8 @@ class TestLockPublishing:
         now = [100.0]
         transport._monotonic = lambda: now[0]
         start_without_poll_thread(transport)
-        assert [(e["body"], e["meta"]["lock"]) for e in read_events(chat_dir)] == [
-            (LOCKED_HELP, "locked")]
+        assert [(e.get("body"), e["meta"]["lock"]) for e in read_events(chat_dir)] == [
+            (None, "locked")]
         observed.state = "unlocked"
         now[0] += 0.5
         transport.poll_tick()

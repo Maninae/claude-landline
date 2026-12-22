@@ -5,8 +5,13 @@ skips (edits, anonymous / unauthorized senders), the /pause fast path, the
 network-outage alert latch and poller self-heal (``health.py``), and the
 outbound spool replayer.
 
-- Cursor (``state["last_update_id"]``) only moves forward and is persisted on
-  every advance; the poller is always told ``advance_processed_cursor``.
+- Cursor (``state["last_update_id"]``) only moves forward, is persisted on
+  every advance, and NEVER passes an update that was handed to the core but
+  is not yet committed (``cursor.ContiguousCursor``): a released or
+  not-yet-processed earlier update must stay redeliverable. The poller is
+  told ``advance_processed_cursor`` with the same value.
+- An update whose triage raises ``MAX_TRIAGE_FAILURES`` times is committed
+  as a skip, so one poison update cannot hold the cursor.
 - The poller dedup set is never pruned on commit; only ``release_items``
   (batch error) discards ids so Telegram's re-delivery can re-queue them.
 - ``download_file``, ``BackgroundPoller``, ``keychain_get``, ``_send_chunk``
@@ -34,6 +39,7 @@ from landline.transport.telegram import spool as outbound_spool
 from landline.transport.telegram.download import download_file
 from landline.transport.telegram.health import NetworkOutageLatch, swap_poller
 from landline.transport.telegram.capabilities import TELEGRAM_CAPABILITIES, TRANSPORT_NAME
+from landline.transport.telegram.cursor import ContiguousCursor
 from landline.transport.telegram.parse import (
     ParseSkip,
     extract_user_id,
@@ -44,6 +50,9 @@ from landline.transport.telegram.poller import BackgroundPoller
 from landline.transport.telegram.sink import TelegramSink
 from landline.transport.telegram.spool import OutboundSpoolReplayer
 from landline.transport.telegram.transport import _send_chunk
+
+# Triage raising this many times for one update commits it as a skip.
+MAX_TRIAGE_FAILURES = 3
 
 
 class TelegramTransport:
@@ -95,6 +104,8 @@ class TelegramTransport:
         self._poller_stale_recovery_count = 0
         # Held here, not on the poller, so it survives poller swaps.
         self._network_latch = NetworkOutageLatch()
+        self._cursor = ContiguousCursor()
+        self._triage_failures: Dict[int, int] = {}
 
     # Lifecycle
 
@@ -177,8 +188,21 @@ class TelegramTransport:
                 item, rejected_chat_id = self._triage_update(update)
             except Exception as triage_error:
                 update_id = update.get("update_id", 0) if isinstance(update, dict) else 0
-                log(f"Update triage failed for update {update_id}, releasing for re-delivery: {triage_error}")
-                if self._poller is not None and isinstance(update_id, int):
+                if not isinstance(update_id, int) or isinstance(update_id, bool):
+                    log(f"Update triage failed for an update without an id: {type(triage_error).__name__}")
+                    continue
+                failures = self._triage_failures.get(update_id, 0) + 1
+                if failures >= MAX_TRIAGE_FAILURES:
+                    self._triage_failures.pop(update_id, None)
+                    log(f"Update triage failed {failures}x for update {update_id}; skipping it "
+                        f"({type(triage_error).__name__})")
+                    self._commit_update_id(update_id)
+                    continue
+                self._triage_failures[update_id] = failures
+                log(f"Update triage failed for update {update_id}, releasing for re-delivery: "
+                    f"{type(triage_error).__name__}")
+                self._cursor.hand_out(update_id)   # the cursor must wait for it
+                if self._poller is not None:
                     self._poller.discard_queued_ids([update_id])
                 continue
             if rejected_chat_id is not None:
@@ -187,6 +211,7 @@ class TelegramTransport:
                     self._reject_fn(self.token, rejected_chat_id)
                 continue
             if item is not None:
+                self._cursor.hand_out(int(item.item_id))
                 items.append(item)
         return items
 
@@ -229,20 +254,30 @@ class TelegramTransport:
         self._commit_update_id(int(item.item_id))
 
     def _commit_update_id(self, update_id: int) -> None:
-        """Advance + persist the cursor (forward only); always tell the poller.
+        """Settle ``update_id``; advance + persist the cursor as far as is contiguous.
 
+        - The cursor stops below the lowest outstanding (handed out, not yet
+          committed) update, so an earlier item can never be skipped.
         - Persist on every advance: an unclean exit must never leave Telegram
           confirmed past the on-disk cursor (duplicate replies on restart).
         """
+        self._triage_failures.pop(update_id, None)
+        target = self._cursor.settle(update_id)
+        if target is None:
+            return
         state = self._context.state
-        if update_id > state.get("last_update_id", 0):
-            state["last_update_id"] = update_id
+        if target > state.get("last_update_id", 0):
+            state["last_update_id"] = target
             self._context.persist_state(state)
         if self._poller is not None:
-            self._poller.advance_processed_cursor(update_id)
+            self._poller.advance_processed_cursor(target)
 
     def release_items(self, items: Sequence[InboundItem]) -> None:
-        """Drop uncommitted items from the poller dedup set so a later poll re-queues them."""
+        """Drop uncommitted items from the poller dedup set so a later poll re-queues them.
+
+        - They stay outstanding for the cursor, which therefore never
+          confirms past them and Telegram keeps redelivering them.
+        """
         if self._poller is None or not items:
             return
         self._poller.discard_queued_ids([int(item.item_id) for item in items])
