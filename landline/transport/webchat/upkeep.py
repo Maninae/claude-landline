@@ -15,11 +15,11 @@ from landline.transport.webchat import event_log, spool
 from landline.transport.webchat.sink import WebChatSink
 
 
-def publish_lock_state(sink: WebChatSink, observe: Callable[[], str]) -> None:
-    """Read the core's lock state and publish it when it changed."""
+def publish_lock_state(sink: WebChatSink, observe: Callable[[], str], force: bool = False) -> None:
+    """Read the core's lock state and publish it when it changed (always with ``force``)."""
     try:
         lock_state = observe()
-        if sink.publish_lock_state(lock_state):
+        if sink.publish_lock_state(lock_state, force=force):
             log("webchat: published lock state %s" % lock_state)
     except Exception as lock_error:
         log("webchat: lock state publish failed: %s" % type(lock_error).__name__)

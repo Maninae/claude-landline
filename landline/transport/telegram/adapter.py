@@ -18,7 +18,8 @@ outbound spool replayer.
 - ``commit_item`` raises when the state file could not be written: a
   commit that is not durable is not a commit.
 - An update whose triage raises ``MAX_TRIAGE_FAILURES`` times is committed
-  as a skip, so one poison update cannot hold the cursor.
+  as a skip, so one poison update cannot hold the cursor. A skip whose commit
+  is not persisted is retried at the top of each drain (``skip_commits``).
 - Only the owner chat is served (``chat.id`` compared as an int with the
   Keychain owner id); the first owner message seen in another chat raises
   one health alert per process.
@@ -31,7 +32,6 @@ outbound spool replayer.
 Python 3.9, stdlib only.
 """
 
-import re
 import sys
 import time
 from pathlib import Path
@@ -52,12 +52,14 @@ from landline.transport.telegram.download import download_file
 from landline.transport.telegram.health import NetworkOutageLatch, swap_poller
 from landline.transport.telegram.capabilities import TELEGRAM_CAPABILITIES, TRANSPORT_NAME
 from landline.transport.telegram.cursor import ContiguousCursor, settle_and_persist
-from landline.transport.telegram.parse import (
+from landline.transport.telegram.parse import (  # noqa: F401 (parse_chat_id re-exported)
     ParseSkip,
     extract_user_id,
     is_pause_text,
+    parse_chat_id,
     parse_update,
 )
+from landline.transport.telegram.skip_commits import PendingSkipCommits
 from landline.transport.telegram.poller import BackgroundPoller
 from landline.transport.telegram.sink import TelegramSink
 from landline.transport.telegram.spool import OutboundSpoolReplayer
@@ -65,17 +67,6 @@ from landline.transport.telegram.transport import _send_chunk
 
 # Triage raising this many times for one update commits it as a skip.
 MAX_TRIAGE_FAILURES = 3
-def parse_chat_id(value: Any) -> Optional[int]:
-    """A chat id as an int (Keychain value or parsed ``chat.id`` string), None if malformed."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
-        return int(value.strip())
-    return None
-
-
 # Telegram-only state key: committed update ids above last_update_id.
 SETTLED_AHEAD_STATE_KEY = "telegram_settled_ahead"
 
@@ -135,6 +126,7 @@ class TelegramTransport:
             context.state.get("last_update_id", 0),
         )
         self._triage_failures: Dict[int, int] = {}
+        self._pending_skips = PendingSkipCommits(self._commit_update_id)
         self._owner_chat_int = parse_chat_id(self.chat_id)
         self._foreign_chat_alert_sent = False
 
@@ -210,17 +202,20 @@ class TelegramTransport:
           written) is logged and that update is released for redelivery; the
           rest of the drain continues and the daemon never crashes here.
         """
+        self._pending_skips.retry_due()   # skips whose commit was not persisted yet
         items: List[InboundItem] = []
         reject_replies_sent = 0
         for update in updates:
             if self._stopping:
                 break
             redelivered_id = update.get("update_id") if isinstance(update, dict) else None
-            if (isinstance(redelivered_id, int) and not isinstance(redelivered_id, bool)
-                    and self._cursor.is_settled(redelivered_id)):
-                log(f"Update {redelivered_id} was already committed; skipping the redelivery")
-                self._commit_update_id(redelivered_id)
-                continue
+            if isinstance(redelivered_id, int) and not isinstance(redelivered_id, bool):
+                if redelivered_id in self._pending_skips:
+                    continue     # already triaged; only its commit is retried
+                if self._cursor.is_settled(redelivered_id):
+                    log(f"Update {redelivered_id} was already committed; skipping the redelivery")
+                    self._pending_skips.commit_skip(redelivered_id)
+                    continue
             try:
                 item, rejected_chat_id = self._triage_update(update)
             except Exception as triage_error:
@@ -233,7 +228,7 @@ class TelegramTransport:
                     self._triage_failures.pop(update_id, None)
                     log(f"Update triage failed {failures}x for update {update_id}; skipping it "
                         f"({type(triage_error).__name__})")
-                    self._commit_update_id(update_id)
+                    self._pending_skips.commit_skip(update_id)
                     continue
                 self._triage_failures[update_id] = failures
                 log(f"Update triage failed for update {update_id}, releasing for re-delivery: "
@@ -258,32 +253,32 @@ class TelegramTransport:
         parsed = parse_update(update)
         update_id = parsed.update_id
         if parsed.skip is ParseSkip.NO_MESSAGE:
-            self._commit_update_id(update_id)
+            self._pending_skips.commit_skip(update_id)
             return None, None
         if parsed.skip is ParseSkip.MISSING_CHAT_ID:
             log(f"Dropping message with missing chat.id: update fields={list(parsed.message_keys)}")
-            self._commit_update_id(update_id)
+            self._pending_skips.commit_skip(update_id)
             return None, None
         if parsed.skip is ParseSkip.MISSING_FROM_ID:
             log(
                 "Dropping message with missing from.id: "
                 f"chat_id={parsed.chat_id}, update_id={update_id}"
             )
-            self._commit_update_id(update_id)
+            self._pending_skips.commit_skip(update_id)
             return None, None
         if not self._guard_fn(parsed.user_id):
             log(
                 "Rejected message from unauthorized user: "
                 f"from_id={parsed.user_id}, chat_id={parsed.chat_id}"
             )
-            self._commit_update_id(update_id)
+            self._pending_skips.commit_skip(update_id)
             return None, parsed.chat_id
         if self._owner_chat_int is None or parse_chat_id(parsed.chat_id) != self._owner_chat_int:
             # The owner speaking in another chat (a group) must not re-route
             # replies or later background output there.
             log(f"Ignored owner message from non-owner chat: chat_id={parsed.chat_id}")
             self._alert_foreign_chat_once()
-            self._commit_update_id(update_id)
+            self._pending_skips.commit_skip(update_id)
             return None, None
         return parsed.item, None
 

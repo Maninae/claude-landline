@@ -203,8 +203,10 @@ class WebChatSink:
                 self._last_lock_published = latest
                 self._lock_seeded = True
 
-    def publish_lock_state(self, lock_state: str) -> bool:
+    def publish_lock_state(self, lock_state: str, force: bool = False) -> bool:
         """Queue a lock ``notice`` when ``lock_state`` differs from the last one queued.
+
+        ``force`` queues it even when unchanged (after an outbox replay).
 
         Returns:
             True when an event was queued.
@@ -217,7 +219,7 @@ class WebChatSink:
         with self._publish_lock:
             self._seed_lock_from_log()
             with self._state_lock:
-                if self._last_lock_published == lock_state:
+                if self._last_lock_published == lock_state and not force:
                     return False
             self._queue("notice", body=None, meta={
                 "level": NoticeLevel.INFO.value, "lock": lock_state,

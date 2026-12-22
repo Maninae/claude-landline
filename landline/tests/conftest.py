@@ -453,3 +453,40 @@ def no_quarantine_imessage(monkeypatch):
     monkeypatch.setattr("landline.orchestrator.item_isolation.send_health_alert", record)
     monkeypatch.setattr("landline.transport.webchat.output_lifecycle.send_health_alert", record)
     yield sent
+
+
+class _OsascriptGuardedSubprocess:
+    """Stand-in for ``subprocess`` inside ``landline.runtime.notifications``.
+
+    A test that patched ``subprocess.run`` (to inspect the argv) still gets its
+    mock: the current ``subprocess.run`` is looked up per call. Only a call that
+    would reach the REAL ``subprocess.run`` with ``osascript`` is blocked and
+    recorded, so no test can ever send a real iMessage.
+    """
+
+    def __init__(self, real_module, real_run, blocked):
+        self._real_module = real_module
+        self._real_run = real_run
+        self.blocked = blocked
+
+    def __getattr__(self, name):
+        return getattr(self._real_module, name)
+
+    def run(self, argv, *args, **kwargs):
+        current_run = self._real_module.run
+        if current_run is self._real_run and argv and str(argv[0]).endswith("osascript"):
+            self.blocked.append(list(argv))
+            return self._real_module.CompletedProcess(argv, 0, b"", b"")
+        return current_run(argv, *args, **kwargs)
+
+
+@pytest.fixture(autouse=True)
+def no_real_imessage(monkeypatch):
+    """r5 n43: every test runs with real osascript sends blocked (recorded instead)."""
+    import subprocess as real_subprocess
+    from landline.runtime import notifications
+    blocked: List[List[str]] = []
+    guard = _OsascriptGuardedSubprocess(real_subprocess, real_subprocess.run, blocked)
+    monkeypatch.setattr(notifications, "subprocess", guard)
+    yield blocked
+    notifications._wait_for_pending_alerts(timeout=2.0)

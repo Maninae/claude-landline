@@ -29,6 +29,9 @@ from landline.config import (
 from landline.runtime.logging import log
 from landline.runtime.notifications import send_network_alert
 
+# A getUpdates page holding only already-queued updates returns at once; wait this long before the next.
+DUPLICATE_PAGE_PACE_SECONDS = 1.0
+
 
 def _telegram_api_get_updates(token: str, offset: int) -> Dict:
     """Thin wrapper isolating the HTTP call for testability."""
@@ -286,11 +289,14 @@ class BackgroundPoller:
 
                 response = _telegram_api_get_updates(self.token, polling_offset)
 
-                for update in response.get("result", []):
+                page = response.get("result", [])
+                new_in_page = 0
+                for update in page:
                     update_id = update.get("update_id", 0)
                     with self._already_queued_update_ids_lock:
                         if update_id in self._already_queued_update_ids:
                             continue
+                        new_in_page += 1
                         # Log once when the cap is first reached this storm;
                         # latch cleared below after the set drops back below cap.
                         if (
@@ -330,6 +336,11 @@ class BackgroundPoller:
                                 f"{callback_exc!r} (total callback errors: "
                                 f"{self._callback_error_count})"
                             )
+
+                if page and not new_in_page:
+                    # Only updates already queued (their commits are pending):
+                    # the long poll returns at once, so pace it instead of spinning.
+                    self._stop.wait(DUPLICATE_PAGE_PACE_SECONDS)
 
                 # Record success on EVERY return (empty results count — an
                 # empty long-poll return proves the socket round-tripped).

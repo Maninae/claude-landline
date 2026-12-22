@@ -11,7 +11,10 @@ what happens to queued web output across starts and stops:
   one health alert with the count.
 - Poll thread: when the owner sink's writer head has been failing for
   ``WRITER_STUCK_NOTICE_SECONDS``, tell the owner once per failure streak
-  (and at most once per ``WRITER_STUCK_NOTICE_COOLDOWN_SECONDS``).
+  (and at most once per ``WRITER_STUCK_NOTICE_COOLDOWN_SECONDS``; an outage
+  that starts inside the cool-down is told once it ends, not never).
+- A saved outbox that is refused or unreadable is moved aside (kept), not
+  replayed, with one health alert.
 
 Expects on ``self``: ``chat_dir``, ``_hooks``, ``_sinks``, ``_sinks_lock``,
 ``_monotonic``, ``_open_turns_repaired``, ``_writer_stuck_notified``,
@@ -33,20 +36,38 @@ WRITER_STUCK_OWNER_NOTICE = (
     "over 30 seconds. They are kept in order and will appear once it accepts writes again."
 )
 OUTBOX_ALERT_TEXT = (
-    "%d web chat event(s) could not be saved at stop and are lost "
-    "(the chat folder was not writable)."
+    "%d web chat event(s) queued at this stop could not be saved and are lost "
+    "(the chat folder was not writable or private). Older saved events, if any, are kept."
+)
+OUTBOX_UNREADABLE_ALERT_TEXT = (
+    "The saved web chat outbox could not be read (wrong owner, mode or type, or unreadable). "
+    "It was not replayed and was kept on disk for inspection."
 )
 
 
 class OutputLifecycleMixin:
     """Queued web output across starts, stops and long log outages."""
 
-    def _replay_outbox_once(self) -> None:
-        """First activation only: queue the outbox saved at the last stop."""
+    def _replay_outbox_once(self) -> bool:
+        """First activation only: queue the outbox saved at the last stop; True when it replayed.
+
+        A replay may carry turns and bubbles from before the stop, so the caller
+        then forces one fresh lock publish: the core's current state lands last.
+        """
         if self._outbox_replayed:
-            return
-        self._outbox_replayed = True
-        pending_writes.replay_at_start(self.chat_dir, self.sink_for(OWNER_CONVERSATION_ID))
+            return False
+        outcome = pending_writes.replay_at_start(self.chat_dir, self.sink_for(OWNER_CONVERSATION_ID))
+        # A stuck (unreadable, unrenamable) outbox is retried at stop, never overwritten.
+        self._outbox_replayed = outcome != pending_writes.OUTBOX_STUCK
+        if outcome in (pending_writes.OUTBOX_MOVED_ASIDE, pending_writes.OUTBOX_STUCK):
+            self._send_health_alert("webchat-outbox-unreadable", OUTBOX_UNREADABLE_ALERT_TEXT)
+        return outcome == pending_writes.OUTBOX_REPLAYED
+
+    def _send_health_alert(self, subject: str, body: str) -> None:
+        try:
+            send_health_alert(subject=subject, body=body)
+        except Exception as alert_error:
+            log("webchat: health alert failed: %s" % type(alert_error).__name__)
 
     def _stop_output(self) -> None:
         """End the cut-off turn, flush (bounded), stop the writers, save the rest."""
@@ -62,10 +83,7 @@ class OutputLifecycleMixin:
         lost = pending_writes.persist_at_stop(
             self.chat_dir, [sink.writer for sink in sinks], replay_queued=self._outbox_replayed)
         if lost:
-            try:
-                send_health_alert(subject="webchat-outbox", body=OUTBOX_ALERT_TEXT % lost)
-            except Exception as alert_error:
-                log("webchat: outbox alert failed: %s" % type(alert_error).__name__)
+            self._send_health_alert("webchat-outbox", OUTBOX_ALERT_TEXT % lost)
 
     def _writer_health_tick(self) -> None:
         """Poll thread: tell the owner once when the log has refused writes too long."""
@@ -75,11 +93,11 @@ class OutputLifecycleMixin:
             return
         if self._writer_stuck_notified:
             return
-        self._writer_stuck_notified = True
         now = self._monotonic()
         last = self._last_writer_stuck_notice_at
         if last is not None and now - last < WRITER_STUCK_NOTICE_COOLDOWN_SECONDS:
-            return
+            return     # not latched: this outage is told once the cool-down passes
+        self._writer_stuck_notified = True
         self._last_writer_stuck_notice_at = now
         log("webchat: event log refusing writes for %.0f s; telling the owner" % failing_for)
         notify = self._hooks.notify_owner if self._hooks is not None else None

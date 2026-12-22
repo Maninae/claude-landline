@@ -17,7 +17,7 @@ Python 3.9, stdlib only.
 
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Sequence, Tuple
+from typing import Callable, Dict, List, Sequence, Set, Tuple
 
 from landline.runtime.logging import log
 from landline.transport.base import InboundItem
@@ -33,6 +33,7 @@ class RejectRetryThrottle:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._retry_at: Dict[str, float] = {}
+        self._stale_noticed: Set[str] = set()   # stale unlock files already answered with a notice
 
     def is_waiting(self, name: str) -> bool:
         retry_at = self._retry_at.get(name)
@@ -44,6 +45,12 @@ class RejectRetryThrottle:
                 % (type(error).__name__, REJECT_RETRY_SECONDS))
         self._retry_at[name] = self._clock() + REJECT_RETRY_SECONDS
 
+    def first_stale_unlock_notice(self, stale_names: Sequence[str]) -> bool:
+        """True when any stale unlock file here has not been answered yet (one notice per file)."""
+        new_names = [name for name in stale_names if name not in self._stale_noticed]
+        self._stale_noticed.update(new_names)
+        return bool(new_names)
+
     def record_success(self, name: str) -> None:
         self._retry_at.pop(name, None)
 
@@ -52,6 +59,7 @@ class RejectRetryThrottle:
         for name in list(self._retry_at):
             if name not in present_names:
                 del self._retry_at[name]
+        self._stale_noticed &= present_names
 
 
 def scan_spool_files(
@@ -59,18 +67,18 @@ def scan_spool_files(
     names: Sequence[str],
     is_in_flight: Callable[[str], bool],
     throttle: RejectRetryThrottle,
-) -> Tuple[List[Tuple[str, InboundItem]], List[str], int]:
+) -> Tuple[List[Tuple[str, InboundItem]], List[str], List[str]]:
     """Read every name not in flight, oldest first.
 
     Returns:
         ``(name, item)`` pairs for the valid files, the names of pause files
-        among them, and how many ``unlock`` files were rejected as stale.
+        among them, and the names of ``unlock`` files rejected as stale.
     """
     throttle.forget_missing(names)
     found: List[Tuple[str, InboundItem]] = []
     pause_names: List[str] = []
     rejected_count = 0
-    stale_unlocks = 0
+    stale_unlocks: List[str] = []
     for name in names:
         if is_in_flight(name) or throttle.is_waiting(name):
             continue
@@ -82,7 +90,7 @@ def scan_spool_files(
         except Exception as rejection:
             reason = rejection.args[0] if isinstance(rejection, spool.SpoolRejected) else "unreadable"
             if reason == spool.STALE_UNLOCK_REASON:
-                stale_unlocks += 1
+                stale_unlocks.append(name)
             try:
                 spool_disposal.reject_spool_file(inbound_dir, name, reason)
                 throttle.record_success(name)

@@ -23,6 +23,7 @@ Expects on ``self``: ``chat_dir``, ``_hooks``, ``_inert``, ``_inert_lock``,
 ``_inert_notified``, ``_privacy_error_streak``, ``_privacy_error_count``,
 ``_open_turns_repaired``, ``_last_inert_notice_at``, ``_last_privacy_check_at``,
 ``_stop_event``, ``_monotonic``, ``inbound_dir``, ``_owner_notice_thread``,
+``_inert_notice_pending``,
 ``sink_for``, ``_publish_lock_state``, ``_replay_outbox_once``.
 Python 3.9, stdlib only.
 """
@@ -107,32 +108,45 @@ class PrivacyLifecycleMixin:
             self._inert_notified = False
         reason = RECOVERED_TURN_END_REASON if self._open_turns_repaired else RESTART_TURN_END_REASON
         self._open_turns_repaired = True
-        self._replay_outbox_once()   # saved output lands before the repair scans the log
+        replayed = self._replay_outbox_once()   # saved output lands before the repair scans the log
         upkeep.close_turns_left_open(self.sink_for(OWNER_CONVERSATION_ID), reason)
-        self._publish_lock_state()
+        with self._inert_lock:
+            self._inert_notice_pending = None
+        self._publish_lock_state(force=replayed)   # after a replay the core's state always lands last
 
     def _go_inert(self, owner_notice: str, notify_in_thread: bool = False) -> None:
         """Stop serving, publish "locked", tell the owner (once per episode, cooled down).
 
         ``notify_in_thread``: from ``start`` (the main loop) the notice goes out
         on a short-lived thread, so a slow Telegram send never delays startup.
+        A notice held back by the cool-down stays pending and goes out on a
+        later refused check once the cool-down has passed.
         """
         with self._inert_lock:
-            already_notified = self._inert_notified
+            already_inert = self._inert_notified
             self._inert = True
             self._inert_notified = True
-        if already_notified:
-            return
-        log("webchat: chat dir not private or not checkable; web chat is inert until it is fixed")
-        try:
-            self.sink_for(OWNER_CONVERSATION_ID).publish_lock_state(LOCK_STATE_LOCKED)
-        except Exception as publish_error:
-            log("webchat: could not publish locked while going inert: %s" % type(publish_error).__name__)
+            if not already_inert:
+                self._inert_notice_pending = owner_notice
+        if not already_inert:
+            log("webchat: chat dir not private or not checkable; web chat is inert until it is fixed")
+            try:
+                self.sink_for(OWNER_CONVERSATION_ID).publish_lock_state(LOCK_STATE_LOCKED)
+            except Exception as publish_error:
+                log("webchat: could not publish locked while going inert: %s" % type(publish_error).__name__)
+        self._send_pending_inert_notice(notify_in_thread)
+
+    def _send_pending_inert_notice(self, notify_in_thread: bool) -> None:
         now = self._monotonic()
-        last_notice_at = self._last_inert_notice_at
-        if last_notice_at is not None and now - last_notice_at < INERT_NOTICE_COOLDOWN_SECONDS:
-            return
-        self._last_inert_notice_at = now
+        with self._inert_lock:
+            owner_notice = self._inert_notice_pending
+            last_notice_at = self._last_inert_notice_at
+            if owner_notice is None:
+                return
+            if last_notice_at is not None and now - last_notice_at < INERT_NOTICE_COOLDOWN_SECONDS:
+                return
+            self._inert_notice_pending = None
+            self._last_inert_notice_at = now
         notify = self._hooks.notify_owner if self._hooks is not None else None
         if notify is None:
             return

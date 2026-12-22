@@ -21,6 +21,7 @@ Python 3.9, stdlib only.
 
 from dataclasses import dataclass
 from enum import Enum
+import re
 from typing import Any, Dict, Optional, Tuple
 
 from landline.config import VOICE_ACCEPT_TYPES
@@ -188,3 +189,14 @@ def parse_update(update: Dict[str, Any]) -> ParseResult:
         update_id=update_id, item=item, chat_id=chat_id, user_id=user_id,
         message_keys=message_keys,
     )
+
+
+def parse_chat_id(value: Any) -> Optional[int]:
+    """A chat id as an int (Keychain value or parsed ``chat.id`` string), None if malformed."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+", value.strip()):
+        return int(value.strip())
+    return None

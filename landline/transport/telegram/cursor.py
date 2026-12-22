@@ -160,8 +160,9 @@ def settle_and_persist(
     Returns:
         (new cursor or None, False when the persist failed).
 
-    - A failed persist changes nothing: the cursor sets and ``state`` are
-      exactly as before (``state`` is rolled back), so a retry starts clean.
+    - A failed persist (False, or any exception, re-raised) changes nothing:
+      the cursor sets and ``state`` are exactly as before (``state`` is
+      rolled back), so a retry starts clean.
     - Persist on every advance: an unclean exit must never leave Telegram
       confirmed past the on-disk cursor (duplicate replies on restart).
     """
@@ -177,10 +178,17 @@ def settle_and_persist(
     if plan.target is not None and plan.target > state.get("last_update_id", 0):
         state["last_update_id"] = plan.target
         changed = True
-    if changed and persist_state(state) is False:
-        _restore(state, settled_ahead_key, old_settled)
-        _restore(state, "last_update_id", old_cursor)
-        return None, False
+    if changed:
+        try:
+            persisted = persist_state(state) is not False
+        except BaseException:
+            _restore(state, settled_ahead_key, old_settled)    # a raising persist changes nothing
+            _restore(state, "last_update_id", old_cursor)
+            raise
+        if not persisted:
+            _restore(state, settled_ahead_key, old_settled)
+            _restore(state, "last_update_id", old_cursor)
+            return None, False
     return cursor.apply(plan), True
 
 

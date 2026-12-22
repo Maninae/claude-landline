@@ -115,6 +115,7 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         self._last_inert_notice_at: Optional[float] = None
         self._open_turns_repaired = False
         self._owner_notice_thread: Optional[threading.Thread] = None
+        self._inert_notice_pending: Optional[str] = None
         self._outbox_replayed = False
         self._writer_stuck_notified = False
         self._last_writer_stuck_notice_at: Optional[float] = None
@@ -237,7 +238,7 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         self._listing_error_logged = False
         found, pause_names, stale_unlocks = drain_scan.scan_spool_files(
             self.inbound_dir, names, self._is_in_flight, self._reject_throttle)
-        if stale_unlocks:
+        if self._reject_throttle.first_stale_unlock_notice(stale_unlocks):
             self.sink_for(OWNER_CONVERSATION_ID).send_notice(STALE_UNLOCK_NOTICE, NoticeLevel.WARNING)
         for name in pause_names:
             self._signal_pause_once(name)   # drain can beat the poll thread to a new file
@@ -307,12 +308,12 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
 
     # Health
 
-    def _publish_lock_state(self) -> None:
-        """Publish the core's lock state if it changed (never raises)."""
+    def _publish_lock_state(self, force: bool = False) -> None:
+        """Publish the core's lock state if it changed, or always with ``force`` (never raises)."""
         if self._context.lock_state is None or self._inert:
             return
         self._last_lock_check_at = self._monotonic()
-        upkeep.publish_lock_state(self.sink_for(OWNER_CONVERSATION_ID), self._context.lock_state)
+        upkeep.publish_lock_state(self.sink_for(OWNER_CONVERSATION_ID), self._context.lock_state, force)
 
     def check_health(self) -> None:
         """Restart a dead poll thread (it owns lock publishing and privacy re-checks, inert
