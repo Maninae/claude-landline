@@ -117,11 +117,37 @@ def test_follower_survives_compaction_without_replay(tmp_path, monkeypatch):
 
 def test_archive_keeps_seq_monotonic(tmp_path, monkeypatch):
     monkeypatch.setattr(event_log, "COMPACT_THRESHOLD_BYTES", 1000)
-    monkeypatch.setattr(event_log, "ARCHIVE_THRESHOLD_BYTES", 1500)
-    monkeypatch.setattr(event_log, "ARCHIVE_KEEP_EVENTS", 5)
+    monkeypatch.setattr(event_log, "ARCHIVE_TRIGGER_BYTES", 500)
+    monkeypatch.setattr(event_log, "ARCHIVE_KEEP_BYTES", 250)
     chat_dir = tmp_path / "chat"
     for _ in range(30):
         event_log.append_event(chat_dir, "user_msg", "webchat", body="y" * 80)
     archived = list((chat_dir / event_log.ARCHIVE_DIRNAME).iterdir())
     assert archived and stat.S_IMODE(os.stat(chat_dir / event_log.ARCHIVE_DIRNAME).st_mode) == 0o700
     assert event_log.append_event(chat_dir, "notice", "webchat")["seq"] == 31
+
+
+def test_conversation_heavy_log_does_not_compact_on_every_append(tmp_path, monkeypatch):
+    monkeypatch.setattr(event_log, "COMPACT_THRESHOLD_BYTES", 4000)
+    monkeypatch.setattr(event_log, "ARCHIVE_TRIGGER_BYTES", 2000)
+    monkeypatch.setattr(event_log, "ARCHIVE_KEEP_BYTES", 1000)
+    chat_dir = tmp_path / "chat"
+    log_path = chat_dir / event_log.LOG_FILENAME
+    inode_changes = 0
+    last_inode = None
+    for _ in range(200):
+        event_log.append_event(chat_dir, "bubble_final", "webchat", body="z" * 90)
+        inode = os.stat(log_path).st_ino
+        if last_inode is not None and inode != last_inode:
+            inode_changes += 1
+        last_inode = inode
+    assert 0 < inode_changes <= 10
+    assert os.stat(log_path).st_size < 4000
+    assert event_log.current_seq(chat_dir) == 200
+
+
+def test_current_seq_ignores_a_seq_file_ahead_of_the_log(tmp_path):
+    chat_dir = tmp_path / "chat"
+    event_log.append_event(chat_dir, "notice", "webchat")
+    (chat_dir / event_log.SEQ_FILENAME).write_text("9")
+    assert event_log.current_seq(chat_dir) == 1

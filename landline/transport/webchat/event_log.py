@@ -75,12 +75,14 @@ EVENT_TYPES = CONVERSATION_EVENT_TYPES | EPHEMERAL_EVENT_TYPES
 MAX_EVENT_LINE_BYTES = 512 * 1024
 
 # Compaction: past COMPACT_THRESHOLD_BYTES, drop ephemeral events older than
-# the last COMPACT_KEEP_RECENT_EVENTS. Still past ARCHIVE_THRESHOLD_BYTES after
-# that, move the file to archive/ and keep only the last ARCHIVE_KEEP_EVENTS.
+# the last COMPACT_KEEP_RECENT_EVENTS. If the result is still over
+# ARCHIVE_TRIGGER_BYTES, move the whole file to archive/ and keep only the
+# newest events that fit in ARCHIVE_KEEP_BYTES. Either way the file ends far
+# below the threshold, so compaction runs rarely (never on every append).
 COMPACT_THRESHOLD_BYTES = 4 * 1024 * 1024
 COMPACT_KEEP_RECENT_EVENTS = 1000
-ARCHIVE_THRESHOLD_BYTES = 16 * 1024 * 1024
-ARCHIVE_KEEP_EVENTS = 2000
+ARCHIVE_TRIGGER_BYTES = COMPACT_THRESHOLD_BYTES // 2
+ARCHIVE_KEEP_BYTES = COMPACT_THRESHOLD_BYTES // 4
 
 
 class ChatEventLogError(Exception):
@@ -297,9 +299,13 @@ def read_tail(chat_dir: Path, count: int, types: Optional[Iterable[str]] = None)
 
 
 def current_seq(chat_dir: Path) -> int:
-    """The highest seq handed out so far (0 for an empty log)."""
-    chat_dir = Path(chat_dir)
-    return max(_read_seq_file(chat_dir), _last_seq_in_log(chat_dir / LOG_FILENAME))
+    """The highest seq readable in the log right now (0 for an empty log).
+
+    Deliberately ignores ``events.seq``: the seq file is written before its
+    line, so it can name an event a reader cannot see yet. Resuming from this
+    value never skips an event. Reads the whole file; call it sparingly.
+    """
+    return _last_seq_in_log(Path(chat_dir) / LOG_FILENAME)
 
 
 class EventLogFollower:
@@ -344,6 +350,16 @@ class EventLogFollower:
         return events
 
 
+def _newest_lines_within(lines: List[bytes], byte_budget: int) -> List[bytes]:
+    """The newest suffix of ``lines`` whose total size fits ``byte_budget``."""
+    total = 0
+    start = len(lines)
+    while start > 0 and total + len(lines[start - 1]) <= byte_budget:
+        total += len(lines[start - 1])
+        start -= 1
+    return lines[start:]
+
+
 def _compact_locked(chat_dir: Path) -> None:
     """Shrink the log once it passes the thresholds. Caller holds the lock."""
     log_path = chat_dir / LOG_FILENAME
@@ -363,7 +379,7 @@ def _compact_locked(chat_dir: Path) -> None:
         (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         for event in kept
     ]
-    if sum(len(line) for line in kept_lines) >= ARCHIVE_THRESHOLD_BYTES:
+    if sum(len(line) for line in kept_lines) > ARCHIVE_TRIGGER_BYTES:
         archive_dir = chat_dir / ARCHIVE_DIRNAME
         if not archive_dir.exists():
             archive_dir.mkdir()
@@ -371,7 +387,7 @@ def _compact_locked(chat_dir: Path) -> None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         archived = archive_dir / f"events-{stamp}-seq{events[-1]['seq']}.jsonl"
         os.replace(log_path, archived)
-        kept_lines = kept_lines[-ARCHIVE_KEEP_EVENTS:]
+        kept_lines = _newest_lines_within(kept_lines, ARCHIVE_KEEP_BYTES)
     temp_path = chat_dir / (LOG_FILENAME + ".compact.tmp")
     fd = open_private_file(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     try:
