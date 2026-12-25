@@ -189,14 +189,20 @@ re-anchors the pause for the Claude turn (voice content is never silently
 dropped); a pause DURING the decode or whisper kills the subprocess.
 Whisper only ever sees the private WAV clip `media/voice_decode.py` makes
 (at most cap + slack seconds of REAL audio; the declared duration is only a
-hint; longer real audio gets the too-long notice). Decode and whisper share
-the one `VOICE_TRANSCRIBE_TIMEOUT_SECONDS` budget. Transcripts and document
+hint; longer real audio gets the too-long notice). ffmpeg reads only plain
+files through the voice demuxers (`-protocol_whitelist file -format_whitelist
+mov,ogg,mp3,wav,aac`), and the prompt shows the decoded length. Decode and
+whisper share the one `VOICE_TRANSCRIBE_TIMEOUT_SECONDS` budget. Transcripts and document
 filenames are UNTRUSTED: they go to Claude inside XML delimiters (frame tags
 neutralized in any case, `runtime/prompt_guard.py`) and MUST NEVER appear
-in daemon log lines (PII rule — log `chat_id` / sizes only). Owner text
-(typed text, captions, transcripts) also passes `neutralize_owner_text`, so
-it cannot forge a `[via ...]` / `[message N]` / handler header line or a
-frame. The voice handler calls `sink.send_transcript(ack_ref, text)` right
+in daemon log lines (PII rule — log `chat_id` / sizes only).
+
+Prompt guard (`runtime/prompt_guard.py`), two strengths:
+- Typed text (`neutralize_plain_text`): only a line that reads as a header Landline writes (`[via telegram]` / `[via web]`, optionally after `[message N]`; `[queued message N]`; `[Reports delivered to`; `[Image(s) saved at`), on any line but the text's first; honest text, markdown, code and frame tags are never changed.
+- Captions and transcripts (`neutralize_caption_text`): those headers on every line, plus handler headers and every frame tag, `<injected-report>` and `<system>` included; file names go through `media/common.neutralize_for_frame` (line breaks to spaces, the same frame tags).
+- A neutralized header gets one backslash before its bracket (`\[via telegram]`); a frame tag's `<` becomes `&lt;`. Matching ignores leading Unicode blanks, zero-width characters inside the bracket, case, fullwidth forms and common Cyrillic/Greek look-alikes; it is linear in the text length.
+
+The voice handler calls `sink.send_transcript(ack_ref, text)` right
 before dispatch, and with `None` on every other exit (lock gate, too long,
 failed fetch, decode or whisper failure, timeout, pause). Telegram no-ops
 it; the web chat shows it under the owner's voice bubble.

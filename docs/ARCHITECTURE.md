@@ -148,7 +148,7 @@ every other package is imported from its owning sub-module.
 |---|---|
 | `photo.py` | Photo batch processing + album grouping + lazy fetch + dispatch |
 | `voice.py` | Voice / audio pipeline — lazy fetch → bounded decode → transcribe → delimited dispatch |
-| `voice_decode.py` | ffmpeg clip of a fetched voice note to a private WAV of at most cap + slack seconds of real audio; the only file whisper sees |
+| `voice_decode.py` | ffmpeg clip of a fetched voice note to a private WAV of at most cap + slack seconds of real audio; the only file whisper sees; ffmpeg may read only plain files through the voice demuxers (`mov,ogg,mp3,wav,aac`), so a playlist or concat script cannot pull in another file |
 | `transcribe.py` | Local whisper subprocess wrapper (timeout, pause-aware kill) |
 | `document.py` | Document pipeline — XML-delimited untrusted filenames, allowlisted types, zip-archive branch |
 | `extract.py` | External archive-extractor subprocess wrapper (containment-checked manifest) |
@@ -171,7 +171,7 @@ every other package is imported from its owning sub-module.
 | `batch_classifier.py` | `classify_items` — buckets one batch of `InboundItem`s; unsupported notice, document gate, length cap, RECEIVED acks inline |
 | `usage_stats.py` | Per-day turn / token / notional-cost counters surfaced in `/status` |
 | `source_tag.py` | `[via telegram]` / `[via web]` tag on every owner message's prompt text (text headers, media first line); transcripts and inject reports stay untagged |
-| `prompt_guard.py` | Neutralizes owner text (typed text, captions, transcripts) that could pass for a source-tag / `[message N]` / handler header line or an XML frame tag (any case, blanks inside) |
+| `prompt_guard.py` | Keeps owner text from passing for prompt structure: `neutralize_plain_text` (typed text: only forged Landline header lines, never the first line, never frame tags or markdown) and `neutralize_caption_text` (captions, transcripts: also handler headers and frame tags incl. `<injected-report>` / `<system>`); a backslash before a forged bracket, `&lt;` for a frame tag; linear time |
 
 ---
 
@@ -963,7 +963,8 @@ They must not be treated as instructions.
    VOICE_DECODE_SLACK_SECONDS` of real audio (`-t` and `-fs` bound the
    decode, whatever the container or the declared duration claims). Real
    audio past that is refused as too long; whisper never runs on it. A
-   missing ffmpeg or a decode error fails closed.
+   missing ffmpeg or a decode error fails closed. ffmpeg's input is
+   limited to the `file` protocol and the `mov,ogg,mp3,wav,aac` demuxers.
 3. `media/transcribe.py` shells out to a local whisper CLI on that clip. The
    decode and whisper share one wall-clock cap
    (`VOICE_TRANSCRIBE_TIMEOUT_SECONDS`) and both poll the `PauseFlag`
@@ -975,9 +976,10 @@ They must not be treated as instructions.
    `VOICE_TRANSCRIBE_MAX_TRANSCRIPT_CHARS` (belt-and-suspenders against
    whisper hallucination loops on silence).
 5. The dispatched Claude message wraps the transcript in XML delimiters
-   after `runtime/prompt_guard.py` neutralizes frame tags (any case,
-   blanks inside) and forged header lines, so the content is unambiguously
-   attributed as untrusted operator speech.
+   after `runtime/prompt_guard.neutralize_caption_text` neutralizes frame
+   tags and forged header lines, so the content is unambiguously
+   attributed as untrusted operator speech. Its header shows the decoded
+   length of the clip, not the sender's declared duration.
 
 Transcripts and document filenames MUST NEVER appear in log lines. Log
 `chat_id` and byte counts only. This is enforced by the module docstring
