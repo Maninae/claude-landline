@@ -178,6 +178,11 @@ def pytest_configure(config):
         "(default autouse fixture disables REACTION_ACKS_ENABLED for the "
         "whole suite to prevent real setMessageReaction POSTs to Telegram)."
     )
+    config.addinivalue_line(
+        "markers",
+        "real_voice_decode: run the real ffmpeg clip step in media/voice.py "
+        "(default autouse fixture passes the fetched file straight to the stubbed whisper)."
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -490,3 +495,24 @@ def no_real_imessage(monkeypatch):
     monkeypatch.setattr(notifications, "subprocess", guard)
     yield blocked
     notifications._wait_for_pending_alerts(timeout=2.0)
+
+
+@pytest.fixture(autouse=True)
+def passthrough_voice_decode(request, monkeypatch):
+    """Voice tests stub whisper with fake audio bytes, so the ffmpeg clip step is a passthrough by default.
+
+    ``@pytest.mark.real_voice_decode`` keeps the real step (``test_r1_voice_bounds.py``).
+    """
+    if request.node.get_closest_marker("real_voice_decode"):
+        yield
+        return
+    from contextlib import contextmanager
+    from landline.media import voice, voice_decode
+
+    @contextmanager
+    def passthrough(audio_path, max_seconds, timeout_seconds, pause_flag=None):
+        yield voice_decode.BoundedVoiceClip(ok=True, wav_path=Path(audio_path), decoded_seconds=None,
+                                            elapsed_seconds=0.0, error=None)
+
+    monkeypatch.setattr(voice, "bounded_voice_clip", passthrough)
+    yield

@@ -152,7 +152,7 @@ REJECT_CASES = [
     ("negative_size", bad(size=-1), "bad_attachment_size"),
     ("bool_size", bad(size=True), "bad_attachment_size"),
     ("float_size", bad(size=1.5), "bad_attachment_size"),
-    ("voice_too_long", [dict(VOICE, duration_s=185.5)], "bad_voice_duration"),
+    ("voice_too_long", [dict(VOICE, duration_s=181.0)], "bad_voice_duration"),
     ("voice_no_duration", [dict(VOICE, duration_s=None)], "bad_voice_duration"),
     ("voice_zero", [dict(VOICE, duration_s=0)], "bad_voice_duration"),
     ("string_duration", [dict(VIDEO_MOV, duration_s="9")], "bad_duration"),
@@ -179,8 +179,8 @@ class TestValidationRejects:
         assert transport.drain() == []
         assert rejection_reasons(chat_dir) == ["bad_text"]
 
-    def test_exactly_185_seconds_and_ten_photos_are_accepted(self, chat_dir, transport):
-        write_media_spool_file(chat_dir, "okmedia001", [dict(VOICE, duration_s=185.0)], epoch_ms=1797800000001)
+    def test_just_under_181_seconds_and_ten_photos_are_accepted(self, chat_dir, transport):
+        write_media_spool_file(chat_dir, "okmedia001", [dict(VOICE, duration_s=180.9)], epoch_ms=1797800000001)
         write_media_spool_file(chat_dir, "okmedia002", [photo_attachment(i) for i in range(10)],
                                epoch_ms=1797800000002)
         assert len(transport.drain()) == 11

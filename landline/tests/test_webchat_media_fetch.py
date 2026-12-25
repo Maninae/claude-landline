@@ -302,10 +302,11 @@ class TestVoiceCallSites:
         assert transcript_calls(daemon) == [("voicemsg01", None)]
         daemon._inject_and_dispatch.assert_not_called()
 
-    def test_pause_sends_nothing(self):
+    def test_pause_sends_the_failure_marker(self):
+        # Audit r1 n2: a paused note still ends the client's "Transcribing...".
         daemon = make_media_host()
         run_voice(daemon, TranscribeResult(ok=False, text="", duration_seconds=0.0, error="paused"))
-        assert transcript_calls(daemon) == []
+        assert transcript_calls(daemon) == [("voicemsg01", None)]
 
     def test_failed_fetch_sends_none(self):
         daemon = make_media_host()

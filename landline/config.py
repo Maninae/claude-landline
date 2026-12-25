@@ -215,6 +215,7 @@ _ALLOWED_KEYS = {
     "whisper_model": _v_str,
     "whisper_model_dir": _v_path_str,
     "whisper_language": _v_str,
+    "ffmpeg_bin": _v_path_str,
     "reaction_acks_enabled": _v_bool,
     "rejection_mode": _v_rejection_mode,
     "archive_extractor": _v_path_or_none,
@@ -381,6 +382,9 @@ WHISPER_MODEL = _cfg("whisper_model", "base")
 # Validator applies expanduser when set from landline.json.
 WHISPER_MODEL_DIR = _cfg("whisper_model_dir", os.path.expanduser("~/.cache/whisper"))
 WHISPER_LANGUAGE = _cfg("whisper_language", "en")
+# ffmpeg clips each voice note before whisper (media/voice_decode.py). A bare
+# name is looked up on PATH, then next to an absolute ``whisper_bin``.
+FFMPEG_BIN = _cfg("ffmpeg_bin", "ffmpeg")
 
 # Kill switch for reaction ACKs (👀 → 👌). See reactions.py.
 REACTION_ACKS_ENABLED = _cfg("reaction_acks_enabled", True)
@@ -757,6 +761,12 @@ VOICE_MAX_DURATION_SECONDS = 180
 # 90s hard wall-clock cap defends against wedged subprocesses (torch import
 # hang, corrupt model file, ffmpeg lockup) — a maxed-out 180s@4x runs ~45s.
 VOICE_TRANSCRIBE_TIMEOUT_SECONDS = 90
+# Whisper only ever sees a clip decoded by ffmpeg, at most cap + slack seconds
+# long whatever the container claims; real audio past that is refused as too long.
+# The slack covers honest notes whose declared whole seconds round down.
+VOICE_DECODE_SLACK_SECONDS = 5
+# Wall-clock cap on that decode; it counts against VOICE_TRANSCRIBE_TIMEOUT_SECONDS.
+VOICE_DECODE_TIMEOUT_SECONDS = 20
 # Belt-and-suspenders truncate — guards against whisper hallucination loops
 # that emit tens of thousands of repeated chars on silence/noise.
 VOICE_TRANSCRIBE_MAX_TRANSCRIPT_CHARS = 8000

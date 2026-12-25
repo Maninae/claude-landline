@@ -12,7 +12,8 @@ Rejected (``SpoolRejected`` with a fixed label, never content):
 - a ``(mime, ext)`` pair that is not the fixed pair for its kind;
 - a size that is not a non-negative int or is over the kind's cap;
 - a ``duration_s`` that is not null or a finite number >= 0; a voice note
-  without one, at 0, or over ``MAX_VOICE_DURATION_SECONDS``.
+  without one, at 0, or with ``int(duration_s)`` over the core's
+  ``VOICE_MAX_DURATION_SECONDS`` (the same rule the core voice handler applies).
 
 Python 3.9, stdlib only.
 """
@@ -21,6 +22,7 @@ import math
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
+from landline.config import VOICE_MAX_DURATION_SECONDS
 from landline.transport.webchat import media_layout
 from landline.transport.webchat.spool_errors import SpoolRejected
 
@@ -73,7 +75,7 @@ def validate_attachment(raw: object) -> SpoolAttachment:
         raise SpoolRejected("attachment_oversize")
     duration_s = validate_duration(raw.get("duration_s"))
     if kind == media_layout.KIND_VOICE and (
-        duration_s is None or duration_s <= 0 or duration_s > media_layout.MAX_VOICE_DURATION_SECONDS
+        duration_s is None or duration_s <= 0 or int(duration_s) > VOICE_MAX_DURATION_SECONDS
     ):
         raise SpoolRejected("bad_voice_duration")
     return SpoolAttachment(
