@@ -16,6 +16,10 @@
   ceiling; a failed fetch maps to the "use Drive / iMessage / email" notice.
   ``TELEGRAM_VIDEO_SIZE_LIMIT`` (above 20MB on purpose) rejects obviously huge
   videos before spending a round trip.
+- A transport whose files are not bound by the bot-download limit declares
+  ``max_video_fetch_bytes`` (web chat: 100 MB); the fetch then uses that cap
+  and a failed fetch gets a generic notice instead of the 20MB one. Without
+  the attribute (Telegram) both stay exactly as before.
 - Prompt-injection safety: bare videos usually carry no name, so
   ``video_<ts>.mp4`` is synthesized; an advertised name is UNTRUSTED and goes
   through ``safe_basename``. Name and path are neutralized inside
@@ -56,6 +60,8 @@ _INJECT_QUEUE_DIR = INJECT_QUEUE_DIR
 
 # Synthesized extension when the sender omits a file name (camera-roll uploads).
 _DEFAULT_VIDEO_EXT = ".mp4"
+
+GENERIC_VIDEO_FETCH_FAILED_NOTICE = "(Couldn't open that video. Please try sending it again.)"
 
 _VIDEO_FRAME_TAGS = (
     "</video_path>", "<video_path>",
@@ -195,6 +201,7 @@ def _download_and_inject(
     file_size: int,
     caption: Optional[str],
     uid_token: str,
+    fetch_size_cap: Optional[int] = None,
 ) -> None:
     """Background-thread body: fetch the video, then inject + notify.
 
@@ -213,8 +220,12 @@ def _download_and_inject(
         media,
         filename,
         target_dir=TELEGRAM_VIDEO_DIR,
-        size_cap=TELEGRAM_FILE_SIZE_LIMIT,
+        size_cap=fetch_size_cap if fetch_size_cap is not None else TELEGRAM_FILE_SIZE_LIMIT,
     )
+    if not local_path and fetch_size_cap is not None:
+        log("Video background fetch failed (chat=%s, size=%d bytes)" % (chat_id, file_size))
+        _send_or_log(sink, GENERIC_VIDEO_FETCH_FAILED_NOTICE, "failure", chat_id)
+        return
     if not local_path:
         log(
             "Video background download failed (chat=%s, size=%d bytes) — "
@@ -370,8 +381,23 @@ def dispatch_video(daemon: "LandlineDaemon", item: InboundItem) -> None:
             "file_size": file_size,
             "caption": item.text,
             "uid_token": uid_token,
+            "fetch_size_cap": transport_video_fetch_cap(daemon, item),
         },
         name="video-download-%s" % item.item_id,
         daemon=True,
     )
     thread.start()
+
+
+def transport_video_fetch_cap(daemon: "LandlineDaemon", item: InboundItem) -> Optional[int]:
+    """The item transport's own video fetch cap (``max_video_fetch_bytes``), None when it has none."""
+    transport_for = getattr(daemon, "_transport_for", None)
+    if transport_for is None:
+        return None
+    try:
+        cap = getattr(transport_for(item), "max_video_fetch_bytes", None)
+    except Exception:
+        return None
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        return None
+    return cap

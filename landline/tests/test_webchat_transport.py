@@ -135,7 +135,8 @@ class TestCommitRelease:
         write_spool_file(chat_dir, "client0001")
         assert transport.has_pending()
 
-    def test_fetch_media_returns_none(self, started):
+    def test_fetch_media_returns_none_for_a_non_media_ref(self, started):
+        # Real fetches: test_webchat_media_fetch.py.
         transport, _ = started
         assert transport.fetch_media(None, "x") is None
 

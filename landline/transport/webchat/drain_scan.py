@@ -10,6 +10,8 @@ for a single file.
 - A file whose rejection itself fails (an unwritable ``inbound/``) is not
   re-read or re-rejected on every loop: ``RejectRetryThrottle`` skips it for
   ``REJECT_RETRY_SECONDS`` and logs it once per name.
+- A ``media`` file maps to one item per attachment; items already committed
+  in this process (a partly committed album after a release) are left out.
 - Logs carry counts and kinds only, never text or filenames' content.
 
 Python 3.9, stdlib only.
@@ -17,12 +19,16 @@ Python 3.9, stdlib only.
 
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Sequence, Set, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from landline.runtime.logging import log
 from landline.transport.base import InboundItem
 from landline.transport.webchat import spool, spool_disposal
-from landline.transport.webchat.inbound_items import item_from_message
+from landline.transport.webchat.inbound_items import (
+    DocumentNameLookup,
+    item_from_message,
+    items_from_message,
+)
 
 REJECT_RETRY_SECONDS = 60.0
 
@@ -67,12 +73,16 @@ def scan_spool_files(
     names: Sequence[str],
     is_in_flight: Callable[[str], bool],
     throttle: RejectRetryThrottle,
+    document_name_lookup: Optional[DocumentNameLookup] = None,
+    is_item_committed: Optional[Callable[[str], bool]] = None,
 ) -> Tuple[List[Tuple[str, InboundItem]], List[str], List[str]]:
     """Read every name not in flight, oldest first.
 
     Returns:
-        ``(name, item)`` pairs for the valid files, the names of pause files
-        among them, and the names of ``unlock`` files rejected as stale.
+        ``(name, item)`` pairs for the valid files (several per ``media``
+        file, in attachment order; a name whose items are all committed
+        already yields none), the names of pause files among them, and the
+        names of ``unlock`` files rejected as stale.
     """
     throttle.forget_missing(names)
     found: List[Tuple[str, InboundItem]] = []
@@ -84,7 +94,10 @@ def scan_spool_files(
             continue
         try:
             message = spool.read_spool_file(inbound_dir, name)
-            item = item_from_message(message)
+            if message.kind == spool.KIND_MEDIA:
+                items = items_from_message(message, document_name_lookup)
+            else:
+                items = [item_from_message(message)]
         except FileNotFoundError:
             continue
         except Exception as rejection:
@@ -100,7 +113,10 @@ def scan_spool_files(
             continue
         if spool.is_pause_message(message):
             pause_names.append(name)
-        found.append((name, item))
+        for item in items:
+            if is_item_committed is not None and is_item_committed(item.item_id):
+                continue
+            found.append((name, item))
     if rejected_count:
         log("webchat: rejected %d malformed spool file(s)" % rejected_count)
         try:

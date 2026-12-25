@@ -6,8 +6,9 @@ Layout under the private chat dir (see ``event_log.ensure_chat_dir``)::
     inbound/.tmp/                                       web app's atomic-write staging
     inbound/rejected/                                   one reason+timestamp record per rejected file
 
-File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock", "client_msg_id": str,
-"text": str (text/unlock), "received_at": float, "user_msg_seq": int|null}``.
+File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock"|"media", "client_msg_id": str,
+"text": str (text/unlock/media caption, may be ""), "received_at": float,
+"user_msg_seq": int|null}``; ``media`` adds ``attachments`` (``spool_media``).
 
 - Everything here is stateless: the transport owns in-flight bookkeeping.
 - A file that is not a private regular file (symlink, fifo, other owner,
@@ -32,7 +33,10 @@ import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+from landline.transport.webchat.spool_errors import SpoolRejected  # noqa: F401 (re-exported)
+from landline.transport.webchat.spool_media import SpoolAttachment, validate_attachments
 
 SPOOL_FORMAT_VERSION = 1
 
@@ -55,7 +59,8 @@ STALE_UNLOCK_REASON = "stale_unlock"
 KIND_TEXT = "text"
 KIND_PAUSE = "pause"
 KIND_UNLOCK = "unlock"
-SPOOL_KINDS = frozenset({KIND_TEXT, KIND_PAUSE, KIND_UNLOCK})
+KIND_MEDIA = "media"
+SPOOL_KINDS = frozenset({KIND_TEXT, KIND_PAUSE, KIND_UNLOCK, KIND_MEDIA})
 
 CLIENT_MSG_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
 # [0-9], never \d: \d also matches non-ASCII digits.
@@ -63,10 +68,6 @@ SPOOL_FILENAME_PATTERN = re.compile(r"([0-9]{13})-([A-Za-z0-9_-]{8,64})\.json")
 SPOOL_FILE_SUFFIX = ".json"
 
 PAUSE_COMMAND = "/pause"
-
-
-class SpoolRejected(Exception):
-    """A spool file that must leave the spool; ``args[0]`` is a fixed label (never content)."""
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,7 @@ class SpoolMessage:
         text: message text or passphrase (never log); None for ``pause``.
         received_at: web app receive time, epoch seconds.
         user_msg_seq: seq of the ``user_msg`` event the web app appended, or None.
+        attachments: the validated uploads of a ``media`` file; empty otherwise.
     """
 
     filename: str
@@ -88,6 +90,7 @@ class SpoolMessage:
     text: Optional[str]
     received_at: float
     user_msg_seq: Optional[int]
+    attachments: Tuple[SpoolAttachment, ...] = ()
 
     @property
     def stem(self) -> str:
@@ -262,6 +265,9 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
     user_msg_seq = payload.get("user_msg_seq")
     if user_msg_seq is not None and (isinstance(user_msg_seq, bool) or not isinstance(user_msg_seq, int)):
         raise SpoolRejected("bad_user_msg_seq")
+    attachments: Tuple[SpoolAttachment, ...] = ()
+    if kind == KIND_MEDIA:
+        attachments = validate_attachments(payload.get("attachments"))
     return SpoolMessage(
         filename=filename,
         kind=kind,
@@ -269,4 +275,5 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
         text=text,
         received_at=received_at,
         user_msg_seq=user_msg_seq,
+        attachments=attachments,
     )

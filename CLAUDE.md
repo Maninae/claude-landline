@@ -189,7 +189,11 @@ pause for the Claude turn (voice content is never silently dropped); a
 pause DURING whisper kills the subprocess. Transcripts and document
 filenames are UNTRUSTED: they go to Claude inside XML delimiters
 (close-tag escaped) and MUST NEVER appear in daemon log lines (PII
-rule — log `chat_id` / sizes only).
+rule — log `chat_id` / sizes only). The voice handler calls
+`sink.send_transcript(ack_ref, text)` right before dispatch, and with
+`None` on every other non-pause exit (lock gate, too long, failed fetch,
+whisper failure or timeout); never on a pause. Telegram no-ops it; the web
+chat shows it under the owner's voice bubble.
 
 ### Poller self-heal + auth-expiry alert
 
@@ -418,7 +422,11 @@ Rules:
 - The core never reads `InboundItem.native` and never builds backend
   markup: it hands sinks markdown, `StatusLine`s, and plain notice text.
 - Media is fetched lazily (`daemon._fetch_media`) and only AFTER
-  `_check_lock_gate` passed.
+  `_check_lock_gate` passed. Web chat media comes through the same
+  handlers: photos (albums share `media_group_id`), voice, video and
+  documents; `fetch_media` copies from the web app's store. A transport
+  may declare `max_video_fetch_bytes` to lift the video handler's 20 MB
+  fetch cap (and get its generic failure notice); Telegram does not.
 - Daemon-initiated output (overflow, internal error, restart
   continuation, stranded `/pause`) goes to `daemon._owner_sink()`, the
   primary transport's owner conversation. Unsolicited Claude output goes

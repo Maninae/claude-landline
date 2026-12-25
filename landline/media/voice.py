@@ -13,6 +13,11 @@ as if typed.
   a pause DURING whisper kills it and sends "(Paused.)".
 - The transcript is UNTRUSTED: wrapped in ``<voice_note>`` with any
   pre-existing ``</voice_note>`` escaped. It never reaches the daemon log.
+- ``Sink.send_transcript`` (web chat shows it under the owner's bubble;
+  Telegram no-ops): the text right BEFORE dispatch; None on every other exit
+  that ends the item without a transcript (lock gate, too long, failed
+  download, whisper failure or timeout), so the client never waits forever.
+  Never on a pause.
 """
 
 from pathlib import Path
@@ -56,9 +61,21 @@ def process_voice_batch(daemon: "LandlineDaemon", items: List[InboundItem]) -> N
         return
     if daemon._check_lock_gate(items):
         clear_acks(daemon, items)
+        for item in items:
+            _send_transcript(daemon, item, None)
         return
     for item in items:
         dispatch_voice(daemon, item)
+
+
+def _send_transcript(daemon: "LandlineDaemon", item: InboundItem, text: Optional[str]) -> None:
+    """``Sink.send_transcript`` for ``item``; a sink without it, or any error, is ignored."""
+    try:
+        send_transcript = getattr(daemon._sink_for_item(item), "send_transcript", None)
+        if send_transcript is not None:
+            send_transcript(item.ack_ref, text)
+    except Exception as transcript_error:
+        log("Voice transcript marker failed (ignored): %s" % type(transcript_error).__name__)
 
 
 def _format_duration(seconds: int) -> str:
@@ -83,8 +100,12 @@ def _voice_filename(media: MediaRef) -> str:
     return "voice_%s%s" % (file_timestamp(), ext)
 
 
-def _bail(daemon: "LandlineDaemon", item: InboundItem, notice: Optional[str]) -> None:
-    """Send ``notice`` (if any), clear 👀, commit: the shared failure exit."""
+def _bail(
+    daemon: "LandlineDaemon", item: InboundItem, notice: Optional[str], transcript_failed: bool = True,
+) -> None:
+    """Send ``notice`` (if any), mark the transcript failed (unless paused), clear 👀, commit."""
+    if transcript_failed:
+        _send_transcript(daemon, item, None)
     if notice is not None:
         daemon._sink_for_item(item).send_text(notice)
     clear_acks(daemon, [item])
@@ -96,6 +117,7 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
     # Per-item re-check: the batch-level gate may have raced a lock transition.
     if daemon._check_lock_gate([item]):
         clear_acks(daemon, [item])
+        _send_transcript(daemon, item, None)
         return
 
     chat_id = item.conversation_id
@@ -166,7 +188,7 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
                     pause_flag.clear()
                 except Exception:
                     pass
-            _bail(daemon, item, None)
+            _bail(daemon, item, None, transcript_failed=False)
             return
         if result.error == "timeout":
             notice = (
@@ -194,5 +216,6 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
         USER_NAME, "[voice] (%ds, %d chars)" % (duration_s, len(result.text)),
     )
 
+    _send_transcript(daemon, item, result.text)
     # Acks only this voice item: an earlier failure in the batch keeps its own.
     daemon._inject_and_dispatch(prompt_text, [item])
