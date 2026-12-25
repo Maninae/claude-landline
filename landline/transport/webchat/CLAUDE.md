@@ -16,7 +16,7 @@ The browser chat as a Landline transport. Inbound: the web app drops one JSON fi
 | `media_layout.py` | Leaf: the web app's media store layout, id regex, per-kind pairs and caps |
 | `media_files.py` | Read-only access to `<chat_dir>/media/`: document name from a sidecar, the safe copy behind `fetch_media` |
 | `media_commits.py` | Which items of a multi-item spool file are committed, keyed on the file version (inode, mtime_ns, size) and full item count; unlink only after the last |
-| `media_commit_store.py` | Partial commits saved to `inbound/.commits/<spool name>` (0600, atomic) so a restart redelivers only the uncommitted items |
+| `media_commit_store.py` | Partial commits saved to `inbound/.commits/<spool name>` (0600, atomic) so a restart redelivers only the uncommitted items; `.commits` is a checked private dir (a symlink makes the transport inert) and every record operation goes through one no-follow dir fd; a malformed record counts as absent; a complete record makes drain unlink the spool file |
 | `bodies.py` | Encodable text, oversize body splitting, status line meta |
 | `upkeep.py` | Lock publish, restart repair of open turns, private dir creation, privacy check (ok / refused / error) |
 | `pending_writes.py` | The outbox policy: `QueuedEvent` (a saveable writer job), save at stop, replay at start |

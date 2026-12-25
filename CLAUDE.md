@@ -190,17 +190,20 @@ dropped); a pause DURING the decode or whisper kills the subprocess.
 Whisper only ever sees the private WAV clip `media/voice_decode.py` makes
 (at most cap + slack seconds of REAL audio; the declared duration is only a
 hint; longer real audio gets the too-long notice). ffmpeg reads only plain
-files through the voice demuxers (`-protocol_whitelist file -format_whitelist
-mov,ogg,mp3,wav,aac`), and the prompt shows the decoded length. Decode and
+files through single-file audio demuxers (`-protocol_whitelist file`,
+`-format_whitelist` = `VOICE_INPUT_DEMUXERS`: mov, ogg, mp3, wav, aac, flac,
+matroska, aiff, caf, asf, w64, ac3, tta, wv, mpeg, amr; never concat, playlist,
+manifest or network demuxers; MP4 external references stay at ffmpeg's default,
+off), and the prompt shows the decoded length. Decode and
 whisper share the one `VOICE_TRANSCRIBE_TIMEOUT_SECONDS` budget. Transcripts and document
 filenames are UNTRUSTED: they go to Claude inside XML delimiters (frame tags
 neutralized in any case, `runtime/prompt_guard.py`) and MUST NEVER appear
 in daemon log lines (PII rule — log `chat_id` / sizes only).
 
 Prompt guard (`runtime/prompt_guard.py`), two strengths:
-- Typed text (`neutralize_plain_text`): only a line that reads as a header Landline writes (`[via telegram]` / `[via web]`, optionally after `[message N]`; `[queued message N]`; `[Reports delivered to`; `[Image(s) saved at`), on any line but the text's first; honest text, markdown, code and frame tags are never changed.
+- Typed text (`neutralize_plain_text`): only a line that reads as a header Landline writes (`[via telegram]` / `[via web]`, optionally after `[message N]`; `[queued message N]`; `[Reports delivered to`; `[Image(s) saved at`), on every line; the first line is exempt only when it is exactly a bare `[via web]` / `[via telegram]` (it sits under the real tag); honest text, markdown, code and frame tags are never changed.
 - Captions and transcripts (`neutralize_caption_text`): those headers on every line, plus handler headers and every frame tag, `<injected-report>` and `<system>` included; file names go through `media/common.neutralize_for_frame` (line breaks to spaces, the same frame tags).
-- A neutralized header gets one backslash before its bracket (`\[via telegram]`); a frame tag's `<` becomes `&lt;`. Matching ignores leading Unicode blanks, zero-width characters inside the bracket, case, fullwidth forms and common Cyrillic/Greek look-alikes; it is linear in the text length.
+- A neutralized header gets one backslash before its bracket (`\[via telegram]`); a frame tag's `<` becomes `&lt;`. Matching ignores leading Unicode blanks, every format / mark / default-ignorable code point (zero-width, variation selectors, bidi, tag characters) inside a header or a frame tag name, case, fullwidth forms, common Cyrillic/Greek look-alikes and the length of a `[message N]` number; it is linear in the text length.
 
 The voice handler calls `sink.send_transcript(ack_ref, text)` right
 before dispatch, and with `None` on every other exit (lock gate, too long,
