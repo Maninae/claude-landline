@@ -110,5 +110,8 @@ class TelegramSink:
         except Exception as ack_error:
             log("TelegramSink.ack failed (ignored): %s" % ack_error)
 
+    def send_transcript(self, ack_ref: Optional[str], text: Optional[str]) -> None:
+        """No-op: Telegram shows nothing under a voice note."""
+
     def turn_boundary(self, turn_id: str, started: bool) -> None:
         """No-op: Telegram has no turn grouping."""

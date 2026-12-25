@@ -13,7 +13,8 @@ streams the log to the browser. Mapping (the web client depends on it):
 | ``publish_lock_state``       | ``notice``    | only on change: ``meta.lock``; body always null (the core's own reply texts carry the words) |
 | ``close_open_turns``         | ``turn_end``  | per turn the log shows open (not the live one); ``meta.reason`` |
 | ``send_typing``              | ``typing``    | ``turn_id``; at most one per ``TYPING_MIN_INTERVAL_SECONDS`` |
-| ``ack``                      | ``ack``       | ``meta.client_msg_ids``, ``meta.state``             |
+| ``ack``                      | ``ack``       | ``meta.client_msg_ids`` (deduped, order kept), ``meta.state``; a RECEIVED already open is not repeated |
+| ``send_transcript``          | ``notice``    | body null; ``meta.transcript`` = ``{client_msg_id, text}`` (<= 8000 chars) or ``{client_msg_id, text: null, failed: true}`` |
 | ``turn_boundary(id, False)`` | ``turn_end``  | ``turn_id`` (the sender queues it after the turn's last bubble) |
 
 - ``meta.lock`` is written ONLY by ``publish_lock_state`` (the core's lock
@@ -61,6 +62,7 @@ LOCK_STATE_UNLOCKED = "unlocked"
 LOCK_STATES = frozenset({LOCK_STATE_LOCKED, LOCK_STATE_UNLOCKED})
 # How far back the lock seed and the open-turn scan look in the log.
 LOG_TAIL_SCAN_EVENTS = 2000
+MAX_TRANSCRIPT_CHARS = 8000
 UNSTORABLE_EVENT_NOTICE = "(Part of this reply could not be stored in the chat and is missing.)"
 
 
@@ -291,18 +293,36 @@ class WebChatSink:
         except Exception as typing_error:
             log("WebChatSink.send_typing failed (ignored): %s" % type(typing_error).__name__)
 
+    def send_transcript(self, ack_ref: Optional[str], text: Optional[str]) -> None:
+        """Queue the voice transcript marker for the owner bubble ``ack_ref`` (None text = failed)."""
+        try:
+            if ack_ref is None:
+                return
+            if text is None:
+                transcript: Dict[str, Any] = {"client_msg_id": str(ack_ref), "text": None, "failed": True}
+            else:
+                transcript = {"client_msg_id": str(ack_ref), "text": encodable(text[:MAX_TRANSCRIPT_CHARS])}
+            self._queue("notice", body=None, meta={"level": NoticeLevel.INFO.value, "transcript": transcript})
+        except Exception as transcript_error:
+            log("WebChatSink.send_transcript failed (ignored): %s" % type(transcript_error).__name__)
+
     def ack(self, ack_refs: Sequence[str], state: AckState) -> None:
         try:
-            client_msg_ids = [str(ref) for ref in ack_refs]
+            # An album's items share one client id: one entry per id, first-seen order.
+            client_msg_ids = list(dict.fromkeys(str(ref) for ref in ack_refs))
             if not client_msg_ids:
                 return
             ack_state = AckState(state)
             with self._state_lock:
+                if ack_state is AckState.RECEIVED:
+                    client_msg_ids = [cid for cid in client_msg_ids if cid not in self._open_receipts]
                 for client_msg_id in client_msg_ids:
                     if ack_state is AckState.RECEIVED:
                         self._open_receipts[client_msg_id] = None
                     else:
                         self._open_receipts.pop(client_msg_id, None)
+            if not client_msg_ids:
+                return
             self._queue("ack", meta={"client_msg_ids": client_msg_ids, "state": ack_state.value})
         except Exception as ack_error:
             log("WebChatSink.ack failed (ignored): %s" % type(ack_error).__name__)

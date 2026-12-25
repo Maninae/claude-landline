@@ -78,6 +78,9 @@ class FakeSink:
     def turn_boundary(self, turn_id: str, started: bool) -> None:
         self._record("turn_boundary", started)
 
+    def send_transcript(self, ack_ref: Optional[str], text: Optional[str]) -> None:
+        self._record("send_transcript", (ack_ref, text))
+
 
 class FakeTransport:
     """A ``Transport`` whose inbound queue the test fills with ``deliver``."""

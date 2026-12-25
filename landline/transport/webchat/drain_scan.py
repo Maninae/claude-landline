@@ -10,6 +10,14 @@ for a single file.
 - A file whose rejection itself fails (an unwritable ``inbound/``) is not
   re-read or re-rejected on every loop: ``RejectRetryThrottle`` skips it for
   ``REJECT_RETRY_SECONDS`` and logs it once per name.
+- A ``media`` file maps to one item per attachment. Its identity and FULL item
+  count go to ``register_media_file`` first, which returns the indices already
+  committed for that file version (a partly committed album after a release or
+  a restart); those items are left out. A file whose items are ALL committed
+  (an earlier unlink failed, or a complete record on disk) goes to
+  ``finish_committed_file``, which unlinks it, instead of sitting in the spool.
+- A failing ``register_media_file`` or ``finish_committed_file`` is contained
+  (logged by class name): the file is then handed out whole, or retried next drain.
 - Logs carry counts and kinds only, never text or filenames' content.
 
 Python 3.9, stdlib only.
@@ -17,14 +25,24 @@ Python 3.9, stdlib only.
 
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from landline.runtime.logging import log
 from landline.transport.base import InboundItem
 from landline.transport.webchat import spool, spool_disposal
-from landline.transport.webchat.inbound_items import item_from_message
+from landline.transport.webchat.inbound_items import (
+    DocumentNameLookup,
+    item_from_message,
+    items_from_message,
+    split_media_item_id,
+)
 
 REJECT_RETRY_SECONDS = 60.0
+
+# (spool filename, file identity, total item count) -> indices already committed.
+RegisterMediaFile = Callable[[str, Optional[spool.FileIdentity], int], FrozenSet[int]]
+# Unlink a spool file every item of which is already committed.
+FinishCommittedFile = Callable[[str], None]
 
 
 class RejectRetryThrottle:
@@ -67,12 +85,17 @@ def scan_spool_files(
     names: Sequence[str],
     is_in_flight: Callable[[str], bool],
     throttle: RejectRetryThrottle,
+    document_name_lookup: Optional[DocumentNameLookup] = None,
+    register_media_file: Optional[RegisterMediaFile] = None,
+    finish_committed_file: Optional[FinishCommittedFile] = None,
 ) -> Tuple[List[Tuple[str, InboundItem]], List[str], List[str]]:
     """Read every name not in flight, oldest first.
 
     Returns:
-        ``(name, item)`` pairs for the valid files, the names of pause files
-        among them, and the names of ``unlock`` files rejected as stale.
+        ``(name, item)`` pairs for the valid files (several per ``media``
+        file, in attachment order; a name whose items are all committed
+        already yields none), the names of pause files among them, and the
+        names of ``unlock`` files rejected as stale.
     """
     throttle.forget_missing(names)
     found: List[Tuple[str, InboundItem]] = []
@@ -84,7 +107,10 @@ def scan_spool_files(
             continue
         try:
             message = spool.read_spool_file(inbound_dir, name)
-            item = item_from_message(message)
+            if message.kind == spool.KIND_MEDIA:
+                items = items_from_message(message, document_name_lookup)
+            else:
+                items = [item_from_message(message)]
         except FileNotFoundError:
             continue
         except Exception as rejection:
@@ -100,7 +126,27 @@ def scan_spool_files(
             continue
         if spool.is_pause_message(message):
             pause_names.append(name)
-        found.append((name, item))
+        committed: FrozenSet[int] = frozenset()
+        if message.kind == spool.KIND_MEDIA and register_media_file is not None:
+            try:
+                committed = register_media_file(name, message.file_identity, len(items))
+            except Exception as register_error:
+                log("webchat: album commit lookup failed (%s); delivering the file whole"
+                    % type(register_error).__name__)
+                committed = frozenset()
+        if items and len(committed) >= len(items):
+            if finish_committed_file is not None:
+                try:
+                    finish_committed_file(name)
+                except Exception as finish_error:
+                    log("webchat: removing a fully committed spool file failed: %s"
+                        % type(finish_error).__name__)
+            continue
+        for item in items:
+            parsed = split_media_item_id(item.item_id)
+            if parsed is not None and parsed[1] in committed:
+                continue
+            found.append((name, item))
     if rejected_count:
         log("webchat: rejected %d malformed spool file(s)" % rejected_count)
         try:

@@ -5,9 +5,11 @@ Layout under the private chat dir (see ``event_log.ensure_chat_dir``)::
     inbound/<epoch_ms 13 digits>-<client_msg_id>.json   one message, mode 0600
     inbound/.tmp/                                       web app's atomic-write staging
     inbound/rejected/                                   one reason+timestamp record per rejected file
+    inbound/.commits/                                   Landline's partial-commit records for album files (``media_commit_store``)
 
-File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock", "client_msg_id": str,
-"text": str (text/unlock), "received_at": float, "user_msg_seq": int|null}``.
+File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock"|"media", "client_msg_id": str,
+"text": str (text/unlock/media caption, may be ""), "received_at": float,
+"user_msg_seq": int|null}``; ``media`` adds ``attachments`` (``spool_media``).
 
 - Everything here is stateless: the transport owns in-flight bookkeeping.
 - A file that is not a private regular file (symlink, fifo, other owner,
@@ -30,15 +32,19 @@ import os
 import re
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
+
+from landline.transport.webchat.spool_errors import SpoolRejected  # noqa: F401 (re-exported)
+from landline.transport.webchat.spool_media import SpoolAttachment, validate_attachments
 
 SPOOL_FORMAT_VERSION = 1
 
 INBOUND_DIRNAME = "inbound"
 STAGING_DIRNAME = ".tmp"
 REJECTED_DIRNAME = "rejected"
+COMMITS_DIRNAME = ".commits"   # media_commit_store
 SPOOL_DIR_MODE = 0o700
 
 MAX_SPOOL_FILE_BYTES = 32 * 1024
@@ -55,7 +61,8 @@ STALE_UNLOCK_REASON = "stale_unlock"
 KIND_TEXT = "text"
 KIND_PAUSE = "pause"
 KIND_UNLOCK = "unlock"
-SPOOL_KINDS = frozenset({KIND_TEXT, KIND_PAUSE, KIND_UNLOCK})
+KIND_MEDIA = "media"
+SPOOL_KINDS = frozenset({KIND_TEXT, KIND_PAUSE, KIND_UNLOCK, KIND_MEDIA})
 
 CLIENT_MSG_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{8,64}")
 # [0-9], never \d: \d also matches non-ASCII digits.
@@ -64,9 +71,8 @@ SPOOL_FILE_SUFFIX = ".json"
 
 PAUSE_COMMAND = "/pause"
 
-
-class SpoolRejected(Exception):
-    """A spool file that must leave the spool; ``args[0]`` is a fixed label (never content)."""
+# (st_ino, st_mtime_ns, st_size): tells a rewrite of a spool name from the file already read.
+FileIdentity = Tuple[int, int, int]
 
 
 @dataclass(frozen=True)
@@ -80,6 +86,9 @@ class SpoolMessage:
         text: message text or passphrase (never log); None for ``pause``.
         received_at: web app receive time, epoch seconds.
         user_msg_seq: seq of the ``user_msg`` event the web app appended, or None.
+        attachments: the validated uploads of a ``media`` file; empty otherwise.
+        file_identity: ``(st_ino, st_mtime_ns, st_size)`` of the file that was read
+            (None when built by hand); a rewrite of the same name changes it.
     """
 
     filename: str
@@ -88,6 +97,8 @@ class SpoolMessage:
     text: Optional[str]
     received_at: float
     user_msg_seq: Optional[int]
+    attachments: Tuple[SpoolAttachment, ...] = ()
+    file_identity: Optional[FileIdentity] = None
 
     @property
     def stem(self) -> str:
@@ -128,11 +139,12 @@ def ensure_private_subdir(path: Path) -> None:
 
 
 def ensure_spool_dirs(chat_dir: Path) -> Path:
-    """Create and verify ``inbound/``, ``inbound/.tmp/``, ``inbound/rejected/``; return ``inbound/``."""
+    """Create and verify ``inbound/`` and its ``.tmp/``, ``rejected/``, ``.commits/``; return ``inbound/``."""
     inbound_dir = Path(chat_dir) / INBOUND_DIRNAME
     ensure_private_subdir(inbound_dir)
     ensure_private_subdir(inbound_dir / STAGING_DIRNAME)
     ensure_private_subdir(inbound_dir / REJECTED_DIRNAME)
+    ensure_private_subdir(inbound_dir / COMMITS_DIRNAME)
     return inbound_dir
 
 
@@ -180,16 +192,21 @@ def read_and_validate(inbound_dir: Path, filename: str) -> SpoolMessage:
     name_match = SPOOL_FILENAME_PATTERN.fullmatch(filename)
     if name_match is None:
         raise SpoolRejected("bad_filename")
-    raw_bytes = read_private_regular_file(inbound_dir / filename)
+    raw_bytes, identity = read_private_regular_file_with_identity(inbound_dir / filename)
     try:
         payload = json.loads(raw_bytes.decode("utf-8"), parse_constant=reject_json_constant)
     except (UnicodeDecodeError, ValueError):
         raise SpoolRejected("bad_json") from None
-    return validate_payload(filename, name_match.group(2), payload)
+    return replace(validate_payload(filename, name_match.group(2), payload), file_identity=identity)
 
 
 def read_private_regular_file(path: Path) -> bytes:
     """Read at most ``MAX_SPOOL_FILE_BYTES`` from a private regular file (no symlinks)."""
+    return read_private_regular_file_with_identity(path)[0]
+
+
+def read_private_regular_file_with_identity(path: Path) -> Tuple[bytes, FileIdentity]:
+    """``read_private_regular_file`` plus the ``(st_ino, st_mtime_ns, st_size)`` of the open file."""
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -218,7 +235,7 @@ def read_private_regular_file(path: Path) -> bytes:
     raw_bytes = b"".join(chunks)
     if len(raw_bytes) > MAX_SPOOL_FILE_BYTES:
         raise SpoolRejected("oversize")
-    return raw_bytes
+    return raw_bytes, (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
 def validate_payload(filename: str, filename_client_id: str, payload: object) -> SpoolMessage:
@@ -262,6 +279,9 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
     user_msg_seq = payload.get("user_msg_seq")
     if user_msg_seq is not None and (isinstance(user_msg_seq, bool) or not isinstance(user_msg_seq, int)):
         raise SpoolRejected("bad_user_msg_seq")
+    attachments: Tuple[SpoolAttachment, ...] = ()
+    if kind == KIND_MEDIA:
+        attachments = validate_attachments(payload.get("attachments"))
     return SpoolMessage(
         filename=filename,
         kind=kind,
@@ -269,4 +289,5 @@ def validate_payload(filename: str, filename_client_id: str, payload: object) ->
         text=text,
         received_at=received_at,
         user_msg_seq=user_msg_seq,
+        attachments=attachments,
     )

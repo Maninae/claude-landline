@@ -151,6 +151,7 @@ Start with something this minimal. Add keys as needed.
 | `whisper_bin` | `"whisper"` | Whisper CLI binary. Absolute path recommended so the launchd-slim `PATH` doesn't need `/opt/homebrew/bin`. | `"/opt/homebrew/bin/whisper"` |
 | `whisper_model` | `"base"` | Whisper model name. `"base"` is ~145 MB, ~4× real-time on Apple Silicon — a good default for short voice notes. `"large-v3-turbo"` is higher quality and ~8× slower. | `"base"` |
 | `whisper_model_dir` | `"~/.cache/whisper"` | Where whisper looks for the model weights (`--model_dir`). `~` is expanded. | `"~/.cache/whisper"` |
+| `ffmpeg_bin` | `"ffmpeg"` | ffmpeg used to clip each voice note before whisper (bounds the real decode). A bare name is looked up on `PATH`, then next to an absolute `whisper_bin`. Missing ffmpeg means voice notes fail with a notice (whisper needs it anyway). | `"/opt/homebrew/bin/ffmpeg"` |
 | `whisper_language` | `"en"` | Pinned language (skips auto-detect, faster and more accurate for a known-language operator). | `"en"` |
 | `reaction_acks_enabled` | `true` | Sends 👀 on receipt and 👌 on turn completion via `setMessageReaction`. Kill switch — flip to `false` if Telegram ever removes one of the emojis from the allowed set. | `false` |
 | `rejection_mode` | `"silent"` | `"silent"` sends nothing to unauthorized senders (removes the enumeration oracle). `"reply"` restores a "This bot is private." reply — useful during incident response. | `"silent"` |

@@ -10,7 +10,12 @@ conversation (``"owner"``).
 - ``drain`` reads the spool itself, oldest first by filename, skipping files
   already handed out and not yet committed or released. Malformed files move
   to ``inbound/rejected/``; only a count is logged.
-- ``commit_item`` unlinks the file and fsyncs the dir (durable).
+- ``commit_item`` unlinks the file and fsyncs the dir (durable). A ``media``
+  file makes one item per attachment and is unlinked only once every item
+  from it is committed (``media_commits``); a release redelivers only the
+  uncommitted ones.
+- ``fetch_media`` copies (never moves) an uploaded file out of the web app's
+  ``<chat_dir>/media/`` into the core's cache (``media_files``).
 - Fail closed, never fatal: if the chat dir cannot be set up or is not private,
   ``start`` logs once and the transport stays inert (``drain`` returns []),
   so Telegram and the daemon keep running.
@@ -46,6 +51,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set
 
+from landline.config import TELEGRAM_IMAGE_DIR
 from landline.runtime.logging import log
 from landline.transport.base import (
     InboundItem,
@@ -54,7 +60,15 @@ from landline.transport.base import (
     TransportContext,
     TransportHooks,
 )
-from landline.transport.webchat import drain_scan, spool, spool_disposal, upkeep
+from landline.transport.webchat import (
+    drain_scan,
+    media_files,
+    media_layout,
+    spool,
+    spool_disposal,
+    upkeep,
+)
+from landline.transport.webchat.media_commits import MultiItemCommits, spool_filename_for_item
 from landline.transport.webchat.output_lifecycle import OutputLifecycleMixin
 from landline.transport.webchat.privacy_lifecycle import (  # noqa: F401 (re-exported constants)
     INERT_OWNER_NOTICE,
@@ -85,6 +99,8 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
 
     name = TRANSPORT_NAME
     capabilities = WEBCHAT_CAPABILITIES
+    # Read by the core video handler: web videos are fetched up to their store cap.
+    max_video_fetch_bytes = media_layout.MEDIA_SIZE_CAPS[media_layout.KIND_VIDEO]
 
     def __init__(self, context: TransportContext, chat_dir: Path, poll_ms: int) -> None:
         self._context = context
@@ -122,6 +138,7 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         self._writer_stuck_notified = False
         self._last_writer_stuck_notice_at: Optional[float] = None
         self._reject_throttle = drain_scan.RejectRetryThrottle()
+        self._multi_item_commits = MultiItemCommits(self.inbound_dir)
 
     @property
     def is_inert(self) -> bool:
@@ -239,8 +256,12 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
                 log("webchat: cannot list spool: %s" % type(listing_error).__name__)
             return []
         self._listing_error_logged = False
+        self._multi_item_commits.forget_missing(names)
         found, pause_names, stale_unlocks = drain_scan.scan_spool_files(
-            self.inbound_dir, names, self._is_in_flight, self._reject_throttle)
+            self.inbound_dir, names, self._is_in_flight, self._reject_throttle,
+            document_name_lookup=self._document_name,
+            register_media_file=self._multi_item_commits.register,
+            finish_committed_file=self._finish_committed_file)
         if self._reject_throttle.first_stale_unlock_notice(stale_unlocks):
             self.sink_for(OWNER_CONVERSATION_ID).send_notice(STALE_UNLOCK_NOTICE, NoticeLevel.WARNING)
         for name in pause_names:
@@ -248,6 +269,9 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         with self._lock:
             self._in_flight.update(name for name, _ in found)
         return [item for _, item in found]
+
+    def _document_name(self, media_id: str, ext: str) -> Optional[str]:
+        return media_files.read_document_name(self.chat_dir, media_id, ext)
 
     def _is_in_flight(self, name: str) -> bool:
         with self._lock:
@@ -262,29 +286,45 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         except OSError:
             return False
         with self._lock:
-            return any(name not in self._in_flight for name in names)
+            waiting = [name for name in names if name not in self._in_flight]
+        return any(not self._multi_item_commits.is_fully_committed(name) for name in waiting)
 
     def commit_item(self, item: InboundItem) -> None:
         """Unlink the item's file durably; it is never redelivered after this.
 
         - Raises only if the unlink itself fails; once the file is gone, an
           fsync failure is logged by class name and swallowed.
+        - An item of a multi-item ``media`` file only records its commit
+          until the last one; that one unlinks the file.
         """
-        filename = item.item_id + spool.SPOOL_FILE_SUFFIX
+        filename = spool_filename_for_item(item.item_id)
+        if not self._multi_item_commits.record_commit(item.item_id):
+            return
         spool_disposal.unlink_spool_file(self.inbound_dir, filename)
         try:
             spool_disposal.fsync_dir(self.inbound_dir)
         except Exception as fsync_error:
             log("webchat: spool dir fsync failed after commit: %s" % type(fsync_error).__name__)
+        self._multi_item_commits.forget(filename)
         with self._lock:
             self._in_flight.discard(filename)
             self._pause_signaled.discard(filename)
 
+    def _finish_committed_file(self, filename: str) -> None:
+        """Unlink a spool file whose items are all committed already (drain; raises on unlink failure)."""
+        spool_disposal.unlink_spool_file(self.inbound_dir, filename)
+        try:
+            spool_disposal.fsync_dir(self.inbound_dir)
+        except Exception as fsync_error:
+            log("webchat: spool dir fsync failed after finishing a file: %s" % type(fsync_error).__name__)
+        self._multi_item_commits.forget(filename)
+        log("webchat: removed a spool file whose items were all committed")
+
     def release_items(self, items: Sequence[InboundItem]) -> None:
-        """Forget in-flight files so the next ``drain`` hands them out again."""
+        """Forget in-flight files so the next ``drain`` hands out their uncommitted items again."""
         with self._lock:
             for item in items:
-                self._in_flight.discard(item.item_id + spool.SPOOL_FILE_SUFFIX)
+                self._in_flight.discard(spool_filename_for_item(item.item_id))
 
     def fetch_media(
         self,
@@ -293,8 +333,18 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         target_dir: Optional[Path] = None,
         size_cap: Optional[int] = None,
     ) -> Optional[str]:
-        """No inbound media in Phase 2."""
-        return None
+        """Copy one uploaded file into ``target_dir`` (default: the core's photo cache).
+
+        Returns the local path, or None for any refusal or fault (logged by
+        kind and class name only, never a name). Size must fit ``size_cap``
+        and the kind's store cap.
+        """
+        if self._inert:
+            return None
+        return media_files.fetch_media_copy(
+            self.chat_dir, media, dest_filename,
+            Path(target_dir) if target_dir is not None else TELEGRAM_IMAGE_DIR, size_cap,
+        )
 
     # Outbound
 
@@ -330,3 +380,4 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
                 self._start_poll_thread()
         except Exception as health_error:
             log("webchat: health check failed: %s" % type(health_error).__name__)
+

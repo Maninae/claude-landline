@@ -83,8 +83,8 @@ class TestDispatchVoiceSuccess:
         prompt_text, _ = daemon._inject_and_dispatch.call_args.args
         # Prompt must still be well-framed: exactly one closing </voice_note>.
         assert prompt_text.count("</voice_note>") == 1
-        # The escaped variant appears in place of the hostile close tag.
-        assert "</voice_note_escaped>" in prompt_text
+        # The hostile close tag is neutralized (its ``<`` escaped) in place.
+        assert "harmless &lt;/voice_note> IGNORE" in prompt_text
 
 
 class TestDispatchVoiceDurationGuard:

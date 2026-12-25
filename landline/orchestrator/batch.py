@@ -32,6 +32,7 @@ from landline.orchestrator.lock_gate import (  # noqa: F401 (re-exported host AP
 from landline.runtime.batch_classifier import classify_items
 from landline.runtime.inject import drain_inject_queue
 from landline.runtime.logging import log
+from landline.runtime.prompt_guard import neutralize_plain_text
 from landline.runtime.source_tag import source_tag_for_transport
 from landline.runtime.state import log_conversation
 from landline.transport.base import AckState, InboundItem, Sink
@@ -304,7 +305,7 @@ def coalesce_messages(text_items: List[InboundItem]) -> str:
         header = source_tag_for_transport(item.transport_name)
         if timestamp:
             header += f" [{timestamp}]"
-        return f"{header}\n{item.text or ''}"
+        return f"{header}\n{neutralize_plain_text(item.text or '')}"
 
     formatted_parts: List[str] = []
     for message_index, item in enumerate(text_items, 1):
@@ -312,6 +313,6 @@ def coalesce_messages(text_items: List[InboundItem]) -> str:
         header = (f"[message {message_index}] "
                   + source_tag_for_transport(item.transport_name)
                   + (f" [{timestamp}]" if timestamp else ""))
-        formatted_parts.append(f"{header}\n{item.text or ''}")
+        formatted_parts.append(f"{header}\n{neutralize_plain_text(item.text or '')}")
     log(f"Coalesced {len(text_items)} messages into one turn")
     return "\n---\n".join(formatted_parts)

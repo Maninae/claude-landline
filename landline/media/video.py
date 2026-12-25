@@ -16,6 +16,10 @@
   ceiling; a failed fetch maps to the "use Drive / iMessage / email" notice.
   ``TELEGRAM_VIDEO_SIZE_LIMIT`` (above 20MB on purpose) rejects obviously huge
   videos before spending a round trip.
+- A transport whose files are not bound by the bot-download limit declares
+  ``max_video_fetch_bytes`` (web chat: 100 MB); the fetch then uses that cap
+  and a failed fetch gets a generic notice instead of the 20MB one. Without
+  the attribute (Telegram) both stay exactly as before.
 - Prompt-injection safety: bare videos usually carry no name, so
   ``video_<ts>.mp4`` is synthesized; an advertised name is UNTRUSTED and goes
   through ``safe_basename``. Name and path are neutralized inside
@@ -45,6 +49,7 @@ from landline.config import (
 from landline.media.common import clear_acks, file_timestamp, format_size, neutralize_for_frame
 from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
+from landline.runtime.prompt_guard import neutralize_caption_text
 from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem, MediaRef, Sink
@@ -57,6 +62,8 @@ _INJECT_QUEUE_DIR = INJECT_QUEUE_DIR
 
 # Synthesized extension when the sender omits a file name (camera-roll uploads).
 _DEFAULT_VIDEO_EXT = ".mp4"
+
+GENERIC_VIDEO_FETCH_FAILED_NOTICE = "(Couldn't open that video. Please try sending it again.)"
 
 _VIDEO_FRAME_TAGS = (
     "</video_path>", "<video_path>",
@@ -114,7 +121,7 @@ def _build_video_prompt(
         "<video_path>%s</video_path>"
     ) % (size_display, _neutralize_for_frame(safe_name), _neutralize_for_frame(local_path))
     if caption:
-        return "%s\n\n%s" % (caption, path_section)
+        return "%s\n\n%s" % (neutralize_caption_text(caption), path_section)
     return "%s sent a video:\n\n%s" % (USER_NAME, path_section)
 
 
@@ -196,6 +203,7 @@ def _download_and_inject(
     file_size: int,
     caption: Optional[str],
     uid_token: str,
+    fetch_size_cap: Optional[int] = None,
 ) -> None:
     """Background-thread body: fetch the video, then inject + notify.
 
@@ -206,7 +214,8 @@ def _download_and_inject(
 
     - Fetch failure: the 20MB-limit notice, no inject.
     - Inject write failure: "mention the video" notice.
-    - Success: inject file, dialogue-log line, "Video downloaded" notice.
+    - Success: inject file, dialogue-log line, "Video downloaded" notice; the
+      size in the prompt and the notice is the copied file's, not the hint.
     """
     chat_id = item.conversation_id
     local_path = fetch_media_fn(
@@ -214,8 +223,12 @@ def _download_and_inject(
         media,
         filename,
         target_dir=TELEGRAM_VIDEO_DIR,
-        size_cap=TELEGRAM_FILE_SIZE_LIMIT,
+        size_cap=fetch_size_cap if fetch_size_cap is not None else TELEGRAM_FILE_SIZE_LIMIT,
     )
+    if not local_path and fetch_size_cap is not None:
+        log("Video background fetch failed (chat=%s, size=%d bytes)" % (chat_id, file_size))
+        _send_or_log(sink, GENERIC_VIDEO_FETCH_FAILED_NOTICE, "failure", chat_id)
+        return
     if not local_path:
         log(
             "Video background download failed (chat=%s, size=%d bytes) — "
@@ -233,6 +246,8 @@ def _download_and_inject(
         )
         return
 
+    # The size shown is the copied file's own; the transport's number is only a hint.
+    file_size = copied_file_size(local_path, file_size)
     prompt_text = prefix_source_tag(
         _build_video_prompt(filename, local_path, file_size, caption), [item],
     )
@@ -373,8 +388,31 @@ def dispatch_video(daemon: "LandlineDaemon", item: InboundItem) -> None:
             "file_size": file_size,
             "caption": item.text,
             "uid_token": uid_token,
+            "fetch_size_cap": transport_video_fetch_cap(daemon, item),
         },
         name="video-download-%s" % item.item_id,
         daemon=True,
     )
     thread.start()
+
+
+def copied_file_size(local_path: str, advertised_size: int) -> int:
+    """Size of the fetched file on disk; ``advertised_size`` only when it cannot be read."""
+    try:
+        return os.path.getsize(local_path)
+    except OSError:
+        return advertised_size
+
+
+def transport_video_fetch_cap(daemon: "LandlineDaemon", item: InboundItem) -> Optional[int]:
+    """The item transport's own video fetch cap (``max_video_fetch_bytes``), None when it has none."""
+    transport_for = getattr(daemon, "_transport_for", None)
+    if transport_for is None:
+        return None
+    try:
+        cap = getattr(transport_for(item), "max_video_fetch_bytes", None)
+    except Exception:
+        return None
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap <= 0:
+        return None
+    return cap
