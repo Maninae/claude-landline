@@ -43,7 +43,7 @@ from landline.media.common import clear_acks, file_timestamp, format_size, neutr
 from landline.media.extract import extract_archive
 from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
-from landline.runtime.prompt_guard import neutralize_owner_text
+from landline.runtime.prompt_guard import neutralize_caption_text
 from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem
@@ -164,7 +164,7 @@ def _build_archive_prompt(
         % (header, neutral_name, contents_block)
     )
     if caption:
-        return "%s\n\n%s" % (neutralize_owner_text(caption), frame)
+        return "%s\n\n%s" % (neutralize_caption_text(caption), frame)
     return "%s sent a zip archive:\n\n%s" % (USER_NAME, frame)
 
 
@@ -331,7 +331,7 @@ def dispatch_document(daemon: "LandlineDaemon", item: InboundItem) -> None:
         f"<document_path>{safe_path}</document_path>"
     )
     if caption:
-        prompt_text = f"{neutralize_owner_text(caption)}\n\n{path_section}"
+        prompt_text = f"{neutralize_caption_text(caption)}\n\n{path_section}"
     else:
         prompt_text = f"{USER_NAME} sent a document:\n\n{path_section}"
     prompt_text = prefix_source_tag(prompt_text, [item])

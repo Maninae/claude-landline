@@ -45,7 +45,7 @@ from landline.media.filenames import safe_basename
 from landline.media.transcribe import TranscribeResult, transcribe_file
 from landline.media.voice_decode import bounded_voice_clip
 from landline.runtime.logging import log
-from landline.runtime.prompt_guard import neutralize_owner_text
+from landline.runtime.prompt_guard import neutralize_caption_text
 from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem, MediaRef
@@ -233,7 +233,7 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
         _bail(daemon, item, failure_notice(result.error))
         return
 
-    safe_text = neutralize_owner_text(result.text)
+    safe_text = neutralize_caption_text(result.text)
     prompt_text = prefix_source_tag(
         "[voice note, %s, transcribed locally with whisper]\n"
         "<voice_note>\n%s\n</voice_note>" % (_format_duration(duration_s), safe_text),

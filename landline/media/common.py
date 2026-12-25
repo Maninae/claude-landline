@@ -13,7 +13,12 @@ from datetime import datetime
 from typing import Iterable, Sequence, TYPE_CHECKING
 
 from landline.config import TIMEZONE
-from landline.runtime.prompt_guard import frame_tag_pattern, neutralize_frame_tags
+from landline.runtime.prompt_guard import (
+    CAPTION_FRAME_TAG_NAMES,
+    LINE_SPLIT_PATTERN,
+    frame_tag_pattern,
+    neutralize_frame_tags,
+)
 from landline.transport.base import AckState, InboundItem
 
 if TYPE_CHECKING:  # pragma: no cover - typing-only
@@ -42,16 +47,17 @@ def format_size(num_bytes: int) -> str:
 
 
 def neutralize_for_frame(text: str, frame_tags: Sequence[str]) -> str:
-    """Scrub untrusted text before it lands inside one of ``frame_tags``.
+    """Scrub untrusted text (a file name or path) before it lands inside one of ``frame_tags``.
 
-    - ``\\r`` / ``\\n`` become spaces, so a line-delimited frame stays one line.
-    - The ``<`` of every open/close tag named in ``frame_tags`` becomes ``&lt;``,
-      in any case and with blanks inside (``</ARCHIVE_CONTENTS >`` too), so a
-      hostile tag inside a name can never close or re-open the frame.
+    - Every line-break character (LF, CR, NEL, U+2028, ...) becomes a space, so a
+      line-delimited frame stays one line and the text cannot start a header line.
+    - The ``<`` of every open/close tag named in ``frame_tags`` or in
+      ``prompt_guard.CAPTION_FRAME_TAG_NAMES`` becomes ``&lt;`` (any case, blanks inside),
+      so a hostile name can never close or open a frame.
     - Lossy for a real name containing a frame tag, by design: only the string
       handed to the model changes; the on-disk path is untouched.
     - A second pass is a no-op (``&lt;...`` is not a frame tag).
     """
-    scrubbed = text.replace("\r", " ").replace("\n", " ")
-    tag_names = {tag.strip("</>").strip() for tag in frame_tags}
+    scrubbed = LINE_SPLIT_PATTERN.sub(" ", text)
+    tag_names = {tag.strip("</>").strip() for tag in frame_tags} | set(CAPTION_FRAME_TAG_NAMES)
     return neutralize_frame_tags(scrubbed, frame_tag_pattern(sorted(tag_names)))

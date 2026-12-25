@@ -49,7 +49,7 @@ from landline.config import (
 from landline.media.common import clear_acks, file_timestamp, format_size, neutralize_for_frame
 from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
-from landline.runtime.prompt_guard import neutralize_owner_text
+from landline.runtime.prompt_guard import neutralize_caption_text
 from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem, MediaRef, Sink
@@ -121,7 +121,7 @@ def _build_video_prompt(
         "<video_path>%s</video_path>"
     ) % (size_display, _neutralize_for_frame(safe_name), _neutralize_for_frame(local_path))
     if caption:
-        return "%s\n\n%s" % (neutralize_owner_text(caption), path_section)
+        return "%s\n\n%s" % (neutralize_caption_text(caption), path_section)
     return "%s sent a video:\n\n%s" % (USER_NAME, path_section)
 
 
