@@ -14,7 +14,10 @@ Safety:
   real dir we own with no group/other bits.
 - Sources open with ``O_NOFOLLOW | O_NONBLOCK`` and must be regular files we
   own; content must fit both the caller's cap and the kind's cap, checked on
-  ``fstat`` and again while copying (a file growing under us is refused).
+  ``fstat`` and again while copying (a file growing under us is refused), and
+  a copy that ends at any size other than the one measured at open is refused.
+- A copy that would leave less than ``CACHE_MIN_FREE_BYTES`` free on the cache's
+  filesystem is refused (``low_disk``), the same floor the web app keeps for uploads.
 - The destination name is a bare basename (no separators, not ``.``/``..``,
   no NUL); the copy goes to a 0600 temp file (``O_EXCL | O_NOFOLLOW``) in the
   0700 target dir, then ``os.replace``; a failure removes the temp file.
@@ -35,6 +38,9 @@ from landline.config import MEDIA_CACHE_DIR_MODE
 from landline.runtime.logging import log
 from landline.transport.base import MediaRef
 from landline.transport.webchat import media_layout
+
+# Free space a copy must leave on the cache filesystem (the web app's upload floor).
+CACHE_MIN_FREE_BYTES = 5 * 1024 * 1024 * 1024
 
 MAX_SIDECAR_BYTES = 16 * 1024
 COPY_CHUNK_BYTES = 64 * 1024
@@ -129,6 +135,12 @@ def is_bare_basename(name: str) -> bool:
     return "/" not in name and "\\" not in name and "\x00" not in name and os.path.basename(name) == name
 
 
+def free_bytes_at(directory: Path) -> int:
+    """Bytes an unprivileged writer may still use on ``directory``'s filesystem."""
+    info = os.statvfs(str(directory))
+    return info.f_bavail * info.f_frsize
+
+
 def prepare_cache_dir(target_dir: Path) -> None:
     """Create ``target_dir`` 0700 if missing; refuse a symlink or a dir we do not own."""
     target_dir.mkdir(parents=True, exist_ok=True, mode=MEDIA_CACHE_DIR_MODE)
@@ -168,16 +180,26 @@ def copy_media_to_cache(
     media_dir = media_dir_of(chat_dir)
     source_fd = open_own_regular_file(media_dir / (media_id + ext))
     try:
-        if os.fstat(source_fd).st_size > byte_cap:
+        size_at_open = os.fstat(source_fd).st_size
+        if size_at_open > byte_cap:
             raise MediaUnavailable("oversize")
         prepare_cache_dir(Path(target_dir))
-        return copy_fd_into(source_fd, Path(target_dir), dest_filename, byte_cap)
+        if free_bytes_at(Path(target_dir)) - size_at_open < CACHE_MIN_FREE_BYTES:
+            raise MediaUnavailable("low_disk")
+        return copy_fd_into(source_fd, Path(target_dir), dest_filename, byte_cap, expected_size=size_at_open)
     finally:
         os.close(source_fd)
 
 
-def copy_fd_into(source_fd: int, target_dir: Path, dest_filename: str, byte_cap: int) -> str:
-    """Stream ``source_fd`` into a private temp file, then rename it to ``dest_filename``."""
+def copy_fd_into(
+    source_fd: int, target_dir: Path, dest_filename: str, byte_cap: int, expected_size: Optional[int] = None,
+) -> str:
+    """Stream ``source_fd`` into a private temp file, then rename it to ``dest_filename``.
+
+    - More than ``byte_cap`` bytes: refused (``oversize``) mid-copy.
+    - ``expected_size`` (the size measured at open): a copy that ends short of it,
+      or past it, is refused (``size_changed``); the partial temp file is removed.
+    """
     temp_path = target_dir / (".%s.part" % secrets.token_hex(8))
     final_path = target_dir / dest_filename
     dest_fd = os.open(str(temp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, CACHE_FILE_MODE)
@@ -196,6 +218,8 @@ def copy_fd_into(source_fd: int, target_dir: Path, dest_filename: str, byte_cap:
                 while view:
                     written = os.write(dest_fd, view)
                     view = view[written:]
+            if expected_size is not None and copied != expected_size:
+                raise MediaUnavailable("size_changed")
         finally:
             os.close(dest_fd)
         os.replace(str(temp_path), str(final_path))

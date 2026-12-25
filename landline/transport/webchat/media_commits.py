@@ -5,7 +5,8 @@ A ``media`` spool file becomes one ``InboundItem`` per attachment
 it is committed; until then a commit is only recorded here.
 
 - ``register`` runs at drain time with the file's full item count (first
-  drain only; a redrain after a release keeps the existing record).
+  drain only; a redrain after a release keeps the existing record). A record
+  whose count no longer matches belongs to a rewritten file and starts over.
 - ``record_commit`` returns True when the file is now fully committed (the
   caller unlinks it). The index stays recorded even if the unlink then fails,
   so the core's commit retry lands on "fully committed" again and retries
@@ -41,7 +42,8 @@ class MultiItemCommits:
 
     def register(self, filename: str, item_count: int) -> None:
         with self._lock:
-            if filename not in self._records:
+            record = self._records.get(filename)
+            if record is None or record[0] != item_count:
                 self._records[filename] = (item_count, set())
 
     def is_committed(self, item_id: str) -> bool:
