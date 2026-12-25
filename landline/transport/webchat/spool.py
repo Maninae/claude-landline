@@ -44,6 +44,7 @@ SPOOL_FORMAT_VERSION = 1
 INBOUND_DIRNAME = "inbound"
 STAGING_DIRNAME = ".tmp"
 REJECTED_DIRNAME = "rejected"
+COMMITS_DIRNAME = ".commits"   # media_commit_store
 SPOOL_DIR_MODE = 0o700
 
 MAX_SPOOL_FILE_BYTES = 32 * 1024
@@ -138,11 +139,12 @@ def ensure_private_subdir(path: Path) -> None:
 
 
 def ensure_spool_dirs(chat_dir: Path) -> Path:
-    """Create and verify ``inbound/``, ``inbound/.tmp/``, ``inbound/rejected/``; return ``inbound/``."""
+    """Create and verify ``inbound/`` and its ``.tmp/``, ``rejected/``, ``.commits/``; return ``inbound/``."""
     inbound_dir = Path(chat_dir) / INBOUND_DIRNAME
     ensure_private_subdir(inbound_dir)
     ensure_private_subdir(inbound_dir / STAGING_DIRNAME)
     ensure_private_subdir(inbound_dir / REJECTED_DIRNAME)
+    ensure_private_subdir(inbound_dir / COMMITS_DIRNAME)
     return inbound_dir
 
 

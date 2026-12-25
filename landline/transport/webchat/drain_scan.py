@@ -13,7 +13,11 @@ for a single file.
 - A ``media`` file maps to one item per attachment. Its identity and FULL item
   count go to ``register_media_file`` first, which returns the indices already
   committed for that file version (a partly committed album after a release or
-  a restart); those items are left out.
+  a restart); those items are left out. A file whose items are ALL committed
+  (an earlier unlink failed, or a complete record on disk) goes to
+  ``finish_committed_file``, which unlinks it, instead of sitting in the spool.
+- A failing ``register_media_file`` or ``finish_committed_file`` is contained
+  (logged by class name): the file is then handed out whole, or retried next drain.
 - Logs carry counts and kinds only, never text or filenames' content.
 
 Python 3.9, stdlib only.
@@ -37,6 +41,8 @@ REJECT_RETRY_SECONDS = 60.0
 
 # (spool filename, file identity, total item count) -> indices already committed.
 RegisterMediaFile = Callable[[str, Optional[spool.FileIdentity], int], FrozenSet[int]]
+# Unlink a spool file every item of which is already committed.
+FinishCommittedFile = Callable[[str], None]
 
 
 class RejectRetryThrottle:
@@ -81,6 +87,7 @@ def scan_spool_files(
     throttle: RejectRetryThrottle,
     document_name_lookup: Optional[DocumentNameLookup] = None,
     register_media_file: Optional[RegisterMediaFile] = None,
+    finish_committed_file: Optional[FinishCommittedFile] = None,
 ) -> Tuple[List[Tuple[str, InboundItem]], List[str], List[str]]:
     """Read every name not in flight, oldest first.
 
@@ -121,7 +128,20 @@ def scan_spool_files(
             pause_names.append(name)
         committed: FrozenSet[int] = frozenset()
         if message.kind == spool.KIND_MEDIA and register_media_file is not None:
-            committed = register_media_file(name, message.file_identity, len(items))
+            try:
+                committed = register_media_file(name, message.file_identity, len(items))
+            except Exception as register_error:
+                log("webchat: album commit lookup failed (%s); delivering the file whole"
+                    % type(register_error).__name__)
+                committed = frozenset()
+        if items and len(committed) >= len(items):
+            if finish_committed_file is not None:
+                try:
+                    finish_committed_file(name)
+                except Exception as finish_error:
+                    log("webchat: removing a fully committed spool file failed: %s"
+                        % type(finish_error).__name__)
+            continue
         for item in items:
             parsed = split_media_item_id(item.item_id)
             if parsed is not None and parsed[1] in committed:

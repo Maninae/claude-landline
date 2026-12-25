@@ -260,7 +260,8 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         found, pause_names, stale_unlocks = drain_scan.scan_spool_files(
             self.inbound_dir, names, self._is_in_flight, self._reject_throttle,
             document_name_lookup=self._document_name,
-            register_media_file=self._multi_item_commits.register)
+            register_media_file=self._multi_item_commits.register,
+            finish_committed_file=self._finish_committed_file)
         if self._reject_throttle.first_stale_unlock_notice(stale_unlocks):
             self.sink_for(OWNER_CONVERSATION_ID).send_notice(STALE_UNLOCK_NOTICE, NoticeLevel.WARNING)
         for name in pause_names:
@@ -308,6 +309,16 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         with self._lock:
             self._in_flight.discard(filename)
             self._pause_signaled.discard(filename)
+
+    def _finish_committed_file(self, filename: str) -> None:
+        """Unlink a spool file whose items are all committed already (drain; raises on unlink failure)."""
+        spool_disposal.unlink_spool_file(self.inbound_dir, filename)
+        try:
+            spool_disposal.fsync_dir(self.inbound_dir)
+        except Exception as fsync_error:
+            log("webchat: spool dir fsync failed after finishing a file: %s" % type(fsync_error).__name__)
+        self._multi_item_commits.forget(filename)
+        log("webchat: removed a spool file whose items were all committed")
 
     def release_items(self, items: Sequence[InboundItem]) -> None:
         """Forget in-flight files so the next ``drain`` hands out their uncommitted items again."""

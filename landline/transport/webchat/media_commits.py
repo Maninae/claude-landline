@@ -14,6 +14,9 @@ it is committed; until then a commit is only recorded here.
 - ``record_commit`` returns True when the file is now fully committed (the
   caller unlinks it). The index stays recorded even if the unlink then fails,
   so the core's commit retry lands on "fully committed" again and retries it.
+- A record (memory or disk) with every index committed means the file is
+  done: ``register`` returns all indices and ``drain_scan`` hands the name to
+  the transport, which unlinks the file and the record.
 - With an ``inbound_dir``, each partial commit is also saved under
   ``inbound/.commits/`` (``media_commit_store``), so a restart redelivers
   exactly the uncommitted items of the same file version. A failed save only
