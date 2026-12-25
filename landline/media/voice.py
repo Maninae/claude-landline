@@ -26,7 +26,7 @@ as if typed.
 """
 
 from pathlib import Path
-from typing import List, Optional, TYPE_CHECKING
+from typing import List, NamedTuple, Optional, TYPE_CHECKING
 
 from landline.config import (
     TELEGRAM_VOICE_DIR,
@@ -55,6 +55,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing-only
 
 # Longest real audio whisper is ever handed (the declared duration is only a hint).
 VOICE_DECODE_MAX_SECONDS = VOICE_MAX_DURATION_SECONDS + VOICE_DECODE_SLACK_SECONDS
+
+
+
+class BoundedTranscript(NamedTuple):
+    """``transcribe_bounded``'s outcome: whisper's result and the clip's real decoded length (None if unknown)."""
+
+    result: TranscribeResult
+    decoded_seconds: Optional[float]
+
 
 # Synthesized extension per source field when the sender gave no file name.
 _DEFAULT_VOICE_EXT_BY_SOURCE = {
@@ -133,29 +142,33 @@ def failure_notice(error: Optional[str]) -> str:
     return "(Couldn't transcribe that voice note. Try again or send text.)"
 
 
-def transcribe_bounded(audio_path: Path, pause_flag: Optional[object]) -> TranscribeResult:
+def transcribe_bounded(audio_path: Path, pause_flag: Optional[object]) -> BoundedTranscript:
     """Clip ``audio_path`` to at most ``VOICE_DECODE_MAX_SECONDS`` of real audio, then whisper the clip.
 
     - The decode and whisper share one ``VOICE_TRANSCRIBE_TIMEOUT_SECONDS`` budget,
       so the main loop blocks no longer than before.
     - A refused decode comes back as a failed ``TranscribeResult`` with the
       decode's error (``too_long``, ``paused``, ``timeout``, ...).
+    - ``decoded_seconds`` is the clip's real length, which the prompt shows
+      instead of the sender's declared duration.
     """
     decode_timeout = min(VOICE_DECODE_TIMEOUT_SECONDS, VOICE_TRANSCRIBE_TIMEOUT_SECONDS)
     with bounded_voice_clip(audio_path, VOICE_DECODE_MAX_SECONDS, decode_timeout, pause_flag) as clip:
         if not clip.ok or clip.wav_path is None:
-            return TranscribeResult(ok=False, text="", duration_seconds=clip.elapsed_seconds, error=clip.error)
+            return BoundedTranscript(TranscribeResult(
+                ok=False, text="", duration_seconds=clip.elapsed_seconds, error=clip.error), clip.decoded_seconds)
         whisper_budget = VOICE_TRANSCRIBE_TIMEOUT_SECONDS - clip.elapsed_seconds
         if whisper_budget <= 0:
-            return TranscribeResult(ok=False, text="", duration_seconds=clip.elapsed_seconds, error="timeout")
-        return transcribe_file(
+            return BoundedTranscript(TranscribeResult(
+                ok=False, text="", duration_seconds=clip.elapsed_seconds, error="timeout"), clip.decoded_seconds)
+        return BoundedTranscript(transcribe_file(
             clip.wav_path,
             model=WHISPER_MODEL,
             model_dir=WHISPER_MODEL_DIR,
             language=WHISPER_LANGUAGE,
             timeout_seconds=whisper_budget,
             pause_flag=pause_flag,
-        )
+        ), clip.decoded_seconds)
 
 
 def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
@@ -214,7 +227,7 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
         except Exception:
             already_paused_at_start = False
     effective_pause_flag = None if already_paused_at_start else pause_flag
-    result = transcribe_bounded(Path(local_path), effective_pause_flag)
+    result, decoded_seconds = transcribe_bounded(Path(local_path), effective_pause_flag)
 
     if not result.ok:
         if result.error == "paused":
@@ -234,9 +247,11 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
         return
 
     safe_text = neutralize_caption_text(result.text)
+    # The real decoded length, not the sender's declared one (unknown only in stubbed tests).
+    shown_seconds = int(round(decoded_seconds)) if decoded_seconds is not None else duration_s
     prompt_text = prefix_source_tag(
         "[voice note, %s, transcribed locally with whisper]\n"
-        "<voice_note>\n%s\n</voice_note>" % (_format_duration(duration_s), safe_text),
+        "<voice_note>\n%s\n</voice_note>" % (_format_duration(shown_seconds), safe_text),
         [item],
     )
 

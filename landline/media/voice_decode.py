@@ -13,6 +13,9 @@ This module makes the real decode the bound, for every transport:
 - The decode runs under the same interruptible runner as whisper: /pause kills
   it (``paused``), a wall-clock cap kills it (``timeout``); a missing ffmpeg is
   ``ffmpeg_missing`` and a decode error ``decode_failed`` (fail closed).
+- ffmpeg may only open plain files (``-protocol_whitelist file``) through the
+  demuxers a voice note needs (``-format_whitelist``, ``VOICE_INPUT_DEMUXERS``):
+  content shaped like a playlist or concat script never makes it read another file.
 - The clip directory is removed when the ``with`` block exits.
 - Whisper resamples to 16 kHz mono itself, so an honest note gives whisper the
   same samples as before.
@@ -39,6 +42,9 @@ CLIP_SAMPLE_RATE_HZ = 16000
 CLIP_BYTES_PER_SECOND = CLIP_SAMPLE_RATE_HZ * 2  # mono s16le
 CLIP_HEADER_ROOM_BYTES = 64 * 1024
 CLIP_FILENAME = "voice.wav"
+# Demuxers for VOICE_ALLOWED_EXTENSIONS (.m4a/.mp4 mov, .ogg/.oga ogg, .mp3/.mpeg mp3, .wav)
+# plus raw ADTS AAC, which some recorders save as .m4a. No playlist, concat or network demuxers.
+VOICE_INPUT_DEMUXERS = "mov,ogg,mp3,wav,aac"
 
 
 class BoundedVoiceClip(NamedTuple):
@@ -78,6 +84,7 @@ def clip_command(ffmpeg_bin: str, audio_path: Path, wav_path: Path, max_seconds:
     decode_limit_seconds = int(max_seconds) + 1
     return [
         ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-protocol_whitelist", "file", "-format_whitelist", VOICE_INPUT_DEMUXERS,
         "-i", str(audio_path),
         "-vn", "-sn", "-dn",
         "-t", str(decode_limit_seconds),
