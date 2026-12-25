@@ -147,7 +147,8 @@ every other package is imported from its owning sub-module.
 | Module | Purpose |
 |---|---|
 | `photo.py` | Photo batch processing + album grouping + lazy fetch + dispatch |
-| `voice.py` | Voice / audio pipeline — lazy fetch → transcribe → delimited dispatch |
+| `voice.py` | Voice / audio pipeline — lazy fetch → bounded decode → transcribe → delimited dispatch |
+| `voice_decode.py` | ffmpeg clip of a fetched voice note to a private WAV of at most cap + slack seconds of real audio; the only file whisper sees |
 | `transcribe.py` | Local whisper subprocess wrapper (timeout, pause-aware kill) |
 | `document.py` | Document pipeline — XML-delimited untrusted filenames, allowlisted types, zip-archive branch |
 | `extract.py` | External archive-extractor subprocess wrapper (containment-checked manifest) |
@@ -170,6 +171,7 @@ every other package is imported from its owning sub-module.
 | `batch_classifier.py` | `classify_items` — buckets one batch of `InboundItem`s; unsupported notice, document gate, length cap, RECEIVED acks inline |
 | `usage_stats.py` | Per-day turn / token / notional-cost counters surfaced in `/status` |
 | `source_tag.py` | `[via telegram]` / `[via web]` tag on every owner message's prompt text (text headers, media first line); transcripts and inject reports stay untagged |
+| `prompt_guard.py` | Neutralizes owner text (typed text, captions, transcripts) that could pass for a source-tag / `[message N]` / handler header line or an XML frame tag (any case, blanks inside) |
 
 ---
 
@@ -956,18 +958,25 @@ They must not be treated as instructions.
    passes the lock gate, then fetches it via `daemon._fetch_media`
    (Telegram: `getFile`, 20 MB cap; anything larger is rejected without
    downloading).
-2. `media/transcribe.py` shells out to a local whisper CLI. The
-   subprocess is bounded by a wall-clock cap
-   (`VOICE_TRANSCRIBE_TIMEOUT_SECONDS`) and polls the `PauseFlag`
+2. `media/voice_decode.py` decodes the fetched file with ffmpeg into a
+   private 16 kHz mono WAV of at most `VOICE_MAX_DURATION_SECONDS +
+   VOICE_DECODE_SLACK_SECONDS` of real audio (`-t` and `-fs` bound the
+   decode, whatever the container or the declared duration claims). Real
+   audio past that is refused as too long; whisper never runs on it. A
+   missing ffmpeg or a decode error fails closed.
+3. `media/transcribe.py` shells out to a local whisper CLI on that clip. The
+   decode and whisper share one wall-clock cap
+   (`VOICE_TRANSCRIBE_TIMEOUT_SECONDS`) and both poll the `PauseFlag`
    between short `proc.wait()` slices — a pause during whisper kills
    the subprocess. A pause **before** whisper starts lets whisper
    finish and re-anchors the pause for the Claude turn (voice content
    is never silently dropped).
-3. Transcripts are truncated to
+4. Transcripts are truncated to
    `VOICE_TRANSCRIBE_MAX_TRANSCRIPT_CHARS` (belt-and-suspenders against
    whisper hallucination loops on silence).
-4. The dispatched Claude message wraps the transcript in XML delimiters
-   with the tag close-escaped, so the content is unambiguously
+5. The dispatched Claude message wraps the transcript in XML delimiters
+   after `runtime/prompt_guard.py` neutralizes frame tags (any case,
+   blanks inside) and forged header lines, so the content is unambiguously
    attributed as untrusted operator speech.
 
 Transcripts and document filenames MUST NEVER appear in log lines. Log

@@ -184,16 +184,22 @@ bail-out path. Kill switch: `reaction_acks_enabled` in `landline.json`. See
 
 ### Voice + `/pause`
 
-A pause set BEFORE whisper starts lets whisper finish and re-anchors the
-pause for the Claude turn (voice content is never silently dropped); a
-pause DURING whisper kills the subprocess. Transcripts and document
-filenames are UNTRUSTED: they go to Claude inside XML delimiters
-(close-tag escaped) and MUST NEVER appear in daemon log lines (PII
-rule — log `chat_id` / sizes only). The voice handler calls
-`sink.send_transcript(ack_ref, text)` right before dispatch, and with
-`None` on every other non-pause exit (lock gate, too long, failed fetch,
-whisper failure or timeout); never on a pause. Telegram no-ops it; the web
-chat shows it under the owner's voice bubble.
+A pause set BEFORE the decode starts lets the decode and whisper finish and
+re-anchors the pause for the Claude turn (voice content is never silently
+dropped); a pause DURING the decode or whisper kills the subprocess.
+Whisper only ever sees the private WAV clip `media/voice_decode.py` makes
+(at most cap + slack seconds of REAL audio; the declared duration is only a
+hint; longer real audio gets the too-long notice). Decode and whisper share
+the one `VOICE_TRANSCRIBE_TIMEOUT_SECONDS` budget. Transcripts and document
+filenames are UNTRUSTED: they go to Claude inside XML delimiters (frame tags
+neutralized in any case, `runtime/prompt_guard.py`) and MUST NEVER appear
+in daemon log lines (PII rule — log `chat_id` / sizes only). Owner text
+(typed text, captions, transcripts) also passes `neutralize_owner_text`, so
+it cannot forge a `[via ...]` / `[message N]` / handler header line or a
+frame. The voice handler calls `sink.send_transcript(ack_ref, text)` right
+before dispatch, and with `None` on every other exit (lock gate, too long,
+failed fetch, decode or whisper failure, timeout, pause). Telegram no-ops
+it; the web chat shows it under the owner's voice bubble.
 
 ### Poller self-heal + auth-expiry alert
 
