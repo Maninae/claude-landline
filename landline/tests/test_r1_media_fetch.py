@@ -97,16 +97,8 @@ class TestR1N7RewrittenSpoolFile:
     def test_r1_n7_a_record_with_a_different_count_starts_over(self):
         from landline.transport.webchat.media_commits import MultiItemCommits
         commits = MultiItemCommits()
-        commits.register("albummsg01.json", 3)
+        identity = (1, 2, 3)
+        assert commits.register("albummsg01.json", identity, 3) == frozenset()
         assert commits.record_commit("albummsg01#1") is False
-        commits.register("albummsg01.json", 1)       # same name, rewritten with one item
-        assert commits.is_committed("albummsg01#1") is False
+        assert commits.register("albummsg01.json", identity, 1) == frozenset()   # rewritten with one item
         assert commits.record_commit("albummsg01#0") is True
-
-    def test_r1_n7_redrain_after_release_keeps_the_record(self):
-        from landline.transport.webchat.media_commits import MultiItemCommits
-        commits = MultiItemCommits()
-        commits.register("albummsg01.json", 3)
-        commits.record_commit("albummsg01#0")
-        commits.register("albummsg01.json", 3)
-        assert commits.is_committed("albummsg01#0") is True

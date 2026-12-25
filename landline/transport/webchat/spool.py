@@ -5,6 +5,7 @@ Layout under the private chat dir (see ``event_log.ensure_chat_dir``)::
     inbound/<epoch_ms 13 digits>-<client_msg_id>.json   one message, mode 0600
     inbound/.tmp/                                       web app's atomic-write staging
     inbound/rejected/                                   one reason+timestamp record per rejected file
+    inbound/.commits/                                   Landline's partial-commit records for album files (``media_commit_store``)
 
 File JSON: ``{"v": 1, "kind": "text"|"pause"|"unlock"|"media", "client_msg_id": str,
 "text": str (text/unlock/media caption, may be ""), "received_at": float,
@@ -31,7 +32,7 @@ import os
 import re
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -69,6 +70,9 @@ SPOOL_FILE_SUFFIX = ".json"
 
 PAUSE_COMMAND = "/pause"
 
+# (st_ino, st_mtime_ns, st_size): tells a rewrite of a spool name from the file already read.
+FileIdentity = Tuple[int, int, int]
+
 
 @dataclass(frozen=True)
 class SpoolMessage:
@@ -82,6 +86,8 @@ class SpoolMessage:
         received_at: web app receive time, epoch seconds.
         user_msg_seq: seq of the ``user_msg`` event the web app appended, or None.
         attachments: the validated uploads of a ``media`` file; empty otherwise.
+        file_identity: ``(st_ino, st_mtime_ns, st_size)`` of the file that was read
+            (None when built by hand); a rewrite of the same name changes it.
     """
 
     filename: str
@@ -91,6 +97,7 @@ class SpoolMessage:
     received_at: float
     user_msg_seq: Optional[int]
     attachments: Tuple[SpoolAttachment, ...] = ()
+    file_identity: Optional[FileIdentity] = None
 
     @property
     def stem(self) -> str:
@@ -183,16 +190,21 @@ def read_and_validate(inbound_dir: Path, filename: str) -> SpoolMessage:
     name_match = SPOOL_FILENAME_PATTERN.fullmatch(filename)
     if name_match is None:
         raise SpoolRejected("bad_filename")
-    raw_bytes = read_private_regular_file(inbound_dir / filename)
+    raw_bytes, identity = read_private_regular_file_with_identity(inbound_dir / filename)
     try:
         payload = json.loads(raw_bytes.decode("utf-8"), parse_constant=reject_json_constant)
     except (UnicodeDecodeError, ValueError):
         raise SpoolRejected("bad_json") from None
-    return validate_payload(filename, name_match.group(2), payload)
+    return replace(validate_payload(filename, name_match.group(2), payload), file_identity=identity)
 
 
 def read_private_regular_file(path: Path) -> bytes:
     """Read at most ``MAX_SPOOL_FILE_BYTES`` from a private regular file (no symlinks)."""
+    return read_private_regular_file_with_identity(path)[0]
+
+
+def read_private_regular_file_with_identity(path: Path) -> Tuple[bytes, FileIdentity]:
+    """``read_private_regular_file`` plus the ``(st_ino, st_mtime_ns, st_size)`` of the open file."""
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -221,7 +233,7 @@ def read_private_regular_file(path: Path) -> bytes:
     raw_bytes = b"".join(chunks)
     if len(raw_bytes) > MAX_SPOOL_FILE_BYTES:
         raise SpoolRejected("oversize")
-    return raw_bytes
+    return raw_bytes, (info.st_ino, info.st_mtime_ns, info.st_size)
 
 
 def validate_payload(filename: str, filename_client_id: str, payload: object) -> SpoolMessage:

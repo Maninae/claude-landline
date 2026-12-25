@@ -10,8 +10,10 @@ for a single file.
 - A file whose rejection itself fails (an unwritable ``inbound/``) is not
   re-read or re-rejected on every loop: ``RejectRetryThrottle`` skips it for
   ``REJECT_RETRY_SECONDS`` and logs it once per name.
-- A ``media`` file maps to one item per attachment; items already committed
-  in this process (a partly committed album after a release) are left out.
+- A ``media`` file maps to one item per attachment. Its identity and FULL item
+  count go to ``register_media_file`` first, which returns the indices already
+  committed for that file version (a partly committed album after a release or
+  a restart); those items are left out.
 - Logs carry counts and kinds only, never text or filenames' content.
 
 Python 3.9, stdlib only.
@@ -19,7 +21,7 @@ Python 3.9, stdlib only.
 
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from landline.runtime.logging import log
 from landline.transport.base import InboundItem
@@ -28,9 +30,13 @@ from landline.transport.webchat.inbound_items import (
     DocumentNameLookup,
     item_from_message,
     items_from_message,
+    split_media_item_id,
 )
 
 REJECT_RETRY_SECONDS = 60.0
+
+# (spool filename, file identity, total item count) -> indices already committed.
+RegisterMediaFile = Callable[[str, Optional[spool.FileIdentity], int], FrozenSet[int]]
 
 
 class RejectRetryThrottle:
@@ -74,7 +80,7 @@ def scan_spool_files(
     is_in_flight: Callable[[str], bool],
     throttle: RejectRetryThrottle,
     document_name_lookup: Optional[DocumentNameLookup] = None,
-    is_item_committed: Optional[Callable[[str], bool]] = None,
+    register_media_file: Optional[RegisterMediaFile] = None,
 ) -> Tuple[List[Tuple[str, InboundItem]], List[str], List[str]]:
     """Read every name not in flight, oldest first.
 
@@ -113,8 +119,12 @@ def scan_spool_files(
             continue
         if spool.is_pause_message(message):
             pause_names.append(name)
+        committed: FrozenSet[int] = frozenset()
+        if message.kind == spool.KIND_MEDIA and register_media_file is not None:
+            committed = register_media_file(name, message.file_identity, len(items))
         for item in items:
-            if is_item_committed is not None and is_item_committed(item.item_id):
+            parsed = split_media_item_id(item.item_id)
+            if parsed is not None and parsed[1] in committed:
                 continue
             found.append((name, item))
     if rejected_count:

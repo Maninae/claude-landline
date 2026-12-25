@@ -68,7 +68,6 @@ from landline.transport.webchat import (
     spool_disposal,
     upkeep,
 )
-from landline.transport.webchat.inbound_items import split_media_item_id
 from landline.transport.webchat.media_commits import MultiItemCommits, spool_filename_for_item
 from landline.transport.webchat.output_lifecycle import OutputLifecycleMixin
 from landline.transport.webchat.privacy_lifecycle import (  # noqa: F401 (re-exported constants)
@@ -139,7 +138,7 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         self._writer_stuck_notified = False
         self._last_writer_stuck_notice_at: Optional[float] = None
         self._reject_throttle = drain_scan.RejectRetryThrottle()
-        self._multi_item_commits = MultiItemCommits()
+        self._multi_item_commits = MultiItemCommits(self.inbound_dir)
 
     @property
     def is_inert(self) -> bool:
@@ -261,17 +260,11 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
         found, pause_names, stale_unlocks = drain_scan.scan_spool_files(
             self.inbound_dir, names, self._is_in_flight, self._reject_throttle,
             document_name_lookup=self._document_name,
-            is_item_committed=self._multi_item_commits.is_committed)
+            register_media_file=self._multi_item_commits.register)
         if self._reject_throttle.first_stale_unlock_notice(stale_unlocks):
             self.sink_for(OWNER_CONVERSATION_ID).send_notice(STALE_UNLOCK_NOTICE, NoticeLevel.WARNING)
         for name in pause_names:
             self._signal_pause_once(name)   # drain can beat the poll thread to a new file
-        item_counts: Dict[str, int] = {}
-        for name, item in found:
-            if split_media_item_id(item.item_id) is not None:
-                item_counts[name] = item_counts.get(name, 0) + 1
-        for name, count in item_counts.items():
-            self._multi_item_commits.register(name, count)   # first drain: nothing committed yet
         with self._lock:
             self._in_flight.update(name for name, _ in found)
         return [item for _, item in found]

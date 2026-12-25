@@ -233,7 +233,7 @@ class TestMultiItemCommit:
         transport.commit_item(items[1])            # the core's commit retry
         assert remaining_spool(chat_dir) == []
 
-    def test_restart_redelivers_the_whole_file(self, chat_dir, transport):
+    def test_restart_redelivers_only_the_uncommitted_items(self, chat_dir, transport):
         write_media_spool_file(chat_dir, "album00013", [photo_attachment(i) for i in range(3)])
         items = transport.drain()
         transport.commit_item(items[0])
@@ -241,7 +241,7 @@ class TestMultiItemCommit:
                                      chat_dir=chat_dir, poll_ms=50)
         restarted._become_active()
         try:
-            assert [item.item_id for item in restarted.drain()] == [item.item_id for item in items]
+            assert [item.item_id for item in restarted.drain()] == [item.item_id for item in items[1:]]
         finally:
             restarted._stop_event.set()
 
