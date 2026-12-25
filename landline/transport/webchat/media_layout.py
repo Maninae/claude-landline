@@ -3,8 +3,10 @@
 The web app (engine ``lib/chat_media_store.py``) owns ``<chat_dir>/media/``;
 Landline only READS it, so these constants mirror that contract:
 
-- ``media/<media_id><ext>`` is the content, ``media/<media_id>.json`` the
-  sidecar (written last, so a sidecar means the content is complete).
+- ``media/<media_id><ext>`` is the content, ``media/<media_id>.meta.json`` the
+  sidecar (written last, so a sidecar means the content is complete). A JSON
+  document's content is ``<media_id>.json``, so the two never collide, and
+  ``.meta.json`` is not an allowed content extension (it can never be fetched).
 - ``media_id`` is 24 lowercase hex characters.
 - Each kind has fixed ``(mime, ext)`` pairs and a size cap (the stored file).
 
@@ -15,7 +17,7 @@ import re
 from typing import Dict, FrozenSet, Tuple
 
 MEDIA_DIRNAME = "media"
-SIDECAR_SUFFIX = ".json"
+SIDECAR_SUFFIX = ".meta.json"
 MEDIA_ID_PATTERN = re.compile(r"[0-9a-f]{24}")
 
 KIND_PHOTO = "photo"

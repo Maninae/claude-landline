@@ -63,6 +63,8 @@ def test_album_document_and_voice_reach_claude(web_daemon, media_caches):   # no
     wait_until(lambda: spool_names(chat_dir) == [], "album commit")
     album_turn = processes[0].user_turns[0]
     assert "Which one is sharper?" in album_turn
+    # Turns are JSON stream lines, so a prompt newline shows as the two characters backslash-n.
+    assert "[via web]\\nWhich one is sharper?" in album_turn and "[via telegram]" not in album_turn
     copied = sorted(os.listdir(str(media_caches["images"])))
     assert len(copied) == 2
     for name in copied:
@@ -79,6 +81,7 @@ def test_album_document_and_voice_reach_claude(web_daemon, media_caches):   # no
     wait_until(lambda: len(processes[0].user_turns) >= 2, "document turn")
     document_turn = processes[0].user_turns[1]
     assert "<document_filename>Budget 2027.csv</document_filename>" in document_turn
+    assert "[via web]\\n" in document_turn
     (copied_doc,) = os.listdir(str(media_caches["files"]))
     assert (media_caches["files"] / copied_doc).read_bytes() == b"a,b\n1,2\n"
 
@@ -90,6 +93,7 @@ def test_album_document_and_voice_reach_claude(web_daemon, media_caches):   # no
         write_media_spool_file(chat_dir, "voicemsg01", [voice], epoch_ms=1797800000004)
         wait_until(lambda: len(processes[0].user_turns) >= 3, "voice turn")
     assert "remind me about the dentist" in processes[0].user_turns[2]
+    assert "[via web]\\n[voice note" in processes[0].user_turns[2]
     wait_until(lambda: spool_names(chat_dir) == [], "voice commit")
     events = read_events(chat_dir)
     transcript_index = next(index for index, event in enumerate(events)

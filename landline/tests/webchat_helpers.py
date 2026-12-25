@@ -130,7 +130,7 @@ def write_media_item(
             "created": time.time(), "origin": "upload", "state": "sent", "client_msg_id": None,
             "duration_s": duration_s, "width": None, "height": None, "name": name,
         }
-        fd = os.open(str(media_dir / (media_id + ".json")), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(str(media_dir / (media_id + ".meta.json")), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             os.write(fd, json.dumps(sidecar).encode("utf-8"))
         finally:

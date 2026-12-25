@@ -427,6 +427,7 @@ Rules:
   documents; `fetch_media` copies from the web app's store. A transport
   may declare `max_video_fetch_bytes` to lift the video handler's 20 MB
   fetch cap (and get its generic failure notice); Telegram does not.
+- Web chat media store layout: content `media/<id><ext>`, sidecar `media/<id>.meta.json` (read only for a document's name, never as content). Every media prompt carries its source tag (`[via web]` / `[via telegram]`) on its first line, same as text.
 - Daemon-initiated output (overflow, internal error, restart
   continuation, stranded `/pause`) goes to `daemon._owner_sink()`, the
   primary transport's owner conversation. Unsolicited Claude output goes

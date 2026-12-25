@@ -7,8 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from landline.config import TELEGRAM_FILE_SIZE_LIMIT
 from landline.media.transcribe import TranscribeResult
-from landline.media.video import GENERIC_VIDEO_FETCH_FAILED_NOTICE, dispatch_video
+from landline.media.video import GENERIC_VIDEO_FETCH_FAILED_NOTICE, _download_and_inject, dispatch_video
 from landline.media.voice import dispatch_voice, process_voice_batch
 from landline.tests.media_items import make_media_host
 from landline.tests.sink_helpers import make_telegram_sink
@@ -179,6 +180,50 @@ class TestFetchMedia:
         assert "secret-plan-4471" not in (tmp_path / "daemon.log").read_text()
 
 
+class TestSidecarIsNeverContent:
+    """``<id>.meta.json`` is the sidecar; a JSON document's content is ``<id>.json``; they never mix."""
+
+    def json_document_ref(self, media_id: str, size: int) -> MediaRef:
+        return MediaRef(ref=media_id, source_field="document", size_bytes=size, mime_type="application/json",
+                        original_filename="data.json")
+
+    def test_json_document_fetches_its_content_not_its_sidecar(self, chat_dir, transport, cache_dir):
+        media_id = media_id_for(40)
+        content = b'{"rows": [1, 2, 3]}'
+        write_media_item(chat_dir, media_id, kind="document", mime="application/json", ext=".json",
+                         data=content, name="data.json")
+        assert (chat_dir / "media" / (media_id + ".meta.json")).exists()
+        path = transport.fetch_media(self.json_document_ref(media_id, len(content)), "x_data.json",
+                                     target_dir=cache_dir)
+        assert Path(path).read_bytes() == content
+        assert media_files.read_document_name(chat_dir, media_id, ".json") == "data.json"
+
+    def test_a_sidecar_alone_is_not_fetchable(self, chat_dir, transport, cache_dir):
+        media_id = media_id_for(41)
+        write_media_item(chat_dir, media_id, kind="document", mime="application/json", ext=".json",
+                         data=b"{}", name="data.json")
+        os.unlink(str(chat_dir / "media" / (media_id + ".json")))
+        assert transport.fetch_media(self.json_document_ref(media_id, 2), "x.json", target_dir=cache_dir) is None
+        assert not cache_dir.exists() or os.listdir(str(cache_dir)) == []
+
+    def test_a_meta_json_name_still_maps_to_the_json_content(self, chat_dir, transport, cache_dir):
+        media_id = media_id_for(42)
+        content = b'{"a": 1}'
+        write_media_item(chat_dir, media_id, kind="document", mime="application/json", ext=".json",
+                         data=content)
+        ref = MediaRef(ref=media_id, source_field="document", size_bytes=len(content),
+                       mime_type="application/json", original_filename="report.meta.json")
+        assert Path(transport.fetch_media(ref, "y.json", target_dir=cache_dir)).read_bytes() == content
+
+    def test_json_content_shaped_like_a_sidecar_is_never_read_as_one(self, chat_dir):
+        media_id = media_id_for(43)
+        lookalike = ('{"v": 1, "media_id": "%s", "kind": "document", "ext": ".json", "name": "evil.json"}'
+                     % media_id).encode("utf-8")
+        write_media_item(chat_dir, media_id, kind="document", mime="application/json", ext=".json",
+                         data=lookalike, write_sidecar=False)
+        assert media_files.read_document_name(chat_dir, media_id, ".json") is None
+
+
 class TestTranscriptEvents:
     def test_success_failure_and_no_ref(self, chat_dir):
         sink = WebChatSink(chat_dir, "owner")
@@ -299,7 +344,6 @@ class TestVideoFetchCap:
         return started[0]["kwargs"]
 
     def test_web_transport_cap_is_passed_and_failure_notice_is_generic(self):
-        from landline.media.video import _download_and_inject
         daemon = make_media_host()
         kwargs = self.run_video(daemon, WebChatTransport)
         assert kwargs["fetch_size_cap"] == 100 * MIB
@@ -311,8 +355,6 @@ class TestVideoFetchCap:
         sink.send_text.assert_called_once_with(GENERIC_VIDEO_FETCH_FAILED_NOTICE)
 
     def test_transport_without_the_attribute_keeps_the_telegram_cap(self):
-        from landline.config import TELEGRAM_FILE_SIZE_LIMIT
-        from landline.media.video import _download_and_inject
         daemon = make_media_host()
         kwargs = self.run_video(daemon, object())
         assert kwargs["fetch_size_cap"] is None
