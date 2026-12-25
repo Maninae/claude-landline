@@ -14,6 +14,12 @@ completions: subagents, `run_in_background` Bash).
   not one message later).
 - A registered handle is ALWAYS completed (result / EOF / read error), so
   dispatch can never wait on a turn the pump has abandoned.
+- Mid-turn fold: a message written to stdin while an unsolicited block is
+  still running tools is consumed INSIDE that block (no new `system/init`
+  follows). Claude Code echoes each stdin message as a `user` event with
+  `isReplay` and our `uuid` when it consumes it; an echo for the pending
+  handle inside an open unsolicited block hands that block to the handle
+  (``_adopt_open_block``). No echo means the next-init rule, unchanged.
 - Attribution race: a background turn in the sub-second window between
   `register_turn` and the dispatched turn's `system/init` can swap handles.
   All text is delivered either way; the burst self-heals. Do NOT counter with
@@ -61,6 +67,9 @@ class TurnHandle:
 
     def __init__(self) -> None:
         self.done = threading.Event()
+        # The ``uuid`` written on this turn's stdin message; Claude Code's
+        # replay echo carries it back. None disables mid-turn adoption.
+        self.message_uuid: Optional[str] = None
         # Session ids observed on init/result events; result-event id wins
         # (mirrors the old reader's precedence).
         self.init_session_id: Optional[str] = None
@@ -106,7 +115,7 @@ class _Block:
     """Pump-thread-only state for one open turn block (init..result)."""
 
     __slots__ = ("handle", "sender", "text_sent_per_msg", "seen_tool_ids",
-                 "routed_any_text", "turn_id", "turn_ended")
+                 "routed_any_text", "turn_id", "turn_ended", "adopted")
 
     def __init__(self, handle: Optional[TurnHandle],
                  sender: Optional[Any]) -> None:
@@ -119,6 +128,9 @@ class _Block:
         # exactly once (``turn_ended``) on whichever path closes the block.
         self.turn_id: Optional[str] = None
         self.turn_ended = False
+        # True once an unsolicited block was handed to a dispatched handle
+        # mid-flight; text routed before that is not on the handle.
+        self.adopted = False
 
 
 class StreamPump:
@@ -322,6 +334,9 @@ class StreamPump:
             # items. When the pending dispatched turn's own tool_result
             # arrives, treat it as OWNED progress so the owned-silence
             # watchdog resets even if no assistant text has streamed yet.
+            if event.get("isReplay") is True:
+                self._adopt_open_block(block, event)
+                return block
             if block is not None and block.handle is not None:
                 self._maybe_bump_owned_on_tool_result(block, event)
             return block
@@ -343,6 +358,52 @@ class StreamPump:
                 self._bump_owned_if_pending(block.handle)
                 return
 
+    def _adopt_open_block(self, block: Optional[_Block], event: Dict) -> None:
+        """Hand an open unsolicited block to the pending handle whose message it just consumed.
+
+        Args:
+            block: the pump's open block, if any.
+            event: a stdin-message echo (`user` event with ``isReplay``).
+
+        - Adopts only on an exact ``uuid`` match with the pending handle and
+          only when the open block is unsolicited. An echo inside the
+          handle's own block is the normal case and changes nothing.
+        - Without this the block's `result` closes as unsolicited and the
+          handle waits for an init that never comes (dispatch hang).
+        - If the handle streams to a different conversation than the block
+          was routing to, the old conversation's turn is flushed and ended
+          and the rest of the block streams to the handle's sender.
+        """
+        if block is None or block.handle is not None:
+            return
+        echoed_uuid = event.get("uuid")
+        if not isinstance(echoed_uuid, str) or not echoed_uuid:
+            return
+        with self._lock:
+            handle = self._pending
+            sender = self._pending_sender
+        if handle is None or handle.message_uuid != echoed_uuid:
+            return
+        log("StreamPump: dispatched message was consumed inside a running "
+            "background turn; that turn now completes the dispatch")
+        if sender is not block.sender:
+            self._flush_block_sender(block)
+            self._end_turn(block)
+            block.sender = sender
+            block.turn_id = None
+            block.turn_ended = False
+            # Per-conversation routing state restarts with the new sender.
+            block.text_sent_per_msg = {}
+            block.routed_any_text = False
+            self._start_turn(block)
+        block.handle = handle
+        block.adopted = True
+        handle.saw_init = True
+        sid = event.get("session_id")
+        if sid:
+            handle.init_session_id = sid
+        self._bump_owned_if_pending(handle)
+
     def _open_block(self, block: Optional[_Block],
                     event: Dict) -> _Block:
         if block is not None:
@@ -362,6 +423,11 @@ class StreamPump:
                 carried = _Block(block.handle, block.sender)
                 carried.turn_id = block.turn_id
                 carried.turn_ended = block.turn_ended
+                if block.adopted:
+                    # Keep the record of text delivered before the handle
+                    # took the block, so the final tail is not sent twice.
+                    carried.adopted = True
+                    carried.text_sent_per_msg = block.text_sent_per_msg
                 block = carried
         else:
             block = self._attribute_block()
@@ -577,6 +643,10 @@ class StreamPump:
         """
         if event.get("num_turns") != 0:
             return False
+        if block.adopted:
+            # The echo proved the message was consumed in THIS block, so no
+            # later init is coming; leaving the handle pending would hang.
+            return False
         if event.get("is_error") is True:
             # An error result always completes the handle, so a dead or
             # pruned session is classified and wiped instead of left pending.
@@ -698,6 +768,13 @@ class StreamPump:
             return
         streamed = "".join(handle.streamed_parts)
         if not streamed.strip():
+            if block.adopted and any(
+                routed.strip() == final.strip()
+                for routed in block.text_sent_per_msg.values()
+            ):
+                # Already delivered before the handle adopted this block.
+                handle.streamed_parts = [final]
+                return
             sender.text(final)
             handle.streamed_parts = [final]
         elif final.startswith(streamed):

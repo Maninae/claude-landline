@@ -753,7 +753,7 @@ class TestRunClaudeStreamingLifecycle:
             },
         ]
 
-        def _feed(_msg):
+        def _feed(_msg, message_uuid=None):
             for event in turn_events:
                 proc.stdout.feed_event(event)
 
@@ -2023,7 +2023,7 @@ class TestF1OwnedSilenceWatchdog:
 
         fake_pc.kill.side_effect = _kill_side_effect
 
-        def _feed_heartbeats(_msg):
+        def _feed_heartbeats(_msg, message_uuid=None):
             def _pump():
                 # Feed background chatter until the watchdog kills us.
                 for _ in range(200):
@@ -2083,7 +2083,7 @@ class TestF1OwnedSilenceWatchdog:
         kill_called = threading.Event()
         fake_pc.kill.side_effect = lambda: kill_called.set()
 
-        def _feed_progressing(_msg):
+        def _feed_progressing(_msg, message_uuid=None):
             def _pump():
                 proc.stdout.feed_event(_init_event("sess-1"))
                 # 10 assistant deltas at 30ms apart = ~300ms of progress.
@@ -2535,7 +2535,7 @@ class TestSilenceWatchdogKillStamps:
         fake_pc.kill.side_effect = _kill_side_effect
 
         if feed_heartbeats:
-            def _feed(_msg):
+            def _feed(_msg, message_uuid=None):
                 def _pump():
                     for _ in range(200):
                         if kill_called.is_set():
@@ -2894,7 +2894,7 @@ class TestZeroTurnResultThroughStreaming:
             proc.stdout.close()
         fake_pc.kill.side_effect = _kill
 
-        def _feed(_msg):
+        def _feed(_msg, message_uuid=None):
             proc.stdout.feed_event({"type": "system", "subtype": "init", "session_id": "sess-1"})
             proc.stdout.feed_event({"type": "result", "subtype": "success", "result": "",
                                     "num_turns": 0, "duration_ms": 40, "session_id": "sess-1"})

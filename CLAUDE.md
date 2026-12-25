@@ -84,6 +84,15 @@ sole-producer contract, usage-stats fsync hazard). The rules:
   immediately.
 - A registered handle is ALWAYS completed (result / EOF / read error) so
   dispatch can never hang.
+- Claude Code consumes a stdin message INSIDE a running turn when that turn
+  still has a tool boundary ahead, so a message dispatched during a
+  background turn may never get its own `init`. The spawn passes
+  `--replay-user-messages` and every dispatched message carries a `uuid`;
+  the echo for the pending handle inside an open unsolicited block hands
+  that block to the handle (`StreamPump._adopt_open_block`). Never drop
+  the flag or the uuid: without them that dispatch hangs until `/pause`
+  or the `CLAUDE_TIMEOUT` kill. An adopted block's `result` always
+  completes the handle, zero-turn shape included.
 - If the pump thread dies while the process lives, respawn the process —
   never spin up a second pump.
 - The final-result tail + turn-boundary flush happen on the pump thread,

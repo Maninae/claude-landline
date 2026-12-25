@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
-from typing import Deque, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from landline.config import (
     CLAUDE,
@@ -98,6 +98,9 @@ class PersistentClaude:
             "--output-format", "stream-json",
             "--input-format", "stream-json",
             "--verbose",
+            # Echo each stdin message on stdout when it is consumed, so the
+            # pump can tell which turn block took a dispatched message.
+            "--replay-user-messages",
         ])
         if is_new:
             new_sid = str(uuid.uuid4())
@@ -185,9 +188,12 @@ class PersistentClaude:
 
             return self._proc
 
-    def send_message(self, text: str) -> None:
+    def send_message(self, text: str, message_uuid: Optional[str] = None) -> None:
         """Write one NDJSON turn on stdin, bounded by
         ``CLAUDE_STDIN_WRITE_TIMEOUT_SECONDS``.
+
+        ``message_uuid`` (a UUID string) rides on the message and comes back
+        on Claude Code's replay echo; the pump matches it to the turn handle.
 
         A full pipe (Claude stopped draining stdin) would freeze the main
         loop here indefinitely — BEFORE the streaming watchdog is armed,
@@ -198,12 +204,15 @@ class PersistentClaude:
         """
         if not self.is_alive or self._proc is None:
             raise RuntimeError("Process not alive")
-        msg = json.dumps({
+        payload_fields: Dict[str, Any] = {
             "type": "user",
             "message": {"role": "user", "content": text},
             "session_id": "",
             "parent_tool_use_id": None,
-        })
+        }
+        if message_uuid:
+            payload_fields["uuid"] = message_uuid
+        msg = json.dumps(payload_fields)
         assert self._proc.stdin is not None
         stdin = self._proc.stdin
         payload = msg + "\n"

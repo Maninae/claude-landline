@@ -22,6 +22,7 @@ with a ``flush()`` boundary. All output goes through the caller's ``Sink``.
 import subprocess
 import threading
 import time
+import uuid
 from typing import Any, Callable, Optional
 
 from landline.claude.types import ClaudeStreamResult
@@ -143,10 +144,13 @@ def run_claude_streaming(
     # Register BEFORE stdin write: the turn's ``system/init`` must never
     # find an empty slot and be mistaken for an unsolicited turn.
     handle = TurnHandle()
+    # One id on both the handle and the stdin message: Claude Code echoes it
+    # when it consumes the message, which is how the pump finds the block.
+    handle.message_uuid = str(uuid.uuid4())
     pump.register_turn(handle, sender)
 
     try:
-        pc.send_message(message)
+        pc.send_message(message, message_uuid=handle.message_uuid)
     except Exception as e:
         log(f"stdin write error: {e}")
         result.error = f"stdin write failed: {e}"

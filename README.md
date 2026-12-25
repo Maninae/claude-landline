@@ -85,7 +85,7 @@ See [`docs/SETUP.md`](docs/SETUP.md) for the full walkthrough. The short version
 
 - **macOS.** Keychain (`security`), launchd, and `osascript` for iMessage alerts are all load-bearing. Portability is out of scope.
 - **Python 3.9+.** The system `python3` is fine. No packages to install, the daemon is standard library only.
-- **Claude Code CLI**, installed and logged in. Landline shells out to `claude -p --input-format stream-json --output-format stream-json` and reads the resulting stream. You need an active Claude subscription (or API-key configuration) with headless jobs allowed.
+- **Claude Code CLI**, installed and logged in. Landline shells out to `claude -p --input-format stream-json --output-format stream-json --replay-user-messages` and reads the resulting stream. You need an active Claude subscription (or API-key configuration) with headless jobs allowed.
 - **A Telegram bot.** Message [@BotFather](https://t.me/BotFather) to create one. Free.
 - **Optional: whisper** on your PATH for voice-note transcription (`brew install openai-whisper`). Documents work without it.
 

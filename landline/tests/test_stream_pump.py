@@ -560,7 +560,7 @@ class TestStreamingIntegrationRegression(unittest.TestCase):
              _result_event("B' reply")],
         ]
 
-        def _feed_next_turn(_msg):
+        def _feed_next_turn(_msg, message_uuid=None):
             for event in turn_scripts.pop(0):
                 proc.stdout.feed_event(event)
 

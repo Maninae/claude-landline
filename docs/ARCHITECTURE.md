@@ -257,8 +257,9 @@ flowchart TD
 
 If a background turn begins in the sub-second window between
 `register_turn` and the dispatched turn's `init`, attribution can swap.
-Stream order is authoritative and the two blocks are indistinguishable
-in-band. All text is still delivered to the sender either way, so
+Stream order is authoritative and the pump does not tell the two blocks
+apart (the stdin echo described under "Mid-turn fold" could, but is used
+only for adoption). All text is still delivered to the sender either way, so
 nothing is lost and nothing hangs; in the common idle case the dispatched
 turn's real output simply arrives as an unsolicited block moments later.
 
@@ -275,6 +276,42 @@ compound-compound rarity.
 **Do NOT "fix" any of this with task-notification counting.** A miscount
 can orphan a dispatched turn (a hang), which is strictly worse than
 cosmetic skew.
+
+### Mid-turn fold (a dispatched message with no block of its own)
+
+Claude Code does not always queue a stdin message until the running turn
+ends. If the running turn still has a tool boundary ahead, it consumes the
+message there and answers it inside that turn: one block, one `result`, no
+new `init`. Dispatch is serialized, so this only happens when the running
+turn is unsolicited (a background-task notification). Under the plain
+next-init rule the block then closes as unsolicited, the reply is delivered,
+and the dispatched handle waits for an `init` that never comes; every later
+message queues behind it until `/pause` or the `CLAUDE_TIMEOUT` kill
+(first seen 2026-12-25).
+
+The pump gets an exact signal instead of guessing:
+
+- `PersistentClaude` spawns with `--replay-user-messages`, and
+  `run_claude_streaming` puts one fresh `uuid` on both the `TurnHandle` and
+  the stdin message.
+- Claude Code echoes each stdin message on stdout (`user` event,
+  `isReplay: true`, same `uuid`) at the moment it consumes it. Background
+  notifications are not echoed and `--resume` does not replay history.
+- An echo matching the pending handle inside an open **unsolicited** block
+  hands the block to the handle (`_adopt_open_block`): its `result` now
+  completes the dispatch. If the handle streams to a different conversation
+  than the block was routing to, the old conversation's turn is flushed and
+  ended first and the rest streams to the handle's sender.
+- An echo inside the handle's own block is the normal case and a no-op. A
+  Claude Code that accepts the flag but sends no echo leaves the next-init
+  rule exactly as it was; one too old to know the flag fails at spawn.
+- An adopted block's `result` always completes the handle, including the
+  zero-turn empty shape that otherwise keeps a handle pending.
+- Usage for an adopted block (the background work before the fold
+  included) is recorded as the dispatched turn's.
+
+This is not task-notification counting: nothing is inferred, the id either
+matches or it does not.
 
 ### Watchdog note
 
