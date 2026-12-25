@@ -444,7 +444,7 @@ class TestDownloadAndInject:
             "<video_path>/tmp/telegram_videos/20260101_family.mp4</video_path>"
             in payload["content"]
         )
-        assert payload["content"].startswith("watch this")
+        assert payload["content"].startswith("[via telegram]\nwatch this")
         # 0o600 file mode.
         mode = os.stat(str(files[0])).st_mode & 0o777
         assert mode == 0o600

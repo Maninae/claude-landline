@@ -176,7 +176,7 @@ class TestDispatchDocument:
         ):
             dispatch_document(daemon, item_from_message(msg, 50))
         prompt_text, _ = daemon._inject_and_dispatch.call_args.args
-        assert prompt_text.startswith("please summarize this")
+        assert prompt_text.startswith("[via telegram]\nplease summarize this")
         assert "[document:" in prompt_text
 
 
@@ -401,8 +401,10 @@ class TestPromptInjectionDelimiterFraming:
         header = prompt_text[:header_end]
         assert "SYSTEM OVERRIDE" not in header
         assert "invoice]" not in header
-        # The outer [document: ...] fragment is a single balanced pair
-        # (bracket count in the header is 1 open / 1 close).
+        # Beyond the leading [via telegram] source tag, the outer
+        # [document: ...] fragment is a single balanced pair.
+        assert header.startswith("[via telegram]\n")
+        header = header[len("[via telegram]\n"):]
         assert header.count("[") == 1
         assert header.count("]") == 1
 
@@ -565,7 +567,7 @@ class TestDispatchDocumentZipBranch:
         ):
             dispatch_document(daemon, item_from_message(msg, 72))
         prompt_text, _ = daemon._inject_and_dispatch.call_args.args
-        assert prompt_text.startswith("unpack and index these")
+        assert prompt_text.startswith("[via telegram]\nunpack and index these")
         assert "<archive_contents>" in prompt_text
 
     def test_ok_empty_extraction_sends_notice_no_dispatch(self, tmp_path):

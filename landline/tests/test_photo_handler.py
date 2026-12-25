@@ -96,7 +96,7 @@ class TestPrompt:
         with patch("landline.media.photo.log_conversation") as conv:
             dispatch_photo_group(daemon, [item])
         text, items = daemon._inject_and_dispatch.call_args.args
-        assert text == "%s sent this image:\n\n[Image saved at: /c/a.jpg]" % USER_NAME
+        assert text == "[via telegram]\n%s sent this image:\n\n[Image saved at: /c/a.jpg]" % USER_NAME
         assert items == [item]
         conv.assert_called_once_with(USER_NAME, "[photo] %s sent this image:" % USER_NAME)
 
@@ -112,7 +112,7 @@ class TestPrompt:
             dispatch_photo_group(daemon, items)
         text, dispatched = daemon._inject_and_dispatch.call_args.args
         assert text == (
-            "first\n\n[Images saved at:\n  - /c/a.jpg\n  - /c/b.jpg\n  - /c/c.jpg]"
+            "[via telegram]\nfirst\n\n[Images saved at:\n  - /c/a.jpg\n  - /c/b.jpg\n  - /c/c.jpg]"
         )
         assert dispatched == items
 
@@ -123,7 +123,7 @@ class TestPrompt:
         with patch("landline.media.photo.log_conversation"):
             dispatch_photo_group(daemon, items)
         text, _ = daemon._inject_and_dispatch.call_args.args
-        assert text.startswith("%s sent 2 images:\n\n" % USER_NAME)
+        assert text.startswith("[via telegram]\n%s sent 2 images:\n\n" % USER_NAME)
 
 
 class TestSkipsAndFailures:
@@ -140,7 +140,7 @@ class TestSkipsAndFailures:
         assert [c.args[1].ref for c in daemon._fetch_media.call_args_list] == ["ok"]
         text, _ = daemon._inject_and_dispatch.call_args.args
         # The oversized item's caption is never read (it was skipped first).
-        assert text.startswith("%s sent this image:" % USER_NAME)
+        assert text.startswith("[via telegram]\n%s sent this image:" % USER_NAME)
 
     def test_all_downloads_fail_clears_commits_then_notices(self):
         daemon = make_media_host()

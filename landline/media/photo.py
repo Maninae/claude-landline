@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, TYPE_CHECKING
 from landline.config import TELEGRAM_FILE_SIZE_LIMIT, USER_NAME
 from landline.media.common import clear_acks, file_timestamp
 from landline.runtime.logging import log
+from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem
 
@@ -90,7 +91,7 @@ def dispatch_photo_group(daemon: "LandlineDaemon", items: List[InboundItem]) -> 
         default_caption = f"{USER_NAME} sent {len(downloaded_paths)} images:"
 
     prompt_caption = caption if caption else default_caption
-    prompt_text = f"{prompt_caption}\n\n{path_section}"
+    prompt_text = prefix_source_tag(f"{prompt_caption}\n\n{path_section}", items)
 
     log(f"Photo prompt: {len(downloaded_paths)} image(s), caption_chars={len(prompt_caption)}")
     log_conversation(USER_NAME, f"[photo] {prompt_caption}")

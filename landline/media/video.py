@@ -49,6 +49,7 @@ from landline.config import (
 from landline.media.common import clear_acks, file_timestamp, format_size, neutralize_for_frame
 from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
+from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem, MediaRef, Sink
 
@@ -243,7 +244,9 @@ def _download_and_inject(
         )
         return
 
-    prompt_text = _build_video_prompt(filename, local_path, file_size, caption)
+    prompt_text = prefix_source_tag(
+        _build_video_prompt(filename, local_path, file_size, caption), [item],
+    )
     inject_path = _write_inject_file(label="video", content=prompt_text, uid_token=uid_token)
     if inject_path is None:
         _send_or_log(

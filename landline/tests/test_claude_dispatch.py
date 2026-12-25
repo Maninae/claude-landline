@@ -375,6 +375,26 @@ class TestClaudeDispatcher:
         assert "[queued message 1]" in sent_text
         assert "[queued message 3]" in sent_text
 
+    def test_backoff_drain_keeps_each_source_tag(self):
+        """Texts tagged before a backoff keep their [via ...] tag once drained."""
+        ft = ClaudeFailureTracker()
+        ft.next_attempt_allowed_at_epoch = 0.0
+        run_mock = MagicMock()
+        r = ClaudeStreamResult()
+        r.streamed_text = "ok"
+        r.session_id = "s"
+        run_mock.return_value = r
+        d = self._make_dispatcher(failure_tracker=ft, run_claude_fn=run_mock)
+        d._backoff_queue.append(("[via telegram]\nqueued while down", d.sink_for("123"), [], []))
+        with patch("landline.claude.dispatch.save_state"), \
+             patch("landline.claude.dispatch.log_conversation"), \
+             patch("landline.claude.dispatch.get_context_percent", return_value=None), \
+             patch("landline.claude.dispatch.read_recent_conversation_history", return_value=""):
+            d.send_to_claude("[via telegram]\ncurrent message", d.sink_for("123"))
+        sent_text = run_mock.call_args[1]["message"]
+        assert "[queued message 1]\n[via telegram]\nqueued while down" in sent_text
+        assert sent_text.count("[via telegram]") == 2
+
     def test_stale_session_retries_fresh(self):
         call_count = [0]
         calls_seen = []
