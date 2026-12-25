@@ -232,8 +232,9 @@ class Sink(Protocol):
     def send_transcript(self, ack_ref: Optional[str], text: Optional[str]) -> None:
         """Show a voice note's transcript under the owner's message; None = transcription failed.
 
-        Called by the voice handler before dispatch (text) or on a failed /
-        timed-out transcription (None); never on a pause. May no-op; never raises.
+        Called by the voice handler before dispatch (text), or with None when
+        the note will not be dispatched (failed, timed out, too long, or paused).
+        May no-op; never raises.
         """
         ...
 
