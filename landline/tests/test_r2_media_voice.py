@@ -137,7 +137,9 @@ class TestR2N11FfmpegReadsOnlyVoiceContainers:
         argv = clip_command("ffmpeg", Path("/in.m4a"), Path("/out.wav"), 185)
         before_input = argv[:argv.index("-i")]
         assert before_input[before_input.index("-protocol_whitelist") + 1] == "file"
-        assert before_input[before_input.index("-format_whitelist") + 1] == "mov,ogg,mp3,wav,aac"
+        demuxers = before_input[before_input.index("-format_whitelist") + 1].split(",")
+        assert {"mov", "ogg", "mp3", "wav", "aac"} <= set(demuxers)   # widened in audit r3 (S4)
+        assert not {"concat", "hls", "dash", "sdp", "rtp", "lavfi", "image2", "ffmetadata"} & set(demuxers)
 
     @needs_ffmpeg
     @pytest.mark.real_voice_decode

@@ -14,8 +14,14 @@ This module makes the real decode the bound, for every transport:
   it (``paused``), a wall-clock cap kills it (``timeout``); a missing ffmpeg is
   ``ffmpeg_missing`` and a decode error ``decode_failed`` (fail closed).
 - ffmpeg may only open plain files (``-protocol_whitelist file``) through the
-  demuxers a voice note needs (``-format_whitelist``, ``VOICE_INPUT_DEMUXERS``):
-  content shaped like a playlist or concat script never makes it read another file.
+  single-file audio demuxers in ``VOICE_INPUT_DEMUXERS`` (``-format_whitelist``):
+  content shaped like a playlist, concat script, manifest or SDP never makes it
+  read another file. The list is wider than ``VOICE_ALLOWED_EXTENSIONS`` on
+  purpose: a Telegram ``audio`` item with another extension (``song.flac``) is
+  cached under a synthesized ``.m4a`` name and ffmpeg picks the demuxer from content.
+- MP4 external data references stay off: ``enable_drefs`` and ``use_absolute_path``
+  keep their ffmpeg default (false). They cannot be set explicitly in this one argv,
+  because ffmpeg refuses a demuxer option the chosen demuxer lacks (every non-mov input).
 - The clip directory is removed when the ``with`` block exits.
 - Whisper resamples to 16 kHz mono itself, so an honest note gives whisper the
   same samples as before.
@@ -42,9 +48,10 @@ CLIP_SAMPLE_RATE_HZ = 16000
 CLIP_BYTES_PER_SECOND = CLIP_SAMPLE_RATE_HZ * 2  # mono s16le
 CLIP_HEADER_ROOM_BYTES = 64 * 1024
 CLIP_FILENAME = "voice.wav"
-# Demuxers for VOICE_ALLOWED_EXTENSIONS (.m4a/.mp4 mov, .ogg/.oga ogg, .mp3/.mpeg mp3, .wav)
-# plus raw ADTS AAC, which some recorders save as .m4a. No playlist, concat or network demuxers.
-VOICE_INPUT_DEMUXERS = "mov,ogg,mp3,wav,aac"
+# Single-file audio demuxers only: no playlist, concat, manifest, image-sequence or network demuxer.
+# mov (.m4a/.mp4/.3gp), ogg, mp3, wav, raw ADTS aac, plus what honest Telegram ``audio``
+# items carry: flac, matroska (.mka/.webm), aiff, caf, asf (.wma), w64, ac3, tta, wv, mpeg (PS), amr.
+VOICE_INPUT_DEMUXERS = "mov,ogg,mp3,wav,aac,flac,matroska,aiff,caf,asf,w64,ac3,tta,wv,mpeg,amr"
 
 
 class BoundedVoiceClip(NamedTuple):
