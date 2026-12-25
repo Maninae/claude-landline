@@ -403,9 +403,9 @@ class TestCoalesceMessages:
         assert tz_abbrev in result
 
     def test_single_message_without_date_omits_brackets(self):
-        """Missing `date` field: result is just the text, no empty `[]` prefix."""
+        """Missing `date` field: only the source tag heads the text, no empty `[]`."""
         result = coalesce_messages([_text_item(1, "hi")])
-        assert result == "hi"
+        assert result == "[via telegram]\nhi"
 
     def test_multiple_messages_with_headers_and_separator(self):
         """N>=2 messages: each gets `[message K]` header, joined by `\\n---\\n`,

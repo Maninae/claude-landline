@@ -32,6 +32,7 @@ from landline.orchestrator.lock_gate import (  # noqa: F401 (re-exported host AP
 from landline.runtime.batch_classifier import classify_items
 from landline.runtime.inject import drain_inject_queue
 from landline.runtime.logging import log
+from landline.runtime.source_tag import source_tag_for_transport
 from landline.runtime.state import log_conversation
 from landline.transport.base import AckState, InboundItem, Sink
 
@@ -291,16 +292,26 @@ def format_received_at(item: InboundItem) -> str:
 
 
 def coalesce_messages(text_items: List[InboundItem]) -> str:
-    """Format one or more texts into a single Claude input."""
+    """Format one or more texts into a single Claude input.
+
+    - One text: ``[via telegram] [<ts>]`` header line, then the text.
+    - Several: each gets ``[message K] [via web] [<ts>]``, joined by ``---``.
+    - The source tag is always present; the timestamp only when known.
+    """
     if len(text_items) == 1:
-        timestamp = format_received_at(text_items[0])
-        text = text_items[0].text or ""
-        return f"[{timestamp}]\n{text}" if timestamp else text
+        item = text_items[0]
+        timestamp = format_received_at(item)
+        header = source_tag_for_transport(item.transport_name)
+        if timestamp:
+            header += f" [{timestamp}]"
+        return f"{header}\n{item.text or ''}"
 
     formatted_parts: List[str] = []
     for message_index, item in enumerate(text_items, 1):
         timestamp = format_received_at(item)
-        header = f"[message {message_index}]" + (f" [{timestamp}]" if timestamp else "")
+        header = (f"[message {message_index}] "
+                  + source_tag_for_transport(item.transport_name)
+                  + (f" [{timestamp}]" if timestamp else ""))
         formatted_parts.append(f"{header}\n{item.text or ''}")
     log(f"Coalesced {len(text_items)} messages into one turn")
     return "\n---\n".join(formatted_parts)

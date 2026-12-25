@@ -169,6 +169,7 @@ every other package is imported from its owning sub-module.
 | `lock.py` | `LockManager` — passphrase, lockout, idle expiry |
 | `batch_classifier.py` | `classify_items` — buckets one batch of `InboundItem`s; unsupported notice, document gate, length cap, RECEIVED acks inline |
 | `usage_stats.py` | Per-day turn / token / notional-cost counters surfaced in `/status` |
+| `source_tag.py` | `[via telegram]` / `[via web]` tag on every owner message's prompt text (text headers, media first line); transcripts and inject reports stay untagged |
 
 ---
 

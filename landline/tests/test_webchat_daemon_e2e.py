@@ -212,6 +212,8 @@ def test_unlock_text_and_pause_round_trip(web_daemon, tmp_path):
     wait_until(lambda: {"client_msg_ids": ["textmsg001"], "state": "done"} in
                [e["meta"] for e in read_events(chat_dir) if e["type"] == "ack"], "done ack")
     assert len(processes) == 1 and "How is the build?" in processes[0].user_turns[0]
+    # The session is told which transport the owner wrote from.
+    assert "[via web]" in processes[0].user_turns[0]
 
     # 3. Pause: request_pause fires for the file; idle, so "(Nothing to pause.)".
     write_spool_file(chat_dir, "pausemsg01", kind="pause", epoch_ms=1797800000003)

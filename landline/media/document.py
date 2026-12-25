@@ -43,6 +43,7 @@ from landline.media.common import clear_acks, file_timestamp, format_size, neutr
 from landline.media.extract import extract_archive
 from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
+from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem
 
@@ -242,7 +243,9 @@ def _dispatch_archive(
         )
         return
 
-    prompt_text = _build_archive_prompt(sanitized, result.extracted_paths, item.text)
+    prompt_text = prefix_source_tag(
+        _build_archive_prompt(sanitized, result.extracted_paths, item.text), [item],
+    )
 
     total_paths = len(result.extracted_paths)
     if total_paths > ARCHIVE_PROMPT_MAX_PATHS:
@@ -330,6 +333,7 @@ def dispatch_document(daemon: "LandlineDaemon", item: InboundItem) -> None:
         prompt_text = f"{caption}\n\n{path_section}"
     else:
         prompt_text = f"{USER_NAME} sent a document:\n\n{path_section}"
+    prompt_text = prefix_source_tag(prompt_text, [item])
 
     # The daemon log stays metadata-only. The sanitized name may go to the
     # 0600 dialogue log, in the same delimited shape as the prompt so a

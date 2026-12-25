@@ -32,6 +32,7 @@ from landline.media.common import clear_acks, file_timestamp
 from landline.media.filenames import safe_basename
 from landline.media.transcribe import transcribe_file
 from landline.runtime.logging import log
+from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem, MediaRef
 
@@ -181,9 +182,10 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
         return
 
     safe_text = result.text.replace("</voice_note>", "</voice_note_escaped>")
-    prompt_text = (
+    prompt_text = prefix_source_tag(
         "[voice note, %s, transcribed locally with whisper]\n"
-        "<voice_note>\n%s\n</voice_note>" % (_format_duration(duration_s), safe_text)
+        "<voice_note>\n%s\n</voice_note>" % (_format_duration(duration_s), safe_text),
+        [item],
     )
 
     log(
