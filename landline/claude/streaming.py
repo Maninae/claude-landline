@@ -23,7 +23,7 @@ import subprocess
 import threading
 import time
 import uuid
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 from landline.claude.types import ClaudeStreamResult
 from landline.config import (
@@ -185,6 +185,11 @@ def run_claude_streaming(
         except Exception as close_err:
             log("watchdog _close_proc_pipes failed: %s" % close_err)
 
+    # Dead-watchdog cause, stamped BEFORE pc.kill(). The kill EOFs stdout and
+    # the pump may complete ``handle`` first (no error, or its own read
+    # error), so ``handle.error`` alone can lose this cause.
+    watchdog_death_errors: List[str] = []
+
     pause_waker: Optional[threading.Event] = None
     pause_waker_thread: Optional[threading.Thread] = None
     if pause_flag is not None:
@@ -283,6 +288,9 @@ def run_claude_streaming(
                 "WATCHDOG THREAD DIED: %r — killing Claude and "
                 "force-completing the pending turn" % watchdog_error
             )
+            watchdog_death_errors.append(
+                f"watchdog thread died: {watchdog_error!r}"
+            )
             try:
                 pc.kill()
             except Exception as kill_err:
@@ -351,6 +359,9 @@ def run_claude_streaming(
                     "watchdog thread is not alive before handle.done — "
                     "force-completing the pending turn"
                 )
+                watchdog_death_errors.append(
+                    "watchdog thread died before completion"
+                )
                 try:
                     pc.kill()
                 except Exception as kill_err:
@@ -377,7 +388,10 @@ def run_claude_streaming(
         if pause_waker is not None:
             pause_waker.set()
 
-    if handle.error is not None:
+    # A turn that already produced its real result is not failed retroactively.
+    if watchdog_death_errors and not handle.saw_result:
+        result.error = watchdog_death_errors[0]
+    elif handle.error is not None:
         result.error = handle.error
 
     sid = handle.result_session_id or handle.init_session_id

@@ -2138,11 +2138,13 @@ class TestF2WatchdogSafety:
     """Watchdog must never silently die; dispatch wait must never block
     forever if the watchdog thread is gone."""
 
-    def test_dispatch_force_completes_when_watchdog_thread_dies(self):
-        """Simulate a watchdog that dies before the pump completes the
-        handle. The dispatch wait's poll loop must detect
-        wd_thread.is_alive() == False and force-complete the handle so
-        the caller returns instead of blocking forever."""
+    def _dispatch_with_dead_watchdog(self, after_kill=None):
+        """Run one dispatch whose watchdog thread is dead on arrival.
+
+        ``after_kill(proc)`` runs inside the fake ``pc.kill()``, so a test
+        can force an interleaving with the pump thread. Returns
+        ``(result, elapsed_seconds, kill_called_event)``.
+        """
         from landline.tests.test_stream_pump import _FakeProc
         import landline.claude.streaming as streaming_mod
 
@@ -2157,7 +2159,12 @@ class TestF2WatchdogSafety:
         fake_pc.get_stderr_tail.return_value = ""
 
         kill_called = threading.Event()
-        fake_pc.kill.side_effect = lambda: kill_called.set()
+        def _fake_kill():
+            kill_called.set()
+            if after_kill is not None:
+                after_kill(proc)
+
+        fake_pc.kill.side_effect = _fake_kill
 
         # Kill the watchdog thread the moment it starts by patching
         # threading.Thread's start to raise ONLY for the watchdog. We
@@ -2213,6 +2220,14 @@ class TestF2WatchdogSafety:
                 elapsed = time.time() - start
         finally:
             proc.stdout.close()
+        return result, elapsed, kill_called
+
+    def test_dispatch_force_completes_when_watchdog_thread_dies(self):
+        """Simulate a watchdog that dies before the pump completes the
+        handle. The dispatch wait's poll loop must detect
+        wd_thread.is_alive() == False and force-complete the handle so
+        the caller returns instead of blocking forever."""
+        result, elapsed, kill_called = self._dispatch_with_dead_watchdog()
 
         assert elapsed < 2.0, (
             "dispatch wait blocked forever when watchdog died — F2b regression "
@@ -2223,6 +2238,33 @@ class TestF2WatchdogSafety:
         )
         # The failure surfaces as an error on the result.
         assert result.error is not None
+        assert "watchdog" in result.error.lower()
+
+    def test_watchdog_death_error_survives_pump_completing_first(self):
+        """Killing Claude EOFs stdout, and the pump then completes the handle
+        itself (no error on a clean EOF). The dead-watchdog cause must still
+        reach ``result.error`` when the pump wins that race (it lost it only
+        intermittently, under full-suite load)."""
+        from landline.claude.pump import get_or_create_pump
+
+        def _pump_wins_race(proc):
+            # A real SIGKILL EOFs the pipe; let the pump finish before the
+            # dispatcher continues.
+            pump_thread = get_or_create_pump(proc)._thread
+            proc.stdout.close()
+            pump_thread.join(timeout=2.0)
+            assert not pump_thread.is_alive()
+
+        result, elapsed, kill_called = self._dispatch_with_dead_watchdog(
+            after_kill=_pump_wins_race,
+        )
+
+        assert elapsed < 2.0
+        assert kill_called.is_set()
+        assert result.error is not None, (
+            "watchdog death was masked as success because the pump completed "
+            "the handle first"
+        )
         assert "watchdog" in result.error.lower()
 
 
