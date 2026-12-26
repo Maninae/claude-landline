@@ -19,11 +19,14 @@ traffic too, and hands it a ``mirror_factory`` (the web chat's ``build_mirror``)
   ``send_transcript`` (voice transcripts ride inline on the owner message).
   ``turn_boundary`` only tells the mirror the current turn id.
 - One direction only: nothing here ever calls the source for the mirror.
+- A mirror factory that raises leaves the source sinks working with mirroring
+  off (``NULL_MIRROR``); it is retried on a later ``sink_for``.
 
 Python 3.9, stdlib only.
 """
 
 import threading
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from landline.runtime.logging import log
@@ -36,6 +39,22 @@ from landline.transport.base import (
     StatusLine,
     TransportHooks,
 )
+
+
+# A mirror factory that raised is retried at most this often (from ``sink_for``).
+MIRROR_FACTORY_RETRY_SECONDS = 60.0
+
+
+class NullMirror:
+    """Stands in while the real mirror could not be built: every call is a no-op."""
+
+    def __getattr__(self, method_name: str) -> Any:
+        if method_name.startswith("__"):
+            raise AttributeError(method_name)
+        return lambda *args, **kwargs: None
+
+
+NULL_MIRROR = NullMirror()
 
 
 class MirroredSink:
@@ -124,6 +143,7 @@ class MirroringTransport:
         self.source = source
         self._mirror_factory = mirror_factory
         self._mirror: Any = None
+        self._factory_failed_at: Optional[float] = None
         self._sinks: Dict[str, MirroredSink] = {}
         self._lock = threading.Lock()
 
@@ -171,16 +191,38 @@ class MirroringTransport:
         inner = self.source.sink_for(conversation_id)
         with self._lock:
             sink = self._sinks.get(conversation_id)
+            mirror = self._current_mirror()
             if sink is not None and sink.inner is inner:
+                sink._mirror = mirror
                 return sink
             if sink is None:
-                if self._mirror is None:
-                    self._mirror = self._mirror_factory()
-                sink = MirroredSink(inner, self._mirror)
+                sink = MirroredSink(inner, mirror)
                 self._sinks[conversation_id] = sink
                 return sink
             sink.inner = inner   # the source rebuilt its sink: keep our stable identity
+            sink._mirror = mirror
             return sink
+
+    def _current_mirror(self) -> Any:
+        """The mirror, built on first use; ``NULL_MIRROR`` while the factory fails (caller holds the lock).
+
+        A failing factory never takes the source sink down: it is logged by class
+        name and retried at most every ``MIRROR_FACTORY_RETRY_SECONDS``.
+        """
+        if self._mirror is not None:
+            return self._mirror
+        now = time.monotonic()
+        if self._factory_failed_at is not None and now - self._factory_failed_at < MIRROR_FACTORY_RETRY_SECONDS:
+            return NULL_MIRROR
+        try:
+            self._mirror = self._mirror_factory()
+        except Exception as factory_error:
+            self._factory_failed_at = now
+            log("mirror could not be built (%s); mirroring off for now" % type(factory_error).__name__)
+            return NULL_MIRROR
+        for sink in self._sinks.values():
+            sink._mirror = self._mirror
+        return self._mirror
 
     def __getattr__(self, name: str) -> Any:
         # Backend extras the core probes for (``max_video_fetch_bytes``, test seams).

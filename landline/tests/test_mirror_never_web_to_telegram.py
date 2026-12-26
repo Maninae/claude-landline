@@ -70,6 +70,10 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
     def __init__(self, recorder: Any, turn_counter: Any) -> None:
         super().__init__(recorder, turn_counter)
         self.prompts: List[str] = []
+        # Real Claude Code orderings (audit captures): events emitted BEFORE the next turn's own
+        # block (a report block that wins the race) and events INSIDE it (a task notification).
+        self.before_next_turn: List[dict] = []
+        self.inside_next_turn: List[dict] = []
 
     def on_stdin_line(self, line: str) -> None:
         payload = json.loads(line)
@@ -82,20 +86,26 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
         current_message = text.rsplit(HISTORY_SEPARATOR, 1)[-1]
         marks = " ".join(MARK_PATTERN.findall(current_message)) or "none"
         turn_number = next(self.turn_counter)
-        for event in self.turn_events(turn_number, marks):
+        before, self.before_next_turn = self.before_next_turn, []
+        inside, self.inside_next_turn = self.inside_next_turn, []
+        events = self.turn_events(turn_number, marks, payload.get("uuid"), text)
+        for event in before + events[:2] + inside + events[2:]:
             self.stdout.put_line(json.dumps(event) + "\n")
         if "WEBMARKTEXTONE" in current_message:
             for event in self.background_block(turn_number):
                 self.stdout.put_line(json.dumps(event) + "\n")
 
-    def turn_events(self, turn_number: int, marks: str) -> List[dict]:
+    def turn_events(self, turn_number: int, marks: str, message_uuid: Any = None, text: str = "") -> List[dict]:
         reply = "echo %d: %s" % (turn_number, marks)
         launch = []
         if "LAUNCH" in marks:   # this turn starts background work (reported later by report_task)
             launch = [{"type": "system", "subtype": "task_started", "task_id": "task-%d" % turn_number,
                        "tool_use_id": "t%d" % turn_number, "description": "background job"}]
+        # Claude Code echoes the consumed stdin message (``--replay-user-messages``) right after init.
+        replay = {"type": "user", "isReplay": True, "uuid": message_uuid,
+                  "message": {"role": "user", "content": text}}
         return [
-            {"type": "system", "subtype": "init", "session_id": golden.GOLDEN_SESSION_ID}] + launch + [
+            {"type": "system", "subtype": "init", "session_id": golden.GOLDEN_SESSION_ID}, replay] + launch + [
             {"type": "assistant", "parent_tool_use_id": None, "message": {
                 "id": "m%d_1" % turn_number, "content": [{"type": "tool_use", "id": "t%d" % turn_number,
                                                           "name": "Bash", "input": {"command": "echo " + marks}}]}},
@@ -106,6 +116,10 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
             {"type": "result", "subtype": "success", "is_error": False, "result": reply,
              "session_id": golden.GOLDEN_SESSION_ID, "num_turns": 2, "duration_ms": 10},
         ]
+
+    @staticmethod
+    def notification(task_id: str) -> dict:
+        return {"type": "system", "subtype": "task_notification", "task_id": task_id, "status": "completed"}
 
     def report_task(self, task_id: str, text: str) -> None:
         """Claude Code's report on finished background work: notification, then an unsolicited block."""
@@ -259,6 +273,34 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     wait_until(lambda: any("WEBMARKTASKREPORT" in (e.get("body") or "") and e["origin"] == "webchat"
                            for e in read_events(chat_dir)), "background report on the web")
 
+    def launch_from_web(client_msg_id: str, mark: str, epoch_ms: int) -> str:
+        write_spool_file(chat_dir, client_msg_id, text="background please " + mark, epoch_ms=epoch_ms)
+        wait_until(lambda: any(mark in prompt for prompt in claude_prompts(subprocess_layer)), mark)
+        wait_until(lambda: spool_names(chat_dir) == [], mark + " committed")
+        turn = next(index for index, prompt in enumerate(claude_prompts(subprocess_layer)) if mark in prompt) + 1
+        return "task-%d" % turn
+
+    def wait_for_web_report(mark: str) -> None:
+        wait_until(lambda: any(mark in (e.get("body") or "") and e["origin"] == "webchat"
+                               for e in read_events(chat_dir)), mark + " on the web")
+
+    process = subprocess_layer.claude_processes[-1]
+    # Real ordering "stream": the web task finishes INSIDE a Telegram turn; the report block follows it.
+    stream_task = launch_from_web("weblaunch2", "WEBMARKLAUNCHSTREAM", 1797800000011)
+    process.inside_next_turn = [process.notification(stream_task)]
+    golden.feed_updates(harness, [telegram_update(505, "tg streaming TGMARKSTREAM")])
+    for event in process.background_block(0, "stream report WEBMARKSTREAMREPORT"):
+        process.stdout.put_line(json.dumps(event) + "\n")
+    wait_for_web_report("WEBMARKSTREAMREPORT")
+    # Real ordering "race": the task finishes, a Telegram message is written at once, and the
+    # report block (no echo) comes before the message's own block.
+    race_task = launch_from_web("weblaunch3", "WEBMARKLAUNCHRACE", 1797800000012)
+    process.stdout.put_line(json.dumps(process.notification(race_task)) + "\n")
+    time.sleep(0.2)
+    process.before_next_turn = process.background_block(0, "race report WEBMARKRACEREPORT")
+    golden.feed_updates(harness, [telegram_update(506, "tg racing TGMARKRACE")])
+    wait_for_web_report("WEBMARKRACEREPORT")
+
     # Web command, /pause, and an unlock attempt while unlocked.
     write_spool_file(chat_dir, "webcmd0001", text="/bogus WEBMARKCOMMAND", epoch_ms=1797800000007)
     write_spool_file(chat_dir, "webpause01", kind="pause", epoch_ms=1797800000008)
@@ -308,13 +350,14 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     web_events_text = json.dumps(read_events(chat_dir))
     for mark in ("WEBMARKTEXTONE", "WEBMARKCAPTION", "WEBMARKTRANSCRIPT", "WEBMARKDOCNAME",
                  "WEBMARKDOCCAPTION", "WEBMARKBACKGROUND", "WEBMARKBURST0", "WEBMARKTASKREPORT",
-                 "WEBMARKRESTART"):
+                 "WEBMARKRESTART", "WEBMARKSTREAMREPORT", "WEBMARKRACEREPORT"):
         assert mark in web_events_text, mark
     # ...and none of it, nor any web-side text, ever reached the Telegram wire.
     assert "WEBMARK" not in wire, sorted(set(re.findall(r"WEBMARK[A-Z0-9]+", wire)))
     assert "Unknown command" not in wire   # the reply to the web command stayed on the web
     # The daemon-initiated owner-sink paths did use Telegram (so they were exercised).
     assert "TGMARKRESTART" in wire and "dropped 1" in wire
+    assert "TGMARKSTREAM" in wire and "TGMARKRACE" in wire   # the Telegram turns themselves answered there
     assert "refused writes for over 30 seconds" in wire
     # Positive control: Telegram traffic is mirrored into the web log with origin "telegram".
     events = read_events(chat_dir)

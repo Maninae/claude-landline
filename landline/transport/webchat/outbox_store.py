@@ -113,9 +113,11 @@ def _reject_constant(name: str) -> None:
 def _parse_record(line: bytes) -> Optional[Dict[str, Any]]:
     try:
         record = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None   # a deeply nested line raises RecursionError: skipped like any malformed line
+    if not isinstance(record, dict) or not isinstance(record.get("type"), str):
         return None
-    if not isinstance(record, dict):
+    if "origin" in record and not isinstance(record["origin"], str):
         return None
     if "origin" in record:
         if record["origin"] not in MIRROR_RECORD_ORIGINS or record.get("type") not in MIRROR_RECORD_TYPES:

@@ -460,12 +460,17 @@ Rules:
   dispatch by `batch.record_turn_route`), falling back to the owner sink only
   when that transport is not running. A background task's report goes to the
   turn that launched it (`system/task_started` task id -> that block's
-  sender; a terminal `task_notification` BETWEEN blocks routes the next
-  block, which always claims or drops it; mixed conversations prefer the
-  non-Telegram one, else the idle route); other unsolicited output goes to
-  the last dispatched sink (`pump.set_idle_route`). Both are best effort, not
-  a privacy boundary. A restart run by background work continues in the last
-  dispatched conversation (documented limit).
+  sender; a terminal `task_notification` between blocks or inside another
+  conversation's block routes the next block, which always claims or drops
+  it, and opens as the report even with a dispatch pending once this process
+  has echoed; mixed conversations prefer the non-Telegram one, else the idle
+  route); other unsolicited output goes to the last dispatched sink
+  (`pump.set_idle_route`). Best effort, never a privacy boundary: a task
+  folded into another conversation's running turn is reported in that turn,
+  and one Claude session serves both transports (docs/transport.md). A
+  restart run by background work continues in the last dispatched
+  conversation (documented limit); a continuation kept across a locked start
+  pins its route.
 - Do not change `transport/base.py` without updating `docs/transport.md`
   and both transports' tests.
 - NEVER edit `tests/golden/telegram_wire_v1.json` or re-record it to make

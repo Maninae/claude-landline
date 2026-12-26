@@ -6,7 +6,8 @@
   transport runs. Only an unknown route, or one whose transport is not
   running, falls back to the primary transport's owner conversation, so a
   restart asked for in the web chat never continues on Telegram while the
-  web chat runs.
+  web chat runs. A continuation kept across a locked start pins that route
+  (``state["restart_continuation_route"]``) so later turns cannot move it.
 - State writes go through ``daemon._persist_state`` (the daemon owns saving).
 """
 
@@ -20,6 +21,21 @@ from landline.runtime.logging import log
 _FAILURE_COUNT_KEY = "restart_continuation_failure_count"
 
 
+# The route a continuation kept across a locked start still answers (later turns move the last route).
+PINNED_CONTINUATION_ROUTE_KEY = "restart_continuation_route"
+
+
+def pin_continuation_route(daemon) -> None:
+    """Keep the requesting turn's route with a continuation that has to wait (locked start)."""
+    if daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY) or not daemon.state.get(LAST_TURN_ROUTE_KEY):
+        return
+    daemon.state[PINNED_CONTINUATION_ROUTE_KEY] = dict(daemon.state[LAST_TURN_ROUTE_KEY])
+    try:
+        daemon._persist_state()
+    except Exception as save_error:
+        log("Restart continuation: route pin not saved: %s" % type(save_error).__name__)
+
+
 def continuation_sink(daemon):
     """The sink the continuation replies on (rules in the module docstring).
 
@@ -27,7 +43,7 @@ def continuation_sink(daemon):
       used only when it is that transport's owner conversation (every
       conversation a transport serves is its owner's), else its owner one.
     """
-    route = daemon.state.get(LAST_TURN_ROUTE_KEY)
+    route = daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY) or daemon.state.get(LAST_TURN_ROUTE_KEY)
     transport = None
     if isinstance(route, dict) and isinstance(route.get("transport"), str):
         transport = daemon._transports.get(route["transport"])
@@ -85,6 +101,7 @@ def handle_restart_continuation(daemon) -> None:
             "Restart continuation skipped — session locked; "
             "will retry on next unlock/restart"
         )
+        pin_continuation_route(daemon)
         return
     log("Restart continuation: injecting message to Claude")
     try:
@@ -141,6 +158,11 @@ def handle_restart_continuation(daemon) -> None:
                 )
             )
         raise
+    if daemon.state.pop(PINNED_CONTINUATION_ROUTE_KEY, None) is not None:
+        try:
+            daemon._persist_state()
+        except Exception:
+            pass
     # Dispatch succeeded — reset the failure counter and unlink. Failure to
     # unlink is benign (next restart overwrites-then-unlinks; payload already
     # delivered).

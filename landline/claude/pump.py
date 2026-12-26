@@ -20,14 +20,28 @@ completions: subagents, `run_in_background` Bash).
   `isReplay` and our `uuid` when it consumes it; an echo for the pending
   handle inside an open unsolicited block hands that block to the handle
   (``_adopt_open_block``). No echo means the next-init rule, unchanged.
-- Background routing: ``system/task_started`` (``task_id``) inside a block
-  records that block's sender; a terminal ``system/task_notification`` for a
-  recorded task arriving BETWEEN blocks sends the next unsolicited block to
-  it, so a background result reports to the conversation that launched the
-  work, not whichever dispatched last. The route is claimed or dropped by
-  the very next block; a report on tasks from several conversations goes to
-  the single non-Telegram one, else the idle route. No record: the idle
-  route (last dispatched) as before. Best effort, not a privacy boundary.
+- Background routing (orderings captured from the real CLI): ``system/task_started``
+  (``task_id``) inside a block records that block's sender. A terminal
+  ``system/task_notification`` for a recorded task, arriving between blocks
+  or inside ANOTHER conversation's block, queues that sender for the next
+  block: Claude Code then reports in a separate block after the current one.
+  The next block always claims or drops the queue (never sticky); a report
+  on tasks from several conversations goes to the single non-Telegram one,
+  else the idle route. No record: the idle route (last dispatched).
+- Report-first race: a task finishing just before a dispatch is reported
+  FIRST, in a block without our echo, and the message gets its own block
+  after it. So when a report is queued for another conversation and this
+  process has echoed before, the next ``init`` opens as that report; if the
+  echo shows up in it instead, ``_adopt_open_block`` hands it back to the
+  dispatched turn (text before the echo stays with the report's sender).
+  Without any echo seen, the old rule (pending handle takes the init) holds.
+- Fold limit (inherent): a task finishing while another conversation's turn
+  is running tools is FOLDED into that turn by Claude Code (a
+  ``<task-notification>`` replay, no report block); its result can only
+  appear in that turn's reply. More generally one Claude session serves
+  both transports, so a Telegram reply can carry anything Claude knows from
+  web turns. Routing is best effort, never a privacy boundary; the only
+  full fix is a session per transport.
 - Attribution race: a background turn in the sub-second window between
   `register_turn` and the dispatched turn's `system/init` can swap handles.
   All text is delivered either way; the burst self-heals. Do NOT counter with
@@ -57,9 +71,10 @@ import json
 import secrets
 import threading
 import time
+import re
 import weakref
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from landline.runtime.logging import log
 from landline.claude.tool_status import _extract_text_blocks, _format_tool_status
@@ -68,8 +83,23 @@ from landline.claude.tool_status import _extract_text_blocks, _format_tool_statu
 MAX_TRACKED_TASKS = 256
 # task_notification statuses after which Claude Code reports on the task.
 TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
+# Claude Code's replay of a finished task folded into the running turn.
+TASK_NOTIFICATION_TAG = "<task-notification>"
+TASK_ID_PATTERN = re.compile(r"<task-id>\s*([^<\s]{1,200})\s*</task-id>")
 # One report covering tasks from several conversations prefers a conversation NOT on these.
 LESS_PRIVATE_TRANSPORTS = frozenset({"telegram"})
+
+
+def replay_text(event: Dict) -> str:
+    """The text of a ``user`` replay event (string content or text blocks), "" when absent."""
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(part.get("text", "") for part in content
+                        if isinstance(part, dict) and isinstance(part.get("text"), str))
+    return ""
 
 
 class TurnHandle:
@@ -169,7 +199,9 @@ class StreamPump:
         # Background work -> the sender of the turn that launched it (pump thread only).
         self._task_senders: "OrderedDict[str, Any]" = OrderedDict()
         # Senders of tasks that finished BETWEEN blocks; claimed (or dropped) by the next block.
-        self._finished_task_senders: List[Any] = []
+        self._finished_task_senders: List[Tuple[str, Any]] = []   # (task_id, sender)
+        # True once Claude Code echoed one of our dispatched messages on this process (pump thread).
+        self._echo_seen = False
         self._read_error: Optional[str] = None
         self._init_anomaly_logged = False
         self._thread = threading.Thread(
@@ -355,6 +387,7 @@ class StreamPump:
             # arrives, treat it as OWNED progress so the owned-silence
             # watchdog resets even if no assistant text has streamed yet.
             if event.get("isReplay") is True:
+                self._note_replay(block, event)
                 self._adopt_open_block(block, event)
                 return block
             if block is not None and block.handle is not None:
@@ -376,10 +409,13 @@ class StreamPump:
           (the launching turn, dispatched or unsolicited); at most
           ``MAX_TRACKED_TASKS`` remembered, oldest dropped.
         - A terminal ``task_notification`` (completed / failed / stopped) for a
-          remembered task forgets it; only when it arrives BETWEEN blocks does
-          it also queue that sender for the next block (``_report_sender``).
-          Inside a block (a foreground subagent, a task done mid-turn) it
-          routes nothing, so no route outlives the turn. Unknown tasks and
+          remembered task forgets it, and queues its sender for the NEXT block
+          (``_report_sender``) when it arrives between blocks or inside a block
+          of ANOTHER conversation (Claude Code then reports in a separate
+          block after this one). Inside its own sender's block (a foreground
+          subagent) it routes nothing. A ``<task-notification>`` replay folded
+          into the running turn removes the queued entry (``_note_replay``).
+          The next block always claims or drops the queue. Unknown tasks and
           other statuses change nothing (idle route: last dispatched).
         """
         task_id = event.get("task_id")
@@ -396,8 +432,30 @@ class StreamPump:
                 self._task_senders.popitem(last=False)
         elif subtype == "task_notification" and event.get("status") in TERMINAL_TASK_STATUSES:
             sender = self._task_senders.pop(task_id, None)
-            if sender is not None and block is None:
-                self._finished_task_senders.append(sender)
+            if sender is not None and (block is None or block.sender is not sender):
+                self._finished_task_senders.append((task_id, sender))
+
+    def _note_replay(self, block: Optional[_Block], event: Dict) -> None:
+        """Bookkeeping for a ``user`` replay: our message's echo, or a task folded into the turn.
+
+        - The echo of a dispatched message (its ``uuid``) proves this process
+          echoes, which the report-first rule in ``_attribute_block`` needs.
+        - A ``<task-notification>`` replay means Claude Code reports the task
+          INSIDE the running turn (no separate report block): drop its queued
+          route so it cannot claim a later, unrelated block.
+        """
+        echoed_uuid = event.get("uuid")
+        with self._lock:
+            pending = self._pending
+        for handle in (pending, block.handle if block is not None else None):
+            if handle is not None and isinstance(echoed_uuid, str) and echoed_uuid == handle.message_uuid:
+                self._echo_seen = True
+        text = replay_text(event)
+        if TASK_NOTIFICATION_TAG not in text:
+            return
+        folded = set(TASK_ID_PATTERN.findall(text))
+        self._finished_task_senders = [
+            (task_id, sender) for task_id, sender in self._finished_task_senders if task_id not in folded]
 
     def _report_sender(self) -> Optional[Any]:
         """The sender for an unsolicited block reporting on tasks that finished between blocks, or None.
@@ -408,7 +466,7 @@ class StreamPump:
           idle route). Routing is a best effort, not a privacy boundary.
         """
         distinct: List[Any] = []
-        for sender in self._finished_task_senders:
+        for _, sender in self._finished_task_senders:
             if not any(sender is seen for seen in distinct):
                 distinct.append(sender)
         if len(distinct) == 1:
@@ -524,7 +582,13 @@ class StreamPump:
             idle_route = self._idle_route
         report_sender = self._report_sender()
         self._finished_task_senders = []   # every new block claims or drops it: never sticky
-        if handle is not None:
+        if handle is not None and report_sender is not None and report_sender is not sender and self._echo_seen:
+            # A task finished just before this dispatch: Claude Code reports on it FIRST, in a
+            # block without our echo. Open it as the report; if the echo shows up instead,
+            # ``_adopt_open_block`` hands the block to the dispatched turn.
+            log("StreamPump: a background report may precede the dispatched turn; opening it as the report")
+            block = _Block(None, report_sender)
+        elif handle is not None:
             block = _Block(handle, sender)
         elif report_sender is not None:
             # A finished background task reports to the turn that launched it.

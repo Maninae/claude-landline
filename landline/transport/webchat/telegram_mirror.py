@@ -23,6 +23,9 @@ Telegram call returned. Nothing here can reach Telegram: it only queues events.
   ``MIRROR_ID_MEMORY`` ids are remembered; a restart may at worst repeat one).
 - Photos are copied into the media store synchronously before the event is
   queued (``mirror_media``); every other attachment has ``media_id: null``.
+- Bounded share of the writer: once ``MIRROR_MAX_PENDING_WRITES`` web
+  writes are queued (the log refuses writes), mirrored events are dropped
+  with one log line per streak; Telegram delivery is never affected.
 - Logs carry counts, kinds and class names only, never text or names.
 
 Python 3.9, stdlib only.
@@ -43,6 +46,9 @@ from landline.transport.webchat.bodies import encodable, split_body, status_line
 
 MIRROR_EVENT_ORIGIN = "telegram"
 MIRROR_ID_MEMORY = 2000
+# Past this many queued web writes, mirrored events are dropped (Telegram already delivered
+# them); web events are never dropped. One log line per streak.
+MIRROR_MAX_PENDING_WRITES = 2000
 MAX_TRANSCRIPT_CHARS = 8000
 LOCK_STATE_UNLOCKED = "unlocked"
 ATTACHMENT_KINDS = frozenset({"photo", "voice", "video", "document"})
@@ -107,6 +113,7 @@ class TelegramMirror:
         self._turn_ids: Dict[str, Optional[str]] = {}
         self._mirrored_ids: Set[str] = set()
         self._mirrored_order: Deque[str] = collections.deque()
+        self._dropping = False
 
     # Gates
 
@@ -121,6 +128,15 @@ class TelegramMirror:
             return False
 
     def _queue(self, event_type: str, **fields: Any) -> None:
+        """Queue on the web writer, unless it is already deep (then drop: the web log is stuck)."""
+        if self._owner_sink.writer.pending_count >= MIRROR_MAX_PENDING_WRITES:
+            if not self._dropping:
+                self._dropping = True
+                log("webchat mirror: web writer backed up; dropping mirrored events until it drains")
+            return
+        if self._dropping:
+            self._dropping = False
+            log("webchat mirror: web writer drained; mirroring again")
         self._owner_sink.queue_event(event_type, fields, origin=MIRROR_EVENT_ORIGIN)
 
     def _turn_id(self, conversation_key: str) -> Optional[str]:

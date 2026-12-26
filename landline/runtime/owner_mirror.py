@@ -15,6 +15,7 @@ a passphrase, or an UNSUPPORTED item.
 Python 3.9, stdlib only.
 """
 
+import re
 from typing import Optional, Sequence
 
 from landline.config import CUSTOM_COMMANDS
@@ -24,7 +25,8 @@ from landline.transport.base import InboundItem, MirroredAttachment, MirroredOwn
 
 # A command word containing one of these never has its argument mirrored, even if configured.
 SECRET_COMMAND_WORD_FRAGMENTS = ("unlock", "pass")
-MAX_MIRRORED_COMMAND_WORD_CHARS = 64
+# "/" + name (+ "@bot"); anything after it that is not whitespace is never part of the word.
+COMMAND_WORD_PATTERN = re.compile(r"/([A-Za-z0-9_]{0,64})(@[A-Za-z0-9_]{1,64})?")
 
 # mirror_id prefix per source transport (the dedupe key the web chat stores).
 MIRROR_ID_PREFIX_BY_TRANSPORT = {
@@ -66,22 +68,33 @@ def mirror_text_item(daemon, item: InboundItem) -> None:
 def mirrored_command_text(text: Optional[str]) -> str:
     """The command line as mirrored: in full only for a known command whose word looks safe.
 
-    - Known: a router built-in (``/new`` ``/status`` ``/context`` ``/doctor``)
-      or a configured custom command. Anything else (a typo, the retired
-      ``/unlock <passphrase>`` habit) mirrors only its command word.
-    - A word containing ``unlock`` or ``pass`` never mirrors its argument.
-    - ``/pause`` is not routed here, so it mirrors as the bare word too.
+    - The word is only the leading ``/[A-Za-z0-9_]+`` (plus an ``@name``), so
+      ``/unlock:pw``, ``/unlockpw`` or a zero-width joiner never carry text along.
+    - A word containing ``unlock`` or ``pass`` is cut right after that
+      fragment and never mirrors anything else (``/unlockpw`` -> ``/unlock``).
+    - The argument is mirrored only for a router built-in (``/new`` ``/status``
+      ``/context`` ``/doctor``) or a configured custom command, written
+      without ``@name`` and followed by whitespace. Anything else (a typo, the
+      retired ``/unlock <passphrase>`` habit, ``/pause``) is the word alone.
     """
     stripped = (text or "").strip()
-    parts = stripped.split(None, 1)
-    if not parts:
+    if not stripped:
         return ""
-    word = parts[0][:MAX_MIRRORED_COMMAND_WORD_CHARS]
-    lowered = word.lower()
-    known = lowered in ROUTED_BUILTIN_COMMANDS or lowered in CUSTOM_COMMANDS
-    if len(parts) == 1 or not known or any(fragment in lowered for fragment in SECRET_COMMAND_WORD_FRAGMENTS):
-        return word
-    return stripped
+    match = COMMAND_WORD_PATTERN.match(stripped)
+    if match is None:
+        return "/"
+    name, bot_suffix = match.group(1), match.group(2) or ""
+    lowered = name.lower()
+    for fragment in SECRET_COMMAND_WORD_FRAGMENTS:
+        at = lowered.find(fragment)
+        if at >= 0:
+            return "/" + name[:at + len(fragment)]
+    word = "/" + name + bot_suffix
+    rest = stripped[match.end():]
+    known = ("/" + lowered) in ROUTED_BUILTIN_COMMANDS or ("/" + lowered) in CUSTOM_COMMANDS
+    if known and not bot_suffix and rest[:1].isspace():
+        return stripped
+    return word
 
 
 def mirror_command_item(daemon, item: InboundItem) -> None:

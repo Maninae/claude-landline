@@ -386,7 +386,8 @@ def test_configured_commands_naming_unlock_or_pass_never_mirror_arguments(mirror
             make_item(3, kind=InboundKind.COMMAND, text="/unlockdoor 1234"),
             make_item(4, kind=InboundKind.COMMAND, text="/passcode 9999"),
         ])
-    assert [m.text for m in mirror.owner_messages()] == ["/maple dailies", "/setpass", "/unlockdoor", "/passcode"]
+    # Cut right after the fragment (audit r1 n1): nothing past "unlock" / "pass" is ever mirrored.
+    assert [m.text for m in mirror.owner_messages()] == ["/maple dailies", "/setpass", "/unlock", "/pass"]
 
 
 def test_a_locked_voice_batch_never_reaches_the_mirror_hook(mirrored_core):

@@ -272,16 +272,21 @@ def record_turn_route(daemon, sink: Sink) -> None:
 
     A restart requested from inside the turn (Claude runs the deploy script)
     kills the daemon mid-turn; the continuation then replies in this
-    conversation (``restart.continuation_sink``). Saved only when it changed;
-    a failed save is logged and never blocks the turn.
+    conversation (``restart.continuation_sink``). Saved only when it differs
+    from the last route that was SAVED (``daemon._saved_turn_route``), so a
+    failed save is retried at the next dispatch; a failure is logged and
+    never blocks the turn.
     """
     try:
         route = {"transport": str(sink.transport_name), "conversation_id": str(sink.conversation_id)}
-        if daemon.state.get(LAST_TURN_ROUTE_KEY) == route:
-            return
         daemon.state[LAST_TURN_ROUTE_KEY] = route
-        if not daemon._persist_state():
-            log("Turn route not saved (state write failed)")
+        if getattr(daemon, "_saved_turn_route", None) == route:
+            return
+        if daemon._persist_state():
+            daemon._saved_turn_route = dict(route)
+        else:
+            daemon._saved_turn_route = None
+            log("Turn route not saved (state write failed); retrying at the next dispatch")
     except Exception as route_error:
         log("Turn route not recorded: %s" % type(route_error).__name__)
 
