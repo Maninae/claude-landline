@@ -94,10 +94,9 @@ def process_voice_batch(daemon: "LandlineDaemon", items: List[InboundItem]) -> N
 def _send_transcript(daemon: "LandlineDaemon", item: InboundItem, text: Optional[str]) -> None:
     """``Sink.send_transcript`` for ``item``; a sink without it, or any error, is ignored.
 
-    Also the voice mirror point: a mirroring sink gets the owner's voice message
-    once, transcript inline (None = failed); the mirror dedupes by item.
+    Never mirrors: the lock-gate exits call this too, and the mirror hooks run
+    only after the gate (``_bail`` and the success path call ``mirror_voice_item``).
     """
-    mirror_voice_item(daemon, item, text)
     try:
         send_transcript = getattr(daemon._sink_for_item(item), "send_transcript", None)
         if send_transcript is not None:
@@ -129,7 +128,8 @@ def _voice_filename(media: MediaRef) -> str:
 
 
 def _bail(daemon: "LandlineDaemon", item: InboundItem, notice: Optional[str]) -> None:
-    """Send ``notice`` (if any), mark the transcript failed, clear 👀, commit."""
+    """Send ``notice`` (if any), mark the transcript failed, clear 👀, commit (after the lock gate)."""
+    mirror_voice_item(daemon, item, None)
     _send_transcript(daemon, item, None)
     if notice is not None:
         daemon._sink_for_item(item).send_text(notice)
@@ -270,6 +270,7 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
         USER_NAME, "[voice] (%ds, %d chars)" % (duration_s, len(result.text)),
     )
 
+    mirror_voice_item(daemon, item, result.text)
     _send_transcript(daemon, item, result.text)
     # Acks only this voice item: an earlier failure in the batch keeps its own.
     daemon._inject_and_dispatch(prompt_text, [item])

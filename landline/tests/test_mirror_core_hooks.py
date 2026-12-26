@@ -117,7 +117,7 @@ def test_commands_and_pause_are_mirrored_before_their_reply(mirrored_core):
     daemon._pause_requested.request_pause()
     daemon._process_item_batch([make_item(2, kind=InboundKind.PAUSE, text="/pause")])
     messages = mirror.owner_messages()
-    assert [(m.text, m.is_command) for m in messages] == [("/bogus arg", True), ("/pause", True)]
+    assert [(m.text, m.is_command) for m in messages] == [("/bogus", True), ("/pause", True)]
     order = [method for method, _, _ in mirror.calls if method in ("owner_message", "text")]
     assert order == ["owner_message", "text", "owner_message", "text"]
 
@@ -354,3 +354,50 @@ def test_a_rebuilt_source_sink_keeps_the_wrapper_identity():
     source.sinks.clear()   # the source hands out a new object next time
     second = wrapped.sink_for("c")
     assert first is second and first.inner is source.sinks["c"]
+
+
+# Round 3 (review M1 + voice nit): command arguments and the lock gate.
+
+@pytest.mark.parametrize("typed, mirrored", [
+    ("/unlock correct-horse-battery", "/unlock"),          # reserved passphrase verb: never its argument
+    ("/UNLOCK   hunter2", "/UNLOCK"),
+    ("/bogus some words", "/bogus"),                       # unknown command: the word only
+    ("/status", "/status"),
+    ("/doctor the disk is full", "/doctor the disk is full"),
+    ("/pause right now", "/pause"),
+])
+def test_command_arguments_are_mirrored_only_for_known_safe_commands(mirrored_core, typed, mirrored):
+    daemon, _, mirror, _ = mirrored_core
+    unlock(daemon)
+    kind = InboundKind.PAUSE if typed.lower().startswith("/pause") else InboundKind.COMMAND
+    daemon._process_item_batch([make_item(1, kind=kind, text=typed)])
+    assert [(m.text, m.is_command) for m in mirror.owner_messages()] == [(mirrored, True)]
+
+
+def test_configured_commands_naming_unlock_or_pass_never_mirror_arguments(mirrored_core):
+    daemon, _, mirror, _ = mirrored_core
+    unlock(daemon)
+    custom = {"/maple": "/x/maple.sh", "/setpass": "/x/p.sh", "/unlockdoor": "/x/u.sh", "/passcode": "/x/c.sh"}
+    with patch("landline.runtime.owner_mirror.CUSTOM_COMMANDS", custom), \
+            patch("landline.runtime.commands.CUSTOM_COMMANDS", custom):
+        daemon._process_item_batch([
+            make_item(1, kind=InboundKind.COMMAND, text="/maple dailies"),
+            make_item(2, kind=InboundKind.COMMAND, text="/setpass s3cret"),
+            make_item(3, kind=InboundKind.COMMAND, text="/unlockdoor 1234"),
+            make_item(4, kind=InboundKind.COMMAND, text="/passcode 9999"),
+        ])
+    assert [m.text for m in mirror.owner_messages()] == ["/maple dailies", "/setpass", "/unlockdoor", "/passcode"]
+
+
+def test_a_locked_voice_batch_never_reaches_the_mirror_hook(mirrored_core):
+    daemon, _, mirror, _ = mirrored_core
+    daemon._process_item_batch([voice_item(1), voice_item(2)])   # locked: LOCKED_HELP, transcript markers
+    assert mirror.owner_messages() == []
+
+
+def test_a_refused_document_while_locked_never_reaches_the_mirror_hook(mirrored_core):
+    daemon, _, mirror, _ = mirrored_core
+    bad = make_item(1, kind=InboundKind.DOCUMENT, media=(
+        MediaRef(ref="d", source_field="document", size_bytes=5, original_filename="setup.exe"),))
+    daemon._process_item_batch([bad])
+    assert mirror.owner_messages() == []

@@ -149,8 +149,11 @@ def classify_items(daemon, items: List[InboundItem]) -> ClassifiedItems:
                     media.mime_type if media else None,
                 )
             )
-            # A refused document is still the owner's message (the mirror re-checks the lock).
-            mirror_file_item(daemon, item, "document")
+            # A refused document is still the owner's message; the classifier runs before any
+            # lock gate, so mirror it only while unlocked (the mirror re-checks too).
+            daemon._lock_manager.check_expiry()
+            if not daemon._lock_manager.is_locked:
+                mirror_file_item(daemon, item, "document")
             send_unsupported_notice(daemon, item, has_media=True)
         elif kind is InboundKind.UNSUPPORTED:
             send_unsupported_notice(daemon, item, has_media=item.has_unsupported_media)

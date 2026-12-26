@@ -22,9 +22,12 @@ completions: subagents, `run_in_background` Bash).
   (``_adopt_open_block``). No echo means the next-init rule, unchanged.
 - Background routing: ``system/task_started`` (``task_id``) inside a block
   records that block's sender; a terminal ``system/task_notification`` for a
-  recorded task sends the next unsolicited block to it, so a background
-  result reports to the conversation that launched the work, not whichever
-  dispatched last. No record: the idle route (last dispatched) as before.
+  recorded task arriving BETWEEN blocks sends the next unsolicited block to
+  it, so a background result reports to the conversation that launched the
+  work, not whichever dispatched last. The route is claimed or dropped by
+  the very next block; a report on tasks from several conversations goes to
+  the single non-Telegram one, else the idle route. No record: the idle
+  route (last dispatched) as before. Best effort, not a privacy boundary.
 - Attribution race: a background turn in the sub-second window between
   `register_turn` and the dispatched turn's `system/init` can swap handles.
   All text is delivered either way; the burst self-heals. Do NOT counter with
@@ -65,6 +68,8 @@ from landline.claude.tool_status import _extract_text_blocks, _format_tool_statu
 MAX_TRACKED_TASKS = 256
 # task_notification statuses after which Claude Code reports on the task.
 TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
+# One report covering tasks from several conversations prefers a conversation NOT on these.
+LESS_PRIVATE_TRANSPORTS = frozenset({"telegram"})
 
 
 class TurnHandle:
@@ -163,7 +168,8 @@ class StreamPump:
         self._idle_route: Optional[Any] = None
         # Background work -> the sender of the turn that launched it (pump thread only).
         self._task_senders: "OrderedDict[str, Any]" = OrderedDict()
-        self._next_unsolicited_sender: Optional[Any] = None
+        # Senders of tasks that finished BETWEEN blocks; claimed (or dropped) by the next block.
+        self._finished_task_senders: List[Any] = []
         self._read_error: Optional[str] = None
         self._init_anomaly_logged = False
         self._thread = threading.Thread(
@@ -370,9 +376,11 @@ class StreamPump:
           (the launching turn, dispatched or unsolicited); at most
           ``MAX_TRACKED_TASKS`` remembered, oldest dropped.
         - A terminal ``task_notification`` (completed / failed / stopped) for a
-          remembered task: the NEXT unsolicited block streams to that sender.
-          Unknown tasks and other statuses change nothing (the idle route
-          stands: the last dispatched conversation).
+          remembered task forgets it; only when it arrives BETWEEN blocks does
+          it also queue that sender for the next block (``_report_sender``).
+          Inside a block (a foreground subagent, a task done mid-turn) it
+          routes nothing, so no route outlives the turn. Unknown tasks and
+          other statuses change nothing (idle route: last dispatched).
         """
         task_id = event.get("task_id")
         if not isinstance(task_id, str) or not task_id:
@@ -388,8 +396,28 @@ class StreamPump:
                 self._task_senders.popitem(last=False)
         elif subtype == "task_notification" and event.get("status") in TERMINAL_TASK_STATUSES:
             sender = self._task_senders.pop(task_id, None)
-            if sender is not None:
-                self._next_unsolicited_sender = sender
+            if sender is not None and block is None:
+                self._finished_task_senders.append(sender)
+
+    def _report_sender(self) -> Optional[Any]:
+        """The sender for an unsolicited block reporting on tasks that finished between blocks, or None.
+
+        - One distinct sender: it. Several (one report on tasks from several
+          conversations): the single one whose transport is not in
+          ``LESS_PRIVATE_TRANSPORTS`` if there is exactly one, else None (the
+          idle route). Routing is a best effort, not a privacy boundary.
+        """
+        distinct: List[Any] = []
+        for sender in self._finished_task_senders:
+            if not any(sender is seen for seen in distinct):
+                distinct.append(sender)
+        if len(distinct) == 1:
+            return distinct[0]
+        private = [sender for sender in distinct
+                   if getattr(getattr(sender, "sink", None), "transport_name", None) not in LESS_PRIVATE_TRANSPORTS]
+        if len(distinct) > 1:
+            log("StreamPump: one background report for tasks from %d conversations" % len(distinct))
+        return private[0] if len(private) == 1 else None
 
     def _maybe_bump_owned_on_tool_result(self, block: _Block,
                                         event: Dict) -> None:
@@ -494,12 +522,13 @@ class StreamPump:
             handle = self._pending
             sender = self._pending_sender
             idle_route = self._idle_route
+        report_sender = self._report_sender()
+        self._finished_task_senders = []   # every new block claims or drops it: never sticky
         if handle is not None:
             block = _Block(handle, sender)
-        elif self._next_unsolicited_sender is not None:
+        elif report_sender is not None:
             # A finished background task reports to the turn that launched it.
-            block = _Block(None, self._next_unsolicited_sender)
-            self._next_unsolicited_sender = None
+            block = _Block(None, report_sender)
         else:
             block = _Block(None, self._idle_sender(idle_route))
         self._start_turn(block)

@@ -36,6 +36,13 @@ from landline.tests.test_stream_pump import (
 )
 
 
+def named_sender(transport_name):
+    """A ``_FakeSender`` whose sink names its transport (the pump reads ``sender.sink.transport_name``)."""
+    sender = _FakeSender()
+    sender.sink = type("FakeSinkName", (), {"transport_name": transport_name})()
+    return sender
+
+
 def task_started(task_id):
     return {"type": "system", "subtype": "task_started", "task_id": task_id,
             "tool_use_id": "toolu_" + task_id, "description": "background job"}
@@ -114,6 +121,49 @@ class TestBackgroundOutputFollowsTheLaunchingTurn(unittest.TestCase):
         self.unsolicited_turn("t2 done", before=[task_done("t2")])
         self.assertTrue(web_sender.wait_for(("text", "t2 done")))
         self.assertNotIn(("text", "t2 done"), telegram_sender.snapshot())
+
+    # Round 3 (review M2 / S1): the task route is honoured only between turns, and never sticks.
+
+    def test_a_task_finishing_inside_a_turn_leaves_no_route_behind(self):
+        telegram_sender, web_sender = _FakeSender(), _FakeSender()
+        self.dispatched_turn(telegram_sender, "tg turn", [task_started("fg"), task_done("fg")])
+        self.dispatched_turn(web_sender, "web turn")
+        self.unsolicited_turn("untracked unsolicited")
+        self.assertTrue(self.idle_sender.wait_for(("text", "untracked unsolicited")))
+        self.assertNotIn(("text", "untracked unsolicited"), telegram_sender.snapshot())
+
+    def test_a_report_block_taken_by_a_dispatched_turn_clears_the_route(self):
+        web_sender, telegram_sender = _FakeSender(), _FakeSender()
+        self.dispatched_turn(web_sender, "started a job", [task_started("t1")])
+        self.proc.stdout.feed_event(task_done("t1"))
+        # The next block is a dispatched Telegram turn (attribution race): it takes the block...
+        self.dispatched_turn(telegram_sender, "telegram turn")
+        # ...and a later untracked unsolicited block uses the idle route, not the stale web route.
+        self.unsolicited_turn("later untracked")
+        self.assertTrue(self.idle_sender.wait_for(("text", "later untracked")))
+        self.assertNotIn(("text", "later untracked"), web_sender.snapshot())
+
+    def test_two_tasks_from_web_and_telegram_report_to_the_web(self):
+        web_sender, telegram_sender = named_sender("webchat"), named_sender("telegram")
+        self.dispatched_turn(web_sender, "web job", [task_started("w")])
+        self.dispatched_turn(telegram_sender, "tg job", [task_started("t")])
+        self.unsolicited_turn("both done report", before=[task_done("w"), task_done("t")])
+        self.assertTrue(web_sender.wait_for(("text", "both done report")))
+        self.assertNotIn(("text", "both done report"), telegram_sender.snapshot())
+
+    def test_two_tasks_from_the_same_conversation_report_there(self):
+        web_sender, other = named_sender("webchat"), named_sender("telegram")
+        self.dispatched_turn(web_sender, "two jobs", [task_started("a"), task_started("b")])
+        self.dispatched_turn(other, "tg turn")
+        self.unsolicited_turn("both done", before=[task_done("a"), task_done("b")])
+        self.assertTrue(web_sender.wait_for(("text", "both done")))
+
+    def test_disagreeing_tasks_with_no_single_private_conversation_use_the_idle_route(self):
+        first, second = named_sender("webchat"), named_sender("other")
+        self.dispatched_turn(first, "job one", [task_started("a")])
+        self.dispatched_turn(second, "job two", [task_started("b")])
+        self.unsolicited_turn("combined", before=[task_done("a"), task_done("b")])
+        self.assertTrue(self.idle_sender.wait_for(("text", "combined")))
 
     def test_the_task_memory_is_bounded(self):
         from landline.claude import pump as pump_module

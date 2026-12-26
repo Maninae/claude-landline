@@ -17,8 +17,14 @@ Python 3.9, stdlib only.
 
 from typing import Optional, Sequence
 
+from landline.config import CUSTOM_COMMANDS
+from landline.runtime.commands import ROUTED_BUILTIN_COMMANDS
 from landline.runtime.logging import log
 from landline.transport.base import InboundItem, MirroredAttachment, MirroredOwnerMessage
+
+# A command word containing one of these never has its argument mirrored, even if configured.
+SECRET_COMMAND_WORD_FRAGMENTS = ("unlock", "pass")
+MAX_MIRRORED_COMMAND_WORD_CHARS = 64
 
 # mirror_id prefix per source transport (the dedupe key the web chat stores).
 MIRROR_ID_PREFIX_BY_TRANSPORT = {
@@ -52,10 +58,36 @@ def hand_to_mirror(daemon, item: InboundItem, build_message) -> None:
         log("Owner mirror failed (ignored): %s" % type(mirror_error).__name__)
 
 
-def mirror_text_item(daemon, item: InboundItem, is_command: bool = False) -> None:
-    """A typed text, or a command line (``/pause`` included) with ``is_command``."""
+def mirror_text_item(daemon, item: InboundItem) -> None:
+    """A typed text, as typed (commands go through ``mirror_command_item``)."""
+    hand_to_mirror(daemon, item, lambda: MirroredOwnerMessage(mirror_id=mirror_id_for(item), text=item.text))
+
+
+def mirrored_command_text(text: Optional[str]) -> str:
+    """The command line as mirrored: in full only for a known command whose word looks safe.
+
+    - Known: a router built-in (``/new`` ``/status`` ``/context`` ``/doctor``)
+      or a configured custom command. Anything else (a typo, the retired
+      ``/unlock <passphrase>`` habit) mirrors only its command word.
+    - A word containing ``unlock`` or ``pass`` never mirrors its argument.
+    - ``/pause`` is not routed here, so it mirrors as the bare word too.
+    """
+    stripped = (text or "").strip()
+    parts = stripped.split(None, 1)
+    if not parts:
+        return ""
+    word = parts[0][:MAX_MIRRORED_COMMAND_WORD_CHARS]
+    lowered = word.lower()
+    known = lowered in ROUTED_BUILTIN_COMMANDS or lowered in CUSTOM_COMMANDS
+    if len(parts) == 1 or not known or any(fragment in lowered for fragment in SECRET_COMMAND_WORD_FRAGMENTS):
+        return word
+    return stripped
+
+
+def mirror_command_item(daemon, item: InboundItem) -> None:
+    """A slash command (``/pause`` included), its argument only when ``mirrored_command_text`` allows."""
     hand_to_mirror(daemon, item, lambda: MirroredOwnerMessage(
-        mirror_id=mirror_id_for(item), text=item.text, is_command=is_command))
+        mirror_id=mirror_id_for(item), text=mirrored_command_text(item.text), is_command=True))
 
 
 def mirror_photo_group(daemon, items: Sequence[InboundItem], local_paths: Sequence[Optional[str]],

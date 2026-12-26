@@ -23,6 +23,9 @@ from landline.runtime.lock import LockManager
 from landline.runtime.logging import log
 from landline.runtime.state import get_context_percent, get_session_age_seconds
 
+# Commands ``CommandRouter.handle`` answers itself (custom commands come from config).
+ROUTED_BUILTIN_COMMANDS = frozenset({"/new", "/status", "/context", "/doctor"})
+
 # Read-only commands that still reveal session details: refused while locked.
 LOCKED_REFUSED_COMMANDS = frozenset({"/status", "/context"})
 
