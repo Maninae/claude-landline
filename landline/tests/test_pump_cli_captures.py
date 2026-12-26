@@ -1,11 +1,13 @@
 """Background reports on every event ORDER captured from the real Claude Code CLI (2.1.352).
 
-``fixtures/cc_orderings_v2.json`` holds 40 real captures reduced to what the pump reads, with
+``fixtures/cc_orderings_v3.json`` holds 62 real captures reduced to what the pump reads, with
 synthetic text and ids. ``sent`` marks where a message was written and ``tag`` names it; by
-default the ``LAUNCH`` message is a web turn and every other one a Telegram turn. Text is
-labelled by the block it was written in: "web reply", "telegram reply", "report" (a block
-with no echo of ours) or "subagent text". ``task_owner_tags`` lists the turns that started
-top-level tasks.
+default the ``LAUNCH`` and ``W_*`` messages are web turns and every other one a Telegram turn.
+``spawn`` starts a Claude process (each after the first is a respawn: a new pump), ``sigint``
+is the owner's ``/pause``. Text is labelled by the block it was written in: "web reply",
+"telegram reply", "report" (any block with no echo of ours: a task report, a monitor line, a
+scheduled prompt) or "subagent text". ``task_owner_tags`` lists the turns that started
+top-level tasks or standing work (Monitor, ScheduleWakeup, CronCreate).
 
 For every capture, through the real ``StreamPump``:
 - every dispatched turn completes with its own reply, and no reply reaches the other side;
@@ -33,7 +35,7 @@ import pytest
 from landline.claude.pump import StreamPump, TurnHandle
 from landline.tests.test_stream_pump import _FakeProc, _FakeSender
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v2.json").read_text())
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v3.json").read_text())
 ORDERINGS = FIXTURE["orderings"]
 
 
@@ -80,10 +82,23 @@ def replay_parts(parts):
 
     with patch("landline.claude._get_or_create_sender", side_effect=lambda sink: by_transport[sink.transport_name]):
         pump = StreamPump(proc)
+        spawned = 0
         for part, (name, roles) in enumerate(parts):
             before = texts()
             for entry in ORDERINGS[name]["events"]:
                 entry = with_part_prefix(entry, part)
+                if "spawn" in entry:
+                    spawned += 1
+                    if spawned > 1:   # a respawned Claude process: Landline builds a new pump for it
+                        settle(proc)
+                        proc.stdout.close()
+                        pump._thread.join(timeout=2)
+                        proc = _FakeProc()
+                        pump = StreamPump(proc)
+                    continue
+                if "sigint" in entry:
+                    settle(proc)
+                    continue
                 if "sent" in entry:
                     settle(proc)
                     role = (roles or {}).get(entry["tag"], entry["sent"])
@@ -120,7 +135,7 @@ def test_every_capture_routes_replies_home_and_leaves_nothing_owed(name):
     assert not any(text.startswith("web reply") for text in texts["telegram"]), texts
     assert not any(text.startswith("telegram reply") for text in texts["web"]), texts
     assert not any(text.startswith("subagent") for text in texts["web"] + texts["telegram"]), texts
-    if set(ORDERINGS[name]["task_owner_tags"]) <= {"LAUNCH"}:
+    if all(tag == "LAUNCH" or tag.startswith("W_") for tag in ORDERINGS[name]["task_owner_tags"]):
         assert reports(texts["telegram"]) == [], texts
     assert left == 0, "an owed report was left behind"
 
@@ -164,3 +179,34 @@ def test_w1_a_subagents_own_command_owes_nothing():
     texts, handles, left = replay("subinner", {"LAUNCH": "web", "ESSAY1": "telegram", "ESSAY2": "web"})
     assert reports(texts["telegram"]) == [] and reports(texts["web"]) and left == 0
     assert all(handle.done.is_set() for _, handle in handles)
+
+
+# Audit round 4. B8: a Telegram message right after a Telegram job finishes (its handle is swapped
+# onto the job's report) still gets its own reply on Telegram, and each job reports at home.
+
+@pytest.mark.parametrize("name", ["dbl", "dbl2", "dblA", "dblA2", "dblB", "dblB2"])
+def test_b8_each_job_reports_home_and_the_telegram_reply_stays_on_telegram(name):
+    texts, handles, left = replay(name)
+    assert left == 0 and all(handle.done.is_set() for _, handle in handles)
+    assert [t for t in texts["telegram"] if t.startswith("telegram reply")], texts
+    assert texts["web"].count("report text 1") == 1 and texts["telegram"].count("report text 1") == 1, texts
+
+
+# B6: standing work launched from the web (a monitor, a wakeup, a cron) writes plain blocks no
+# notification announces; they fail private (to the web chat). B7: a background subagent started
+# again under the same task id reports to its first conversation.
+
+@pytest.mark.parametrize("name", ["mon", "montg", "monrace1", "monrace2", "monrace3", "wake", "cron",
+                                  "subbg", "subbg2", "subbgbusy", "subbgbusy2"])
+def test_b6_b7_web_launched_standing_work_and_restarted_subagents_stay_off_telegram(name):
+    texts, handles, left = replay(name)
+    assert reports(texts["telegram"]) == [], texts
+    assert reports(texts["web"]), texts
+    assert left == 0 and all(handle.done.is_set() for _, handle in handles)
+
+
+def test_fail_private_needs_a_web_dispatch_on_this_process():
+    # Same monitor capture with every message on Telegram: nothing went to the web, so the
+    # unattributable blocks keep the old rule (the last dispatched conversation).
+    texts, _, _ = replay("mon", {"W_LAUNCH": "telegram", "T_PONG": "telegram"})
+    assert texts["web"] == [] and reports(texts["telegram"])

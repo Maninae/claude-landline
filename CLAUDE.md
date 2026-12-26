@@ -466,8 +466,13 @@ Rules:
   this process has echoed, and the message's echo gives the report back;
   `stopped` tasks, folded notifications and subagents' own commands owe
   nothing; subagent messages never open a block; an echo after a block's own
-  assistant text is a fold into the report, not a give-back); other unsolicited
-  output goes to the last dispatched sink
+  assistant text is a fold into the report, not a give-back; a task id started
+  again keeps its first conversation unless the open block's own tool call
+  resumed it). A block nobody can attribute (Monitor lines, ScheduleWakeup /
+  CronCreate prompts, a report lost past a cap) FAILS PRIVATE: to the web chat
+  whenever it dispatched a turn on the current Claude process, so
+  Telegram-launched monitors, crons and wakeups report on the web (accepted
+  trade-off); otherwise it goes to the last dispatched sink
   (`pump.set_idle_route`). Best effort, never a privacy boundary: a task
   folded into another conversation's running turn is reported in that turn,
   and one Claude session serves both transports (docs/transport.md). A

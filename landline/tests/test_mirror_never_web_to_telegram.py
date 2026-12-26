@@ -387,6 +387,58 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     time.sleep(0.3)
     assert daemon_pump_owed(subprocess_layer) == 0
 
+    def tool_call(name: str, tool_id: str) -> dict:
+        return {"type": "assistant", "parent_tool_use_id": None, "message": {
+            "id": "call-" + tool_id, "content": [{"type": "tool_use", "id": tool_id, "name": name,
+                                                  "input": {"command": "synthetic"}}]}}
+
+    # Audit r4 Z1 (capture "mon"): a web turn starts a Monitor; each line arrives as a plain block that
+    # no notification announces; a Telegram turn in between. Unattributable blocks fail private.
+    process.inside_next_turn = [tool_call("Monitor", "toolu_mon"),
+                                {"type": "system", "subtype": "task_started", "task_id": "mon-1",
+                                 "tool_use_id": "toolu_mon", "is_backgrounded": True}]
+    write_spool_file(chat_dir, "webmon0001", text="watch the log WEBMARKMONITOR", epoch_ms=1797800000021)
+    wait_until(lambda: any("WEBMARKMONITOR" in p for p in claude_prompts(subprocess_layer)), "monitor turn")
+    wait_until(lambda: spool_names(chat_dir) == [], "monitor committed")
+    golden.feed_updates(harness, [telegram_update(513, "tg meanwhile TGMARKMONITORTIME")])
+    emit(process.background_block(0, "SAW WEBMARKMONEVENTONE") + process.background_block(0, "SAW WEBMARKMONEVENTTWO"))
+    wait_for_web_report("WEBMARKMONEVENTONE")
+    wait_for_web_report("WEBMARKMONEVENTTWO")
+    # Z2 (capture "subbg"): a web background subagent reports, is started AGAIN under the same task
+    # id with no block open, and reports a second time: both on the web.
+    agent_again = launch_from_web("weblaunch11", "WEBMARKLAUNCHAGAIN", 1797800000022)
+    emit([process.notification(agent_again)] + process.background_block(0, "agent report WEBMARKAGENTONE"))
+    wait_for_web_report("WEBMARKAGENTONE")
+    golden.feed_updates(harness, [telegram_update(514, "tg between TGMARKAGAINBETWEEN")])
+    emit([{"type": "system", "subtype": "task_started", "task_id": agent_again, "tool_use_id": "t-again",
+           "is_backgrounded": True}, process.notification(agent_again)]
+         + process.background_block(0, "agent report WEBMARKAGENTREPORTTWO"))
+    wait_for_web_report("WEBMARKAGENTREPORTTWO")
+    # Z3 (capture "wake"): a web turn schedules a wakeup (no task events at all); the wakeup's
+    # prompt fires as a plain block after a Telegram turn.
+    process.inside_next_turn = [tool_call("ScheduleWakeup", "toolu_wake")]
+    write_spool_file(chat_dir, "webwake001", text="remind me later WEBMARKWAKEASK", epoch_ms=1797800000023)
+    wait_until(lambda: any("WEBMARKWAKEASK" in p for p in claude_prompts(subprocess_layer)), "wakeup turn")
+    wait_until(lambda: spool_names(chat_dir) == [], "wakeup committed")
+    golden.feed_updates(harness, [telegram_update(515, "tg before wake TGMARKBEFOREWAKE")])
+    emit(process.background_block(0, "woke WEBMARKWAKEFIRED"))
+    wait_for_web_report("WEBMARKWAKEFIRED")
+    # Z4 (capture "dblA"): a Telegram job and a web job; a Telegram message is written right after
+    # the Telegram job's notification, so its handle takes the Telegram job's report; the web job
+    # finishes before the message's own block. Each report at home, the reply on Telegram.
+    web_job = launch_from_web("weblaunch12", "WEBMARKLAUNCHDBL", 1797800000024)
+    golden.feed_updates(harness, [telegram_update(516, "tg job please TGMARKLAUNCHZFOUR")])
+    tg_launch_turn = next(i for i, p in enumerate(claude_prompts(subprocess_layer)) if "TGMARKLAUNCHZFOUR" in p) + 1
+    emit([process.notification("task-%d" % tg_launch_turn)])
+    time.sleep(0.2)
+    process.before_next_turn = (process.background_block(0, "tg job report TGMARKTGJOBREPORT")
+                                + [process.notification(web_job)])
+    golden.feed_updates(harness, [telegram_update(517, "tg right after TGMARKZFOURREPLY")])
+    emit(process.background_block(0, "web job report WEBMARKZFOURREPORT"))
+    wait_for_web_report("WEBMARKZFOURREPORT")
+    time.sleep(0.3)
+    assert daemon_pump_owed(subprocess_layer) == 0
+
     # Web command, /pause, and an unlock attempt while unlocked.
     write_spool_file(chat_dir, "webcmd0001", text="/bogus WEBMARKCOMMAND", epoch_ms=1797800000007)
     write_spool_file(chat_dir, "webpause01", kind="pause", epoch_ms=1797800000008)
@@ -438,7 +490,8 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
                  "WEBMARKDOCCAPTION", "WEBMARKBACKGROUND", "WEBMARKBURST0", "WEBMARKTASKREPORT",
                  "WEBMARKRESTART", "WEBMARKSTREAMREPORT", "WEBMARKRACEREPORT",
                  "WEBMARKREPORTONE", "WEBMARKREPORTTWO", "WEBMARKSAMEREPORT", "WEBMARKPREREPORT",
-                 "WEBMARKFOLDREPORT", "WEBMARKAFTERFOLD", "WEBMARKSUBREPORT", "WEBMARKAGENTREPORT"):
+                 "WEBMARKFOLDREPORT", "WEBMARKAFTERFOLD", "WEBMARKSUBREPORT", "WEBMARKAGENTREPORT",
+                 "WEBMARKMONEVENTONE", "WEBMARKAGENTREPORTTWO", "WEBMARKWAKEFIRED", "WEBMARKZFOURREPORT"):
         assert mark in web_events_text, mark
     # ...and none of it, nor any web-side text, ever reached the Telegram wire.
     assert "WEBMARK" not in wire, sorted(set(re.findall(r"WEBMARK[A-Z0-9]+", wire)))
@@ -447,7 +500,8 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     assert "TGMARKRESTART" in wire and "dropped 1" in wire
     assert "TGMARKSTREAM" in wire and "TGMARKRACE" in wire
     assert "TGMARKMEANWHILE" in wire and "TGMARKAFTERESSAY" in wire and "TGMARKBEFORE" in wire
-    assert "TGMARKSUBAGENT" in wire and "TGMARKINNER" in wire and "TGMARKFOLDED" in wire   # the Telegram turns themselves answered there
+    assert "TGMARKSUBAGENT" in wire and "TGMARKINNER" in wire and "TGMARKFOLDED" in wire
+    assert "TGMARKTGJOBREPORT" in wire and "TGMARKZFOURREPLY" in wire   # Z4: Telegram's own stays on Telegram   # the Telegram turns themselves answered there
     assert "refused writes for over 30 seconds" in wire
     # Positive control: Telegram traffic is mirrored into the web log with origin "telegram".
     events = read_events(chat_dir)
