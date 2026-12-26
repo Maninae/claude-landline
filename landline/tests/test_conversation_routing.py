@@ -143,27 +143,37 @@ class TestBackgroundOutputFollowsTheLaunchingTurn(unittest.TestCase):
         self.assertTrue(self.idle_sender.wait_for(("text", "later untracked")))
         self.assertNotIn(("text", "later untracked"), web_sender.snapshot())
 
-    def test_two_tasks_from_web_and_telegram_report_to_the_web(self):
+    # Audit r2 (B2): Claude Code writes ONE report block per finished task (capture "two"),
+    # so each block takes one owed report, oldest first.
+
+    def test_two_tasks_from_two_conversations_each_report_to_their_own(self):
         web_sender, telegram_sender = named_sender("webchat"), named_sender("telegram")
         self.dispatched_turn(web_sender, "web job", [task_started("w")])
         self.dispatched_turn(telegram_sender, "tg job", [task_started("t")])
-        self.unsolicited_turn("both done report", before=[task_done("w"), task_done("t")])
-        self.assertTrue(web_sender.wait_for(("text", "both done report")))
-        self.assertNotIn(("text", "both done report"), telegram_sender.snapshot())
+        self.unsolicited_turn("web job report", before=[task_done("w"), task_done("t")])
+        self.unsolicited_turn("tg job report")
+        self.assertTrue(web_sender.wait_for(("text", "web job report")))
+        self.assertTrue(telegram_sender.wait_for(("text", "tg job report")))
+        self.assertNotIn(("text", "web job report"), telegram_sender.snapshot())
 
-    def test_two_tasks_from_the_same_conversation_report_there(self):
+    def test_two_tasks_from_the_same_conversation_report_there_twice(self):
         web_sender, other = named_sender("webchat"), named_sender("telegram")
         self.dispatched_turn(web_sender, "two jobs", [task_started("a"), task_started("b")])
         self.dispatched_turn(other, "tg turn")
-        self.unsolicited_turn("both done", before=[task_done("a"), task_done("b")])
-        self.assertTrue(web_sender.wait_for(("text", "both done")))
+        self.unsolicited_turn("first done", before=[task_done("a"), task_done("b")])
+        self.unsolicited_turn("second done")
+        self.assertTrue(web_sender.wait_for(("text", "second done")))
+        self.assertNotIn(("text", "second done"), other.snapshot())
 
-    def test_disagreeing_tasks_with_no_single_private_conversation_use_the_idle_route(self):
+    def test_a_combined_report_takes_the_oldest_owed_route_and_leaves_the_rest_owed(self):
+        # Not observed from the real CLI (it reports per task); pinned so the behaviour is explicit.
         first, second = named_sender("webchat"), named_sender("other")
         self.dispatched_turn(first, "job one", [task_started("a")])
         self.dispatched_turn(second, "job two", [task_started("b")])
         self.unsolicited_turn("combined", before=[task_done("a"), task_done("b")])
-        self.assertTrue(self.idle_sender.wait_for(("text", "combined")))
+        self.assertTrue(first.wait_for(("text", "combined")))
+        self.unsolicited_turn("next unsolicited")
+        self.assertTrue(second.wait_for(("text", "next unsolicited")))
 
     def test_the_task_memory_is_bounded(self):
         from landline.claude import pump as pump_module

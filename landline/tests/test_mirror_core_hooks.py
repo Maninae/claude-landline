@@ -359,8 +359,8 @@ def test_a_rebuilt_source_sink_keeps_the_wrapper_identity():
 # Round 3 (review M1 + voice nit): command arguments and the lock gate.
 
 @pytest.mark.parametrize("typed, mirrored", [
-    ("/unlock correct-horse-battery", "/unlock"),          # reserved passphrase verb: never its argument
-    ("/UNLOCK   hunter2", "/UNLOCK"),
+    ("/unlock correct-horse-battery", "/command"),          # reserved passphrase verb: never its argument
+    ("/UNLOCK   hunter2", "/command"),
     ("/bogus some words", "/bogus"),                       # unknown command: the word only
     ("/status", "/status"),
     ("/doctor the disk is full", "/doctor the disk is full"),
@@ -386,8 +386,8 @@ def test_configured_commands_naming_unlock_or_pass_never_mirror_arguments(mirror
             make_item(3, kind=InboundKind.COMMAND, text="/unlockdoor 1234"),
             make_item(4, kind=InboundKind.COMMAND, text="/passcode 9999"),
         ])
-    # Cut right after the fragment (audit r1 n1): nothing past "unlock" / "pass" is ever mirrored.
-    assert [m.text for m in mirror.owner_messages()] == ["/maple dailies", "/setpass", "/unlock", "/pass"]
+    # A word with "unlock" / "pass" anywhere mirrors as the fixed "/command" (audit r2 n1).
+    assert [m.text for m in mirror.owner_messages()] == ["/maple dailies", "/command", "/command", "/command"]
 
 
 def test_a_locked_voice_batch_never_reaches_the_mirror_hook(mirrored_core):

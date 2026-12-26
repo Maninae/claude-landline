@@ -25,16 +25,16 @@ from landline.transport.webchat.sink import WebChatSink
 from landline.transport.webchat.telegram_mirror import TelegramMirror
 
 
-# n1: the command word is the leading /[A-Za-z0-9_]+ (plus @name); unlock/pass cut after the fragment.
+# n1: the command word is the leading /[A-Za-z0-9_]+ (plus @name); a word with unlock/pass is "/command" (audit r2).
 
 @pytest.mark.parametrize("typed, mirrored", [
-    ("/unlock:SECRET09", "/unlock"),
-    ("/unlock\u200bSECRET10", "/unlock"),
-    ("/unlockSECRET11", "/unlock"),
-    ("/UNLOCKpw", "/UNLOCK"),
-    ("/passphrase hunter2", "/pass"),
-    ("/setpassword=abc", "/setpass"),
-    ("/unlock@some_bot pw", "/unlock"),
+    ("/unlock:SECRET09", "/command"),
+    ("/unlock\u200bSECRET10", "/command"),
+    ("/unlockSECRET11", "/command"),
+    ("/UNLOCKpw", "/command"),
+    ("/passphrase hunter2", "/command"),
+    ("/setpassword=abc", "/command"),
+    ("/unlock@some_bot pw", "/command"),
     ("/status@some_bot", "/status@some_bot"),
     ("/status, please", "/status"),
     ("/doctor disk is full", "/doctor disk is full"),

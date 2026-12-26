@@ -25,6 +25,8 @@ from landline.transport.base import InboundItem, MirroredAttachment, MirroredOwn
 
 # A command word containing one of these never has its argument mirrored, even if configured.
 SECRET_COMMAND_WORD_FRAGMENTS = ("unlock", "pass")
+# What such a command mirrors as (never any part of the typed word).
+SECRET_COMMAND_PLACEHOLDER = "/command"
 # "/" + name (+ "@bot"); anything after it that is not whitespace is never part of the word.
 COMMAND_WORD_PATTERN = re.compile(r"/([A-Za-z0-9_]{0,64})(@[A-Za-z0-9_]{1,64})?")
 
@@ -70,8 +72,9 @@ def mirrored_command_text(text: Optional[str]) -> str:
 
     - The word is only the leading ``/[A-Za-z0-9_]+`` (plus an ``@name``), so
       ``/unlock:pw``, ``/unlockpw`` or a zero-width joiner never carry text along.
-    - A word containing ``unlock`` or ``pass`` is cut right after that
-      fragment and never mirrors anything else (``/unlockpw`` -> ``/unlock``).
+    - A word containing ``unlock`` or ``pass`` ANYWHERE mirrors as the fixed
+      ``SECRET_COMMAND_PLACEHOLDER`` (``/command``) and nothing else, so no
+      text glued to or between the fragments can survive.
     - The argument is mirrored only for a router built-in (``/new`` ``/status``
       ``/context`` ``/doctor``) or a configured custom command, written
       without ``@name`` and followed by whitespace. Anything else (a typo, the
@@ -85,10 +88,8 @@ def mirrored_command_text(text: Optional[str]) -> str:
         return "/"
     name, bot_suffix = match.group(1), match.group(2) or ""
     lowered = name.lower()
-    for fragment in SECRET_COMMAND_WORD_FRAGMENTS:
-        at = lowered.find(fragment)
-        if at >= 0:
-            return "/" + name[:at + len(fragment)]
+    if any(fragment in lowered for fragment in SECRET_COMMAND_WORD_FRAGMENTS):
+        return SECRET_COMMAND_PLACEHOLDER
     word = "/" + name + bot_suffix
     rest = stripped[match.end():]
     known = ("/" + lowered) in ROUTED_BUILTIN_COMMANDS or ("/" + lowered) in CUSTOM_COMMANDS

@@ -7,9 +7,13 @@
   running, falls back to the primary transport's owner conversation, so a
   restart asked for in the web chat never continues on Telegram while the
   web chat runs. A continuation kept across a locked start pins that route
-  (``state["restart_continuation_route"]``) so later turns cannot move it.
+  (``state["restart_continuation_route"]``, with the payload's sha256) so later
+  turns cannot move it; the pin is dropped whenever its continuation is
+  consumed, poisoned, emptied or removed, and ignored for a different payload.
 - State writes go through ``daemon._persist_state`` (the daemon owns saving).
 """
+
+import hashlib
 
 from landline.config import RESTART_CONTINUATION_MAX_ATTEMPTS, WORKSPACE
 from landline.orchestrator.batch import LAST_TURN_ROUTE_KEY
@@ -23,27 +27,62 @@ _FAILURE_COUNT_KEY = "restart_continuation_failure_count"
 
 # The route a continuation kept across a locked start still answers (later turns move the last route).
 PINNED_CONTINUATION_ROUTE_KEY = "restart_continuation_route"
+# sha256 of the trigger payload the pin belongs to: a different payload is a new continuation.
+PINNED_CONTINUATION_DIGEST_KEY = "restart_continuation_payload_sha256"
 
 
-def pin_continuation_route(daemon) -> None:
-    """Keep the requesting turn's route with a continuation that has to wait (locked start)."""
-    if daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY) or not daemon.state.get(LAST_TURN_ROUTE_KEY):
+def payload_digest(msg: str) -> str:
+    return hashlib.sha256(msg.encode("utf-8", "replace")).hexdigest()
+
+
+def pin_continuation_route(daemon, msg: str) -> None:
+    """Keep the requesting turn's route with a continuation that has to wait (locked start).
+
+    An existing pin for the same payload is kept; a pin for another payload is replaced.
+    """
+    digest = payload_digest(msg)
+    if daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY) and daemon.state.get(PINNED_CONTINUATION_DIGEST_KEY) == digest:
+        return
+    if not daemon.state.get(LAST_TURN_ROUTE_KEY):
+        drop_continuation_pin(daemon)
         return
     daemon.state[PINNED_CONTINUATION_ROUTE_KEY] = dict(daemon.state[LAST_TURN_ROUTE_KEY])
+    daemon.state[PINNED_CONTINUATION_DIGEST_KEY] = digest
     try:
         daemon._persist_state()
     except Exception as save_error:
         log("Restart continuation: route pin not saved: %s" % type(save_error).__name__)
 
 
-def continuation_sink(daemon):
+def drop_continuation_pin(daemon, save: bool = True) -> None:
+    """Forget the pin (its continuation was consumed, replaced, poisoned or removed)."""
+    had_pin = daemon.state.pop(PINNED_CONTINUATION_ROUTE_KEY, None) is not None
+    had_digest = daemon.state.pop(PINNED_CONTINUATION_DIGEST_KEY, None) is not None
+    if save and (had_pin or had_digest):
+        try:
+            daemon._persist_state()
+        except Exception as save_error:
+            log("Restart continuation: pin removal not saved: %s" % type(save_error).__name__)
+
+
+def pinned_route_for(daemon, msg: str):
+    """The pinned route when it belongs to THIS payload, else None (a stale pin is dropped)."""
+    if not daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY):
+        return None
+    if daemon.state.get(PINNED_CONTINUATION_DIGEST_KEY) != payload_digest(msg):
+        drop_continuation_pin(daemon)
+        return None
+    return daemon.state[PINNED_CONTINUATION_ROUTE_KEY]
+
+
+def continuation_sink(daemon, msg: str = ""):
     """The sink the continuation replies on (rules in the module docstring).
 
     - The recorded transport must be running; its recorded conversation is
       used only when it is that transport's owner conversation (every
       conversation a transport serves is its owner's), else its owner one.
     """
-    route = daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY) or daemon.state.get(LAST_TURN_ROUTE_KEY)
+    route = pinned_route_for(daemon, msg) or daemon.state.get(LAST_TURN_ROUTE_KEY)
     transport = None
     if isinstance(route, dict) and isinstance(route.get("transport"), str):
         transport = daemon._transports.get(route["transport"])
@@ -76,6 +115,7 @@ def handle_restart_continuation(daemon) -> None:
     """
     trigger = WORKSPACE / "cache" / "restart-continuation.txt"
     if not trigger.exists():
+        drop_continuation_pin(daemon)   # removed while it waited: nothing left to pin for
         return
     try:
         msg = trigger.read_text().strip()
@@ -83,6 +123,7 @@ def handle_restart_continuation(daemon) -> None:
         log("Failed to read restart continuation: %s" % e)
         return
     if not msg:
+        drop_continuation_pin(daemon)
         # Empty payload — safe to remove so we don't retry forever.
         try:
             trigger.unlink()
@@ -101,11 +142,11 @@ def handle_restart_continuation(daemon) -> None:
             "Restart continuation skipped — session locked; "
             "will retry on next unlock/restart"
         )
-        pin_continuation_route(daemon)
+        pin_continuation_route(daemon, msg)
         return
     log("Restart continuation: injecting message to Claude")
     try:
-        daemon._inject_and_dispatch(msg, [], sink=continuation_sink(daemon))
+        daemon._inject_and_dispatch(msg, [], sink=continuation_sink(daemon, msg))
     except Exception as e:
         # Count and persist BEFORE deciding whether to unlink, so a crash
         # before the next successful dispatch keeps the count.
@@ -141,6 +182,7 @@ def handle_restart_continuation(daemon) -> None:
                 )
             )
             daemon.state[_FAILURE_COUNT_KEY] = 0
+            drop_continuation_pin(daemon, save=False)   # poisoned: its pin goes with it (saved just below)
             try:
                 daemon._persist_state()
             except Exception:
@@ -158,11 +200,7 @@ def handle_restart_continuation(daemon) -> None:
                 )
             )
         raise
-    if daemon.state.pop(PINNED_CONTINUATION_ROUTE_KEY, None) is not None:
-        try:
-            daemon._persist_state()
-        except Exception:
-            pass
+    drop_continuation_pin(daemon)
     # Dispatch succeeded — reset the failure counter and unlink. Failure to
     # unlink is benign (next restart overwrites-then-unlinks; payload already
     # delivered).

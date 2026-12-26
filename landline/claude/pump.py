@@ -20,21 +20,25 @@ completions: subagents, `run_in_background` Bash).
   `isReplay` and our `uuid` when it consumes it; an echo for the pending
   handle inside an open unsolicited block hands that block to the handle
   (``_adopt_open_block``). No echo means the next-init rule, unchanged.
-- Background routing (orderings captured from the real CLI): ``system/task_started``
-  (``task_id``) inside a block records that block's sender. A terminal
-  ``system/task_notification`` for a recorded task, arriving between blocks
-  or inside ANOTHER conversation's block, queues that sender for the next
-  block: Claude Code then reports in a separate block after the current one.
-  The next block always claims or drops the queue (never sticky); a report
-  on tasks from several conversations goes to the single non-Telegram one,
-  else the idle route. No record: the idle route (last dispatched).
-- Report-first race: a task finishing just before a dispatch is reported
-  FIRST, in a block without our echo, and the message gets its own block
-  after it. So when a report is queued for another conversation and this
-  process has echoed before, the next ``init`` opens as that report; if the
-  echo shows up in it instead, ``_adopt_open_block`` hands it back to the
-  dispatched turn (text before the echo stays with the report's sender).
-  Without any echo seen, the old rule (pending handle takes the init) holds.
+- Background routing (orderings captured from the real CLI,
+  ``tests/fixtures/cc_orderings_v1.json``): ``system/task_started``
+  (``task_id``, ``tool_use_id``) inside a block records that block's sender;
+  a task whose tool call returns while it runs is a background task. A
+  ``completed`` / ``failed`` notification queues ONE owed report (Claude Code
+  writes one report block per task, after the block it finished in) when it
+  arrives between blocks, inside another conversation's block, or for a
+  background task. Each new block takes one owed report, oldest first; a
+  block that turns out to be a dispatched message's own (its echo) gives it
+  back. A ``stopped`` task and a folded ``<task-notification>`` owe nothing.
+  No owed report: the idle route (last dispatched).
+- Report-first race: a message written just around a task's finish is
+  answered either first or second (both captured). So when a report is owed
+  to another conversation and this process has echoed before, the next
+  ``init`` opens as that report; if the dispatched message's echo shows up in
+  it, ``_adopt_open_block`` hands it to the dispatched turn and the owed
+  report goes back to the head of the queue for the real report block (text
+  before the echo stays with the report's sender). Without any echo seen,
+  the old rule (pending handle takes the init) holds.
 - Fold limit (inherent): a task finishing while another conversation's turn
   is running tools is FOLDED into that turn by Claude Code (a
   ``<task-notification>`` replay, no report block); its result can only
@@ -86,8 +90,6 @@ TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
 # Claude Code's replay of a finished task folded into the running turn.
 TASK_NOTIFICATION_TAG = "<task-notification>"
 TASK_ID_PATTERN = re.compile(r"<task-id>\s*([^<\s]{1,200})\s*</task-id>")
-# One report covering tasks from several conversations prefers a conversation NOT on these.
-LESS_PRIVATE_TRANSPORTS = frozenset({"telegram"})
 
 
 def replay_text(event: Dict) -> str:
@@ -161,7 +163,7 @@ class _Block:
     """Pump-thread-only state for one open turn block (init..result)."""
 
     __slots__ = ("handle", "sender", "text_sent_per_msg", "seen_tool_ids",
-                 "routed_any_text", "turn_id", "turn_ended", "adopted")
+                 "routed_any_text", "turn_id", "turn_ended", "adopted", "claimed_report")
 
     def __init__(self, handle: Optional[TurnHandle],
                  sender: Optional[Any]) -> None:
@@ -177,6 +179,9 @@ class _Block:
         # True once an unsolicited block was handed to a dispatched handle
         # mid-flight; text routed before that is not on the handle.
         self.adopted = False
+        # The owed report (task_id, sender) this block took at open; given back to the
+        # queue if the block turns out to be a dispatched message's own (its echo).
+        self.claimed_report: Optional[Tuple[str, Any]] = None
 
 
 class StreamPump:
@@ -198,8 +203,11 @@ class StreamPump:
         self._idle_route: Optional[Any] = None
         # Background work -> the sender of the turn that launched it (pump thread only).
         self._task_senders: "OrderedDict[str, Any]" = OrderedDict()
-        # Senders of tasks that finished BETWEEN blocks; claimed (or dropped) by the next block.
-        self._finished_task_senders: List[Tuple[str, Any]] = []   # (task_id, sender)
+        # Reports still owed, oldest first: (task_id, sender). Each new block takes ONE.
+        self._finished_task_senders: List[Tuple[str, Any]] = []
+        # Running tasks whose own tool call already returned: BACKGROUND tasks (a report is owed).
+        self._task_tool_use_ids: Dict[str, str] = {}   # task_id -> tool_use_id
+        self._background_task_ids: Set[str] = set()
         # True once Claude Code echoed one of our dispatched messages on this process (pump thread).
         self._echo_seen = False
         self._read_error: Optional[str] = None
@@ -390,6 +398,7 @@ class StreamPump:
                 self._note_replay(block, event)
                 self._adopt_open_block(block, event)
                 return block
+            self._note_background_tool_results(event)
             if block is not None and block.handle is not None:
                 self._maybe_bump_owned_on_tool_result(block, event)
             return block
@@ -406,17 +415,16 @@ class StreamPump:
         """Remember which conversation launched each background task, so its report goes back there.
 
         - ``task_started`` inside a block: ``task_id`` -> that block's sender
-          (the launching turn, dispatched or unsolicited); at most
-          ``MAX_TRACKED_TASKS`` remembered, oldest dropped.
-        - A terminal ``task_notification`` (completed / failed / stopped) for a
-          remembered task forgets it, and queues its sender for the NEXT block
-          (``_report_sender``) when it arrives between blocks or inside a block
-          of ANOTHER conversation (Claude Code then reports in a separate
-          block after this one). Inside its own sender's block (a foreground
-          subagent) it routes nothing. A ``<task-notification>`` replay folded
-          into the running turn removes the queued entry (``_note_replay``).
-          The next block always claims or drops the queue. Unknown tasks and
-          other statuses change nothing (idle route: last dispatched).
+          (the launching turn, dispatched or unsolicited), and its ``tool_use_id``;
+          at most ``MAX_TRACKED_TASKS`` remembered, oldest dropped.
+        - A task whose own tool call returns while it still runs is a BACKGROUND
+          task (``_note_background_tool_results``); a foreground task's result
+          comes after its notification.
+        - A ``completed`` / ``failed`` notification queues ONE owed report for
+          that sender (Claude Code writes one report block per task) when it
+          arrives between blocks, inside another conversation's block, or for
+          a background task (inside any block). A foreground task inside its
+          own block, and any ``stopped`` task, owe nothing.
         """
         task_id = event.get("task_id")
         if not isinstance(task_id, str) or not task_id:
@@ -428,18 +436,42 @@ class StreamPump:
                 return
             self._task_senders[task_id] = sender
             self._task_senders.move_to_end(task_id)
+            tool_use_id = event.get("tool_use_id")
+            if isinstance(tool_use_id, str) and tool_use_id:
+                self._task_tool_use_ids[task_id] = tool_use_id
             while len(self._task_senders) > MAX_TRACKED_TASKS:
-                self._task_senders.popitem(last=False)
+                self._forget_task(self._task_senders.popitem(last=False)[0])
         elif subtype == "task_notification" and event.get("status") in TERMINAL_TASK_STATUSES:
             sender = self._task_senders.pop(task_id, None)
-            if sender is not None and (block is None or block.sender is not sender):
+            background = task_id in self._background_task_ids
+            self._forget_task(task_id)
+            if sender is None or event.get("status") == "stopped":
+                return   # a stopped task gets no report (capture: the turn that stopped it reports)
+            if block is None or block.sender is not sender or background:
                 self._finished_task_senders.append((task_id, sender))
+                del self._finished_task_senders[:-MAX_TRACKED_TASKS]
+
+    def _forget_task(self, task_id: str) -> None:
+        self._task_tool_use_ids.pop(task_id, None)
+        self._background_task_ids.discard(task_id)
+
+    def _note_background_tool_results(self, event: Dict) -> None:
+        """A tracked task whose own tool call returned while it still runs is a background task."""
+        content = (event.get("message") or {}).get("content")
+        if not isinstance(content, list) or not self._task_tool_use_ids:
+            return
+        returned = {item.get("tool_use_id") for item in content
+                    if isinstance(item, dict) and item.get("type") == "tool_result"}
+        for task_id, tool_use_id in self._task_tool_use_ids.items():
+            if tool_use_id in returned:
+                self._background_task_ids.add(task_id)
 
     def _note_replay(self, block: Optional[_Block], event: Dict) -> None:
         """Bookkeeping for a ``user`` replay: our message's echo, or a task folded into the turn.
 
         - The echo of a dispatched message (its ``uuid``) proves this process
-          echoes, which the report-first rule in ``_attribute_block`` needs.
+          echoes, which the report-first rule in ``_attribute_block`` needs; an
+          echo inside a block that took an owed report gives the report back.
         - A ``<task-notification>`` replay means Claude Code reports the task
           INSIDE the running turn (no separate report block): drop its queued
           route so it cannot claim a later, unrelated block.
@@ -447,35 +479,20 @@ class StreamPump:
         echoed_uuid = event.get("uuid")
         with self._lock:
             pending = self._pending
+        ours = False
         for handle in (pending, block.handle if block is not None else None):
             if handle is not None and isinstance(echoed_uuid, str) and echoed_uuid == handle.message_uuid:
-                self._echo_seen = True
+                self._echo_seen = ours = True
+        if ours and block is not None and block.claimed_report is not None:
+            # This block is a dispatched message's own, not the report: the report is still owed.
+            self._finished_task_senders.insert(0, block.claimed_report)
+            block.claimed_report = None
         text = replay_text(event)
         if TASK_NOTIFICATION_TAG not in text:
             return
         folded = set(TASK_ID_PATTERN.findall(text))
         self._finished_task_senders = [
             (task_id, sender) for task_id, sender in self._finished_task_senders if task_id not in folded]
-
-    def _report_sender(self) -> Optional[Any]:
-        """The sender for an unsolicited block reporting on tasks that finished between blocks, or None.
-
-        - One distinct sender: it. Several (one report on tasks from several
-          conversations): the single one whose transport is not in
-          ``LESS_PRIVATE_TRANSPORTS`` if there is exactly one, else None (the
-          idle route). Routing is a best effort, not a privacy boundary.
-        """
-        distinct: List[Any] = []
-        for _, sender in self._finished_task_senders:
-            if not any(sender is seen for seen in distinct):
-                distinct.append(sender)
-        if len(distinct) == 1:
-            return distinct[0]
-        private = [sender for sender in distinct
-                   if getattr(getattr(sender, "sink", None), "transport_name", None) not in LESS_PRIVATE_TRANSPORTS]
-        if len(distinct) > 1:
-            log("StreamPump: one background report for tasks from %d conversations" % len(distinct))
-        return private[0] if len(private) == 1 else None
 
     def _maybe_bump_owned_on_tool_result(self, block: _Block,
                                         event: Dict) -> None:
@@ -580,8 +597,9 @@ class StreamPump:
             handle = self._pending
             sender = self._pending_sender
             idle_route = self._idle_route
-        report_sender = self._report_sender()
-        self._finished_task_senders = []   # every new block claims or drops it: never sticky
+        # One owed report per block (one report block per finished task), oldest first.
+        claimed = self._finished_task_senders.pop(0) if self._finished_task_senders else None
+        report_sender = claimed[1] if claimed is not None else None
         if handle is not None and report_sender is not None and report_sender is not sender and self._echo_seen:
             # A task finished just before this dispatch: Claude Code reports on it FIRST, in a
             # block without our echo. Open it as the report; if the echo shows up instead,
@@ -595,6 +613,7 @@ class StreamPump:
             block = _Block(None, report_sender)
         else:
             block = _Block(None, self._idle_sender(idle_route))
+        block.claimed_report = claimed
         self._start_turn(block)
         return block
 

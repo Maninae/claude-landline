@@ -127,17 +127,22 @@ class TelegramMirror:
             log("webchat mirror: lock read failed (%s); not mirroring" % type(gate_error).__name__)
             return False
 
-    def _queue(self, event_type: str, **fields: Any) -> None:
-        """Queue on the web writer, unless it is already deep (then drop: the web log is stuck)."""
+    def _writer_has_room(self) -> bool:
+        """False while the web writer is deep (the web log is stuck): mirrored events are dropped."""
         if self._owner_sink.writer.pending_count >= MIRROR_MAX_PENDING_WRITES:
             if not self._dropping:
                 self._dropping = True
                 log("webchat mirror: web writer backed up; dropping mirrored events until it drains")
-            return
+            return False
         if self._dropping:
             self._dropping = False
             log("webchat mirror: web writer drained; mirroring again")
-        self._owner_sink.queue_event(event_type, fields, origin=MIRROR_EVENT_ORIGIN)
+        return True
+
+    def _queue(self, event_type: str, **fields: Any) -> None:
+        """Queue on the web writer, unless it has no room (then the event is dropped)."""
+        if self._writer_has_room():
+            self._owner_sink.queue_event(event_type, fields, origin=MIRROR_EVENT_ORIGIN)
 
     def _turn_id(self, conversation_key: str) -> Optional[str]:
         with self._state_lock:
@@ -191,7 +196,8 @@ class TelegramMirror:
 
     def owner_message(self, conversation_key: str, message: MirroredOwnerMessage) -> None:
         """Queue one ``user_msg`` for ``message`` (once per ``mirror_id``)."""
-        if not self.may_mirror() or not self._remember_once(message.mirror_id):
+        # The room check comes before any photo copy: a dropped message must copy nothing.
+        if not self.may_mirror() or not self._writer_has_room() or not self._remember_once(message.mirror_id):
             return
         meta: Dict[str, Any] = {"mirror_id": message.mirror_id}
         attachments = [self._attachment_entry(attachment) for attachment in message.attachments

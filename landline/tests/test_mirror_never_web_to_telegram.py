@@ -101,6 +101,9 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
         if "LAUNCH" in marks:   # this turn starts background work (reported later by report_task)
             launch = [{"type": "system", "subtype": "task_started", "task_id": "task-%d" % turn_number,
                        "tool_use_id": "t%d" % turn_number, "description": "background job"}]
+            if "LAUNCHTWO" in marks:   # two jobs from one turn (real capture "two_tg")
+                launch.append({"type": "system", "subtype": "task_started", "task_id": "task-%d-b" % turn_number,
+                               "tool_use_id": "t%d" % turn_number, "description": "second job"})
         # Claude Code echoes the consumed stdin message (``--replay-user-messages``) right after init.
         replay = {"type": "user", "isReplay": True, "uuid": message_uuid,
                   "message": {"role": "user", "content": text}}
@@ -301,6 +304,36 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     golden.feed_updates(harness, [telegram_update(506, "tg racing TGMARKRACE")])
     wait_for_web_report("WEBMARKRACEREPORT")
 
+    def emit(events) -> None:
+        for event in events:
+            process.stdout.put_line(json.dumps(event) + "\n")
+
+    # Real ordering "two_tg": two web jobs finish together after a Telegram turn; ONE report block each.
+    first = launch_from_web("weblaunch4", "WEBMARKLAUNCHTWO", 1797800000013)
+    golden.feed_updates(harness, [telegram_update(507, "tg meanwhile TGMARKMEANWHILE")])
+    emit([process.notification(first), process.notification(first + "-b")]
+         + process.background_block(0, "first report WEBMARKREPORTONE")
+         + process.background_block(0, "second report WEBMARKREPORTTWO"))
+    wait_for_web_report("WEBMARKREPORTONE")
+    wait_for_web_report("WEBMARKREPORTTWO")
+    # Real ordering "chain": the web job finishes INSIDE a later web turn (same conversation);
+    # a Telegram message follows and the report block comes before its own block.
+    same = launch_from_web("weblaunch5", "WEBMARKLAUNCHSAME", 1797800000014)
+    process.inside_next_turn = [process.notification(same)]
+    write_spool_file(chat_dir, "webessay01", text="write an essay WEBMARKESSAY", epoch_ms=1797800000015)
+    wait_until(lambda: any("WEBMARKESSAY" in p for p in claude_prompts(subprocess_layer)), "web essay turn")
+    wait_until(lambda: spool_names(chat_dir) == [], "web essay committed")
+    process.before_next_turn = process.background_block(0, "same report WEBMARKSAMEREPORT")
+    golden.feed_updates(harness, [telegram_update(508, "tg after essay TGMARKAFTERESSAY")])
+    wait_for_web_report("WEBMARKSAMEREPORT")
+    # Real ordering "pre_-0.35": the Telegram message is written just BEFORE the job finishes and
+    # answered first; the report block follows it.
+    pre = launch_from_web("weblaunch6", "WEBMARKLAUNCHPRE", 1797800000016)
+    process.before_next_turn = [process.notification(pre)]
+    golden.feed_updates(harness, [telegram_update(509, "tg just before TGMARKBEFORE")])
+    emit(process.background_block(0, "pre report WEBMARKPREREPORT"))
+    wait_for_web_report("WEBMARKPREREPORT")
+
     # Web command, /pause, and an unlock attempt while unlocked.
     write_spool_file(chat_dir, "webcmd0001", text="/bogus WEBMARKCOMMAND", epoch_ms=1797800000007)
     write_spool_file(chat_dir, "webpause01", kind="pause", epoch_ms=1797800000008)
@@ -350,14 +383,16 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     web_events_text = json.dumps(read_events(chat_dir))
     for mark in ("WEBMARKTEXTONE", "WEBMARKCAPTION", "WEBMARKTRANSCRIPT", "WEBMARKDOCNAME",
                  "WEBMARKDOCCAPTION", "WEBMARKBACKGROUND", "WEBMARKBURST0", "WEBMARKTASKREPORT",
-                 "WEBMARKRESTART", "WEBMARKSTREAMREPORT", "WEBMARKRACEREPORT"):
+                 "WEBMARKRESTART", "WEBMARKSTREAMREPORT", "WEBMARKRACEREPORT",
+                 "WEBMARKREPORTONE", "WEBMARKREPORTTWO", "WEBMARKSAMEREPORT", "WEBMARKPREREPORT"):
         assert mark in web_events_text, mark
     # ...and none of it, nor any web-side text, ever reached the Telegram wire.
     assert "WEBMARK" not in wire, sorted(set(re.findall(r"WEBMARK[A-Z0-9]+", wire)))
     assert "Unknown command" not in wire   # the reply to the web command stayed on the web
     # The daemon-initiated owner-sink paths did use Telegram (so they were exercised).
     assert "TGMARKRESTART" in wire and "dropped 1" in wire
-    assert "TGMARKSTREAM" in wire and "TGMARKRACE" in wire   # the Telegram turns themselves answered there
+    assert "TGMARKSTREAM" in wire and "TGMARKRACE" in wire
+    assert "TGMARKMEANWHILE" in wire and "TGMARKAFTERESSAY" in wire and "TGMARKBEFORE" in wire   # the Telegram turns themselves answered there
     assert "refused writes for over 30 seconds" in wire
     # Positive control: Telegram traffic is mirrored into the web log with origin "telegram".
     events = read_events(chat_dir)
