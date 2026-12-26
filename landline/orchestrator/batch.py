@@ -11,6 +11,8 @@
 - An item is marked finished (``daemon._mark_finished``) once its side
   effect happened, so a retry only commits it (``finished_items``).
 - The unlock gate (passphrase tries, LOCKED_HELP) lives in ``lock_gate``.
+- Owner texts, commands and ``/pause`` are handed to a mirroring sink
+  (``runtime.owner_mirror``) after the lock gate, before their reply.
 """
 
 import time
@@ -32,6 +34,7 @@ from landline.orchestrator.lock_gate import (  # noqa: F401 (re-exported host AP
 from landline.runtime.batch_classifier import classify_items
 from landline.runtime.inject import drain_inject_queue
 from landline.runtime.logging import log
+from landline.runtime.owner_mirror import mirror_text_item
 from landline.runtime.prompt_guard import neutralize_plain_text
 from landline.runtime.source_tag import source_tag_for_transport
 from landline.runtime.state import log_conversation
@@ -159,6 +162,7 @@ def handle_pause_items(daemon, pause_items: List[InboundItem], dispatch_pending:
     notified = False
     for item in pause_items:
         log_conversation(USER_NAME, "/pause")
+        mirror_text_item(daemon, item, is_command=True)
         if dispatch_pending:
             daemon._deferred_pause_items.append(item)
             daemon._batch_pause_was_deferred = True
@@ -212,6 +216,8 @@ def process_commands(daemon, command_items: List[InboundItem]) -> None:
                 except Exception as notify_error:
                     log(f"Commit-first notice failed: {type(notify_error).__name__}")
                 raise
+        # Before the reply, so the mirror shows the command first (it re-checks the lock).
+        mirror_text_item(daemon, item, is_command=True)
         response = daemon._command_router.handle(item.text)
         if response is not None:
             daemon._sink_for_item(item).send_text(response)
@@ -278,6 +284,8 @@ def process_text_batch(daemon, text_items: List[InboundItem]) -> None:
         daemon._ack(text_items, AckState.CLEARED)
         return
 
+    for item in text_items:
+        mirror_text_item(daemon, item)
     coalesced_text = coalesce_messages(text_items)
     for item in text_items:
         log_conversation(USER_NAME, item.text)

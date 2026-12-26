@@ -41,6 +41,8 @@ conversation (``"owner"``).
   cool-down (``TransportHooks.notify_owner``).
 - ``drain`` contains every per-file failure: a file it cannot judge is
   rejected, never raised.
+- ``build_mirror("telegram")`` returns the ``TelegramMirror`` that copies
+  Telegram traffic into this log (one way; see ``telegram_mirror``).
 - Logs carry counts, kinds and item ids only, never text or passphrases.
 
 Python 3.9, stdlib only.
@@ -82,6 +84,7 @@ from landline.transport.webchat.capabilities import (
     WEBCHAT_CAPABILITIES,
 )
 from landline.transport.webchat.sink import WebChatSink
+from landline.transport.webchat.telegram_mirror import TelegramMirror
 
 POLL_THREAD_JOIN_SECONDS = 2.0
 LOCK_CHECK_INTERVAL_SECONDS = 1.0
@@ -358,6 +361,22 @@ class WebChatTransport(PrivacyLifecycleMixin, OutputLifecycleMixin):
 
     def owner_conversation_id(self) -> str:
         return OWNER_CONVERSATION_ID
+
+    def build_mirror(self, source_transport_name: str) -> TelegramMirror:
+        """The one-way mirror target for ``source_transport_name`` (only ``"telegram"``).
+
+        It queues on the owner sink's writer, so mirrored events share the one
+        ordered queue and outbox with every other daemon-written web event.
+
+        Raises:
+            ValueError: any other source transport.
+        """
+        if source_transport_name != "telegram":
+            raise ValueError("only telegram can be mirrored into the web chat")
+        return TelegramMirror(
+            self.sink_for(OWNER_CONVERSATION_ID), self.chat_dir,
+            self._context.lock_state, lambda: self._inert,
+        )
 
     # Health
 

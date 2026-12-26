@@ -29,6 +29,7 @@ Transport-local skips (edits, anonymous senders, non-owner senders, non-message 
 | `TransportContext` | Shared core state a transport may persist into, plus an optional lock read | `state` dict, `persist_state(state)`, `lock_state` (optional `() -> "locked" \| "unlocked"`, expiry applied, read-only and safe from any thread; None in tests; Telegram ignores it; the only lock source a transport may publish) |
 | `Transport` | One backend (protocol) | `start`, `signal_stop`, `stop`, `drain`, `has_pending`, `commit_item`, `release_items`, `fetch_media`, `sink_for`, `owner_conversation_id`, `check_health` |
 | `Sink` | One conversation's output (protocol) | `conversation_key`, `send_text`, `send_text_delta`, `send_status`, `send_notice`, `send_media`, `send_typing`, `ack`, `turn_boundary`, `send_transcript` |
+| `MirroredOwnerMessage` / `MirroredAttachment` | An owner message handed to a mirroring sink's optional `mirror_owner_message` hook (core finds it with `getattr`) | `mirror_id` (`"tg-" + item_id`, album: first item), `text` (raw owner text, never the prompt), `attachments` (`kind`, photo `local_path`, `size_bytes`, `duration_seconds`, document `name`), `is_command`, voice `transcript` / `transcript_failed` |
 
 ## The main loop
 
@@ -115,6 +116,18 @@ A batch-level exception never bulk-commits or bulk-releases: `_run_one_batch` (`
 | `Sink` | `WebChatSink` (`webchat/sink.py`): each call QUEUES one event on an ordered background writer (`background_writer.py`) and returns; the writer appends to `events.jsonl` (`event_log.py`) in order, retrying a busy lock or OS error with backoff until it lands (at-least-once, never reordered, never raised to the caller). `send_text` → `bubble_final` (current `turn_id`, `bubble_id`; a body over 200k chars becomes several bubbles; lone surrogates replaced; an event the log refuses becomes a warning notice, never a silent drop); `send_status` → `status` for TOOL lines (`meta.lines`) and one `notice` per NOTICE line, order kept; events outside a turn carry no `turn_id` (`turn_end` clears it); `send_notice` → `notice` (`meta.level`); `send_typing` → `typing` (one per 15 s); `ack` → `ack` (`meta.client_msg_ids` deduped, `meta.state`; a RECEIVED already open is not repeated); `turn_boundary` → `turn_start` / `turn_end`; `send_transcript` → transcript `notice`; `send_media` raises |
 | Capabilities | 64000 chars, `markdown`, tables, no deltas, acks, no media out, push when away |
 
+## Telegram mirror (Telegram -> web chat, one way)
+
+With both transports configured and `webchat.mirror_telegram` true (default), `registry.build_transports` wraps the Telegram transport in `MirroringTransport` (`transport/mirroring.py`, core-neutral). Web content never goes to Telegram.
+
+| Piece | Rule |
+|---|---|
+| `MirroringTransport` | Proxies every attribute and method of the Telegram transport unchanged, except `sink_for`: one cached `MirroredSink` per conversation id (stable identity for `StreamSender`). The web chat transport and its sinks are never wrapped |
+| `MirroredSink` | Calls the inner Telegram sink FIRST and unchanged; only after it returns hands the same content to the mirror (an inner raise propagates, nothing mirrored). Every mirror call is wrapped: an exception is logged by class name and never reaches the Telegram path. Mirrors `send_text`, `send_status`, `send_notice`; `turn_boundary` only sets the mirror's turn id; never typing, acks, deltas, media, transcripts |
+| `TelegramMirror` (`webchat/telegram_mirror.py`, from `WebChatTransport.build_mirror("telegram")`) | Queues on the web owner sink's writer (same ordered queue and outbox; outbox records carry `origin`). Events: `user_msg` / `bubble_final` / `status` / `notice` with `origin: "telegram"`; never `turn_start` / `turn_end` / `typing` / `ack`, `meta.lock`, `meta.client_msg_id(s)`, `meta.(un)delivered`. Gated at queue time: only when `lock_state()` is exactly `"unlocked"` and the web chat is not inert. Owner messages deduped by `mirror_id` (last 2000) |
+| Inbound hooks (core, `runtime/owner_mirror.py`) | After the lock gate, before the reply: texts (`process_text_batch`), commands and `/pause` (`is_command`), photo albums (one message, after the fetches), voice (at the `send_transcript` point: transcript inline, failed on every other exit), documents (accepted or refused) and videos. Never unlock attempts, passphrases, UNSUPPORTED items, or a too-long text (its notice is mirrored) |
+| Photos | Copied synchronously into `<chat_dir>/media/<id>.jpg` + `<id>.meta.json` (`webchat/mirror_media.py`): source regular, ours, no symlink, 1 B..20 MiB, `FF D8 FF`, a bounded SOF walk (`webchat/jpeg_dimensions.py`: 4 MiB, 1024 markers) with long edge <= 16384 and <= 64 MP, 5 GiB free floor, private `media/` and `media/.tmp/`, temp + fsync + rename, sidecar last (`origin "mirror"`, `state "sent"`). Any refusal: `media_id: null`. Voice / video / document are never copied |
+
 ## Web output durability: the remaining window
 
 Web output is at-least-once across everything except a hard kill. A queued event is "sent" for the core (its item may already be committed), so:
@@ -135,7 +148,7 @@ Web output is at-least-once across everything except a hard kill. A queued event
 |---|---|---|
 | `transports` | `["telegram"]` | Backends to start, by registry name, in order. Validated against `transport.registry.KNOWN_TRANSPORT_NAMES`; an unknown name fails at startup |
 | `primary_transport` | `"telegram"` | Whose owner conversation receives daemon-initiated output. Must be listed in `transports` |
-| `webchat` | `{}` | `{"state_dir", "poll_ms"}` for the web chat; `state_dir` defaults to `<workspace>/state/chat` |
+| `webchat` | `{}` | `{"state_dir", "poll_ms", "mirror_telegram"}` for the web chat; `state_dir` defaults to `<workspace>/state/chat`; `mirror_telegram` (bool, default true) copies Telegram traffic into the web chat when both transports run |
 
 `__main__` passes `build_configured_transports` (which calls `registry.build_transports(config.TRANSPORTS, context)`) to `LandlineDaemon` as its `transport_factory`.
 
@@ -163,6 +176,7 @@ Web output is at-least-once across everything except a hard kill. A queued event
 | `test_webchat_media_spool.py`, `test_webchat_media_fetch.py`, `test_webchat_media_e2e.py`, `test_webchat_media_source_tag.py` | Web chat media: `media` spool mapping and rejects, multi-item commit / release / restart, `fetch_media` safety and the sidecar-vs-content split, transcript events and the voice call sites, the source tag per media kind, and albums / documents / voice through the real daemon loop | |
 | `test_r2_prompt_guard.py`, `test_r2_media_voice.py` | Audit r2 fixes: honest typed text reaches Claude byte-identical, forged header and frame shapes are neutralized, the guard is linear, album commits survive release, rewrite and restart, ffmpeg's input whitelist (real ffmpeg), the decoded voice length in the prompt | |
 | `test_phase3_r3_prompt_guard.py`, `test_phase3_r3_media.py` | Audit r3 fixes: only a bare source tag is exempt on line 1, ignorable code points and long `[message N]` numbers do not hide a header or frame tag, honest Telegram audio in other containers decodes (real ffmpeg) while an MP4 external reference is not followed, malformed commit records never stop a drain, `.commits` is a private dir, a complete record finishes its spool file | |
+| `test_mirror_core_hooks.py`, `test_telegram_mirror.py`, `test_mirror_media.py`, `test_mirror_never_web_to_telegram.py`, `test_golden_telegram_wire_mirror.py` | The Telegram mirror: core hook sites, inner-first `MirroredSink`, event shapes and gates, outbox origin, photo copy and the cross-repo sidecar fixture (`fixtures/mirror_sidecar_v1.json`), no web content on the Telegram wire with both transports live, and the golden wire byte-identical with the mirror on | |
 | `test_r1_voice_bounds.py`, `test_r1_prompt_guard.py`, `test_r1_media_fetch.py` | Audit r1 fixes: one voice duration cap, the real-ffmpeg bounded decode before whisper (too long, pause, timeout, missing ffmpeg, shared budget), the transcript marker on pause, frame and header neutralizing of owner text, short-copy and low-disk refusals, the copied video's own size, rewritten-spool commit records | |
 
 ## Not wired yet (hooks exist)

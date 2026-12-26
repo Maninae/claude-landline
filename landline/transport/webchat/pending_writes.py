@@ -5,7 +5,8 @@ output, so an event still queued when the daemon stops (the log was locked
 or unwritable) would otherwise be lost even though its item is committed.
 
 - Every content event is queued as a ``QueuedEvent``: a callable for the
-  writer that also knows its own ``record`` (event type + fields). Typing
+  writer that also knows its own ``record`` (event type + fields, plus
+  ``origin`` for an event mirrored from Telegram). Typing
   events and lock notices (``meta.lock``) have no record: a lock state is
   only ever the core's CURRENT state, published fresh after a replay.
 - At stop, ``persist_at_stop`` writes the records of every un-landed event,
@@ -47,23 +48,39 @@ OUTBOX_RETRY = "retry"                 # a read error (maybe transient): left in
 
 
 class QueuedEvent:
-    """One queued append: ``append(event_type, **fields)`` when run, a record when saved."""
+    """One queued append: ``append(event_type, **fields)`` when run, a record when saved.
 
-    def __init__(self, append: Callable[..., None], event_type: str, fields: Dict[str, Any]) -> None:
+    ``origin`` None is the sink's own origin; a mirrored event (``"telegram"``)
+    runs as ``append(event_type, origin=..., **fields)`` and saves its origin
+    in the record, so a replay keeps the "via Telegram" label.
+    """
+
+    def __init__(self, append: Callable[..., None], event_type: str, fields: Dict[str, Any],
+                 origin: Optional[str] = None) -> None:
         self._append = append
         self.event_type = event_type
         self.fields = fields
+        self.origin = origin
 
     def __call__(self) -> None:
-        self._append(self.event_type, **self.fields)
+        if self.origin is None:
+            self._append(self.event_type, **self.fields)
+        else:
+            self._append(self.event_type, origin=self.origin, **self.fields)
 
     def record(self) -> Optional[Dict[str, Any]]:
-        if self.event_type not in outbox_store.SINK_RECORD_TYPES:
+        if self.origin is None:
+            if self.event_type not in outbox_store.SINK_RECORD_TYPES:
+                return None
+        elif (self.origin not in outbox_store.MIRROR_RECORD_ORIGINS
+              or self.event_type not in outbox_store.MIRROR_RECORD_TYPES):
             return None
         meta = self.fields.get("meta")
         if isinstance(meta, dict) and "lock" in meta:
             return None
         record = {"type": self.event_type}
+        if self.origin is not None:
+            record["origin"] = self.origin
         record.update({key: value for key, value in self.fields.items() if value is not None})
         return record
 
@@ -140,7 +157,7 @@ def replay_at_start(chat_dir: Path, sink: Any) -> str:
         return OUTBOX_ABSENT
     for record in records:
         fields = {key: record[key] for key in outbox_store.RECORD_FIELDS if key in record}
-        sink.queue_event(record["type"], fields)
+        sink.queue_event(record["type"], fields, origin=record.get("origin"))
     sink.writer.submit(lambda: remove_after_replay(chat_dir))
     log("webchat: replaying %d chat event(s) saved at the last stop" % len(records))
     return OUTBOX_REPLAYED

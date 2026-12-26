@@ -118,27 +118,31 @@ class WebChatSink:
         """Wait until every queued write has landed; True when idle within ``timeout``."""
         return self.writer.flush(timeout)
 
-    def _append(self, event_type: str, **fields: Any) -> Dict[str, Any]:
-        return event_log.append_event(self.chat_dir, event_type, EVENT_ORIGIN, **fields)
+    def _append(self, event_type: str, origin: str = EVENT_ORIGIN, **fields: Any) -> Dict[str, Any]:
+        return event_log.append_event(self.chat_dir, event_type, origin, **fields)
 
     def _queue(self, event_type: str, **fields: Any) -> None:
         """Queue one append on the ordered writer (never blocks, never raises)."""
         self.queue_event(event_type, fields)
 
-    def queue_event(self, event_type: str, fields: Dict[str, Any]) -> None:
-        """Queue one event as a saveable ``QueuedEvent`` (also the outbox replay entry point)."""
-        self.writer.submit(QueuedEvent(self._append_or_warn, event_type, dict(fields)))
+    def queue_event(self, event_type: str, fields: Dict[str, Any], origin: Optional[str] = None) -> None:
+        """Queue one event as a saveable ``QueuedEvent`` (also the outbox replay entry point).
 
-    def _append_or_warn(self, event_type: str, **fields: Any) -> None:
-        """Append; if the log refuses the event itself, append a warning notice instead."""
+        ``origin`` None is this sink's own; the Telegram mirror passes ``"telegram"``
+        so its events share this writer's single ordered queue and outbox.
+        """
+        self.writer.submit(QueuedEvent(self._append_or_warn, event_type, dict(fields), origin=origin))
+
+    def _append_or_warn(self, event_type: str, origin: str = EVENT_ORIGIN, **fields: Any) -> None:
+        """Append; if the log refuses the event itself, append a warning notice (same origin) instead."""
         try:
-            self._append(event_type, **fields)
+            self._append(event_type, origin=origin, **fields)
         except event_log.ChatEventLogLockTimeout:
             raise   # busy, not refusing this content: the writer retries it
         except event_log.ChatEventLogError as refused:
             log("WebChatSink: %s event refused (%s); sent a notice instead"
                 % (event_type, type(refused).__name__))
-            self._append("notice", body=UNSTORABLE_EVENT_NOTICE, turn_id=fields.get("turn_id"),
+            self._append("notice", origin=origin, body=UNSTORABLE_EVENT_NOTICE, turn_id=fields.get("turn_id"),
                          meta={"level": NoticeLevel.WARNING.value})
 
     # Content (queued; never raises)

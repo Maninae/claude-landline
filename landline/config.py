@@ -161,18 +161,19 @@ DEFAULT_PRIMARY_TRANSPORT = "telegram"
 WEBCHAT_DEFAULT_POLL_MS = 150
 WEBCHAT_MIN_POLL_MS = 50
 WEBCHAT_MAX_POLL_MS = 2000
-_WEBCHAT_SUBKEYS = frozenset({"state_dir", "poll_ms"})
+_WEBCHAT_SUBKEYS = frozenset({"state_dir", "poll_ms", "mirror_telegram"})
 
 
 def _v_webchat(v: Any) -> dict:
-    """Validate ``webchat``: ``{"state_dir": "/abs/dir", "poll_ms": 150}``.
+    """Validate ``webchat``: ``{"state_dir": "/abs/dir", "poll_ms": 150, "mirror_telegram": true}``.
 
-    - Both subkeys optional; unknown subkeys fail.
+    - Every subkey optional; unknown subkeys fail.
     - ``state_dir`` is ``~``-expanded and must then be absolute.
     - ``poll_ms`` is an int (never a bool) in ``[WEBCHAT_MIN_POLL_MS, WEBCHAT_MAX_POLL_MS]``.
+    - ``mirror_telegram`` is a bool (default true): copy Telegram traffic into the web chat.
     """
     if not isinstance(v, dict):
-        raise ValueError("expected object with state_dir / poll_ms")
+        raise ValueError("expected object with state_dir / poll_ms / mirror_telegram")
     unknown = sorted(set(v) - _WEBCHAT_SUBKEYS)
     if unknown:
         raise ValueError("unknown webchat subkey(s): %s" % ", ".join(unknown))
@@ -194,6 +195,10 @@ def _v_webchat(v: Any) -> dict:
                 WEBCHAT_MIN_POLL_MS, WEBCHAT_MAX_POLL_MS,
             ))
         coerced["poll_ms"] = poll_ms
+    if "mirror_telegram" in v:
+        if not isinstance(v["mirror_telegram"], bool):
+            raise ValueError("mirror_telegram must be true or false")
+        coerced["mirror_telegram"] = v["mirror_telegram"]
     return coerced
 
 
@@ -405,6 +410,8 @@ PRIMARY_TRANSPORT = _cfg("primary_transport", DEFAULT_PRIMARY_TRANSPORT)
 _WEBCHAT_OVERRIDES = _cfg("webchat", {})
 WEBCHAT_STATE_DIR = Path(_WEBCHAT_OVERRIDES.get("state_dir") or (WORKSPACE / "state" / "chat"))
 WEBCHAT_POLL_MS = _WEBCHAT_OVERRIDES.get("poll_ms", WEBCHAT_DEFAULT_POLL_MS)
+# Copy Telegram traffic one way into the web chat (only when both transports run).
+WEBCHAT_MIRROR_TELEGRAM = _WEBCHAT_OVERRIDES.get("mirror_telegram", True)
 
 # Optional archive-extractor executable. Feature is OFF unless the deployer
 # points this at a real binary in landline.json (e.g. a mineru-side

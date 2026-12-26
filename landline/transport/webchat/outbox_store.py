@@ -9,7 +9,9 @@ owns HOW the file is read and written, and what it trusts:
   (``OutboxRefused``), like a wrong owner, mode, type or size; any other
   error is a read error (``OSError``, maybe transient).
 - Each line must be strict JSON (no NaN) of a type the sink itself writes,
-  never carrying ``meta.lock``; a malformed line is skipped and counted.
+  never carrying ``meta.lock``; a malformed line is skipped and counted. A
+  line with ``origin`` must be a mirrored Telegram event (``origin``
+  "telegram", types ``MIRROR_RECORD_TYPES``, no web receipt meta keys).
 - Saves write a temp file created exclusively (falling back to a unique name
   when the fixed one is occupied) and rename it over the outbox. Saves and
   appends are capped at ``MAX_PENDING_FILE_BYTES``; what does not fit is
@@ -37,6 +39,11 @@ UNREADABLE_OUTBOX_PATTERN = "pending-writes.unreadable-%013d.jsonl"
 RECORD_FIELDS = frozenset({"body", "turn_id", "bubble_id", "meta"})
 # Only what WebChatSink itself writes may be replayed (never user_msg, never typing).
 SINK_RECORD_TYPES = frozenset({"bubble_final", "status", "notice", "turn_start", "turn_end", "ack"})
+# Events mirrored from Telegram (``telegram_mirror``) carry their origin; nothing else may.
+MIRROR_RECORD_ORIGINS = frozenset({"telegram"})
+MIRROR_RECORD_TYPES = frozenset({"user_msg", "bubble_final", "status", "notice"})
+# Meta keys a mirrored event never carries (web-only receipts and lock state).
+MIRROR_FORBIDDEN_META_KEYS = frozenset({"lock", "client_msg_id", "undelivered", "delivered", "client_msg_ids"})
 MAX_PENDING_FILE_BYTES = 128 * 1024 * 1024
 # Opening the outbox failed for a reason that will not clear by retrying: refused, not a read error.
 REFUSAL_ERRNOS = frozenset({errno.ELOOP, errno.EACCES, errno.EPERM})
@@ -108,9 +115,17 @@ def _parse_record(line: bytes) -> Optional[Dict[str, Any]]:
         record = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("type") not in SINK_RECORD_TYPES:
+    if not isinstance(record, dict):
         return None
-    if set(record) - RECORD_FIELDS - {"type"}:
+    if "origin" in record:
+        if record["origin"] not in MIRROR_RECORD_ORIGINS or record.get("type") not in MIRROR_RECORD_TYPES:
+            return None
+        meta = record.get("meta")
+        if isinstance(meta, dict) and set(meta) & MIRROR_FORBIDDEN_META_KEYS:
+            return None
+    elif record.get("type") not in SINK_RECORD_TYPES:
+        return None
+    if set(record) - RECORD_FIELDS - {"type", "origin"}:
         return None
     if any(not isinstance(record.get(key), str) for key in ("body", "turn_id", "bubble_id") if key in record):
         return None

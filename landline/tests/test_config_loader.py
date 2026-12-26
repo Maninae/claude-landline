@@ -646,3 +646,15 @@ class TestWebchatValidation:
         overridden = json.loads(_run_config_probe(tmp_path, probe))
         assert overridden["dir"] == "/srv/landline-chat"
         assert overridden["poll"] == 400
+
+    def test_mirror_telegram_is_a_bool_defaulting_to_true(self, tmp_path):
+        assert self._load(tmp_path, {"mirror_telegram": False})["webchat"] == {"mirror_telegram": False}
+        assert self._load(tmp_path, {"mirror_telegram": True})["webchat"] == {"mirror_telegram": True}
+        for bad in (0, 1, "true", None, [True]):
+            with pytest.raises(SystemExit):
+                self._load(tmp_path, {"mirror_telegram": bad})
+        probe = "from landline import config; import sys; sys.stdout.write(repr(config.WEBCHAT_MIRROR_TELEGRAM))"
+        (tmp_path / "landline.json").write_text("{}")
+        assert _run_config_probe(tmp_path, probe) == "True"
+        (tmp_path / "landline.json").write_text(json.dumps({"webchat": {"mirror_telegram": False}}))
+        assert _run_config_probe(tmp_path, probe) == "False"

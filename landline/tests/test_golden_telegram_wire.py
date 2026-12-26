@@ -96,12 +96,16 @@ UNUSED_PID = 999999  # above macOS's pid ceiling: os.kill on it fails with ESRCH
 # ============================================================================
 
 
-def build_daemon_under_test(stack: contextlib.ExitStack, tmp_path: Path) -> Any:
+def build_daemon_under_test(stack: contextlib.ExitStack, tmp_path: Path, with_web_mirror: bool = False) -> Any:
     """Start the real daemon main loop on a thread, fed by a deterministic fake poller.
 
     Returns a harness namespace that ``feed_updates`` understands. All
     teardown is registered on ``stack`` (it must already hold the wire and
     subprocess patches, so teardown runs while they are still active).
+
+    ``with_web_mirror`` also runs the web chat on ``tmp_path / "chat"`` with the
+    Telegram mirror on (``test_golden_telegram_wire_mirror.py``): the Telegram
+    wire must stay byte-identical.
     """
     from landline import claude as claude_facade
     from landline import config
@@ -137,12 +141,19 @@ def build_daemon_under_test(stack: contextlib.ExitStack, tmp_path: Path) -> Any:
     ):
         stack.enter_context(patch(target, value))
 
+    transport_names = ["telegram"]
+    if with_web_mirror:
+        from landline.tests.webchat_helpers import make_chat_dir
+        stack.enter_context(patch("landline.config.WEBCHAT_STATE_DIR", make_chat_dir(tmp_path)))
+        transport_names = ["telegram", "webchat"]
+
     with patch("signal.signal"):  # keep pytest's own SIGINT handler
         daemon = LandlineDaemon(
             run_claude_fn=run_claude_streaming,
             shutdown_hook=ClaudeStreamShutdownHook(),
             failure_tracker=ClaudeFailureTracker(),
-            transport_factory=lambda context: build_transports(["telegram"], context),
+            transport_factory=lambda context: build_transports(transport_names, context,
+                                                               mirror_telegram=with_web_mirror),
             primary_transport="telegram",
         )
     run_thread = threading.Thread(target=daemon.run, name="golden-daemon-run", daemon=True)

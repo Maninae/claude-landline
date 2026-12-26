@@ -26,6 +26,7 @@ from landline.config import (
 )
 from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
+from landline.runtime.owner_mirror import mirror_file_item
 from landline.transport.base import AckState, InboundItem, InboundKind, MediaRef
 
 UNSUPPORTED_WITH_MEDIA_NOTICE = (
@@ -148,6 +149,8 @@ def classify_items(daemon, items: List[InboundItem]) -> ClassifiedItems:
                     media.mime_type if media else None,
                 )
             )
+            # A refused document is still the owner's message (the mirror re-checks the lock).
+            mirror_file_item(daemon, item, "document")
             send_unsupported_notice(daemon, item, has_media=True)
         elif kind is InboundKind.UNSUPPORTED:
             send_unsupported_notice(daemon, item, has_media=item.has_unsupported_media)

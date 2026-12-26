@@ -45,6 +45,7 @@ from landline.media.filenames import safe_basename
 from landline.runtime.logging import log
 from landline.runtime.prompt_guard import neutralize_caption_text
 from landline.runtime.source_tag import prefix_source_tag
+from landline.runtime.owner_mirror import mirror_file_item
 from landline.runtime.state import log_conversation
 from landline.transport.base import InboundItem
 
@@ -277,6 +278,7 @@ def dispatch_document(daemon: "LandlineDaemon", item: InboundItem) -> None:
     if daemon._check_lock_gate([item]):
         clear_acks(daemon, [item])
         return
+    mirror_file_item(daemon, item, "document")
 
     chat_id = item.conversation_id
     media = item.media[0] if item.media else None

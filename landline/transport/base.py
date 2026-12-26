@@ -180,6 +180,50 @@ class StatusLine:
         )
 
 
+@dataclass(frozen=True)
+class MirroredAttachment:
+    """One attachment of a mirrored owner message (``MirroredOwnerMessage``).
+
+    Attributes:
+        kind: "photo" | "voice" | "video" | "document".
+        local_path: photos only: the file the core already fetched (the
+            mirror copies it); None for every other kind or a failed fetch.
+        size_bytes / duration_seconds: as advertised by the sender (UNTRUSTED).
+        name: documents only: the sender's file name (UNTRUSTED; the mirror
+            sanitizes it for display and never logs it).
+    """
+
+    kind: str
+    local_path: Optional[str] = None
+    size_bytes: Optional[int] = None
+    duration_seconds: Optional[int] = None
+    name: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class MirroredOwnerMessage:
+    """An owner message handed to a mirroring sink's ``mirror_owner_message`` hook.
+
+    Built by the core only after the lock gate passed, from the ORIGINAL owner
+    text (never the prompt Claude sees). Plain sinks have no hook; the core
+    looks it up with ``getattr(sink, "mirror_owner_message", None)``.
+
+    Attributes:
+        mirror_id: dedupe key, ``"tg-" + item_id`` (album: the first item's id).
+        text: the owner's text, caption, or command line (None for media only).
+        attachments: in order; empty for text and commands.
+        is_command: a slash command (``/pause`` included).
+        transcript / transcript_failed: voice only; exactly one is set.
+    """
+
+    mirror_id: str
+    text: Optional[str]
+    attachments: Tuple[MirroredAttachment, ...] = ()
+    is_command: bool = False
+    transcript: Optional[str] = None
+    transcript_failed: bool = False
+
+
 class Sink(Protocol):
     """Outbound surface for ONE conversation. Every method is synchronous.
 

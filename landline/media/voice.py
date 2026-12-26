@@ -45,6 +45,7 @@ from landline.media.filenames import safe_basename
 from landline.media.transcribe import TranscribeResult, transcribe_file
 from landline.media.voice_decode import bounded_voice_clip
 from landline.runtime.logging import log
+from landline.runtime.owner_mirror import mirror_voice_item
 from landline.runtime.prompt_guard import neutralize_caption_text
 from landline.runtime.source_tag import prefix_source_tag
 from landline.runtime.state import log_conversation
@@ -91,7 +92,12 @@ def process_voice_batch(daemon: "LandlineDaemon", items: List[InboundItem]) -> N
 
 
 def _send_transcript(daemon: "LandlineDaemon", item: InboundItem, text: Optional[str]) -> None:
-    """``Sink.send_transcript`` for ``item``; a sink without it, or any error, is ignored."""
+    """``Sink.send_transcript`` for ``item``; a sink without it, or any error, is ignored.
+
+    Also the voice mirror point: a mirroring sink gets the owner's voice message
+    once, transcript inline (None = failed); the mirror dedupes by item.
+    """
+    mirror_voice_item(daemon, item, text)
     try:
         send_transcript = getattr(daemon._sink_for_item(item), "send_transcript", None)
         if send_transcript is not None:
@@ -235,6 +241,7 @@ def dispatch_voice(daemon: "LandlineDaemon", item: InboundItem) -> None:
             # the flag, so a still-pending /pause item takes the
             # "already consumed" branch. The voice content is NOT dispatched;
             # the failure marker still ends the client's "Transcribing...".
+            mirror_voice_item(daemon, item, None)   # owner message before "(Paused.)"; _bail's repeat is deduped
             daemon._sink_for_item(item).send_text("(Paused.)")
             if pause_flag is not None:
                 try:

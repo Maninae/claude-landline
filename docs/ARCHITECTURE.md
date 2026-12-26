@@ -102,8 +102,9 @@ every other package is imported from its owning sub-module.
 
 | Module | Purpose |
 |---|---|
-| `base.py` | The pinned contract: `InboundItem`, `MediaRef`, `InboundKind`, `StatusLine`, `AckState`, `TransportCapabilities`, `TransportHooks`, `TransportContext`, `Transport`, `Sink` |
+| `base.py` | The pinned contract: `InboundItem`, `MediaRef`, `InboundKind`, `StatusLine`, `AckState`, `TransportCapabilities`, `TransportHooks`, `TransportContext`, `Transport`, `Sink`, `MirroredOwnerMessage`, `MirroredAttachment` |
 | `registry.py` | Name → backend builder (`TRANSPORT_BUILDERS`, `build_transports`); the only core-side module that imports a backend (lazily) |
+| `mirroring.py` | `MirroringTransport` / `MirroredSink`: Telegram unchanged, its content then copied one way to the web chat's `TelegramMirror` (wired by `registry.py` when both transports run) |
 
 ### `transport/telegram/` — the Telegram backend
 
@@ -141,6 +142,7 @@ every other package is imported from its owning sub-module.
 | `sink.py` | `WebChatSink` — every sink call becomes one chat event (`bubble_final`, `status`, `notice`, `typing`, `ack`, `turn_start` / `turn_end`) |
 | `event_log.py` | Vendored chat event log (byte-identical copy in the web app); append under `flock`, followers by seq |
 | `capabilities.py` | Leaf — `TRANSPORT_NAME`, owner ids, `WEBCHAT_CAPABILITIES` |
+| `telegram_mirror.py`, `mirror_media.py`, `jpeg_dimensions.py` | The Telegram mirror: mirrored events (origin `telegram`), the photo copy into `media/`, the bounded JPEG size walk |
 
 ### `media/` — inbound media handlers
 
@@ -170,6 +172,7 @@ every other package is imported from its owning sub-module.
 | `lock.py` | `LockManager` — passphrase, lockout, idle expiry |
 | `batch_classifier.py` | `classify_items` — buckets one batch of `InboundItem`s; unsupported notice, document gate, length cap, RECEIVED acks inline |
 | `usage_stats.py` | Per-day turn / token / notional-cost counters surfaced in `/status` |
+| `owner_mirror.py` | Inbound mirror hooks: hands an owner message (raw text, after the lock gate) to a sink's optional `mirror_owner_message`; no-op for plain sinks, never raises |
 | `source_tag.py` | `[via telegram]` / `[via web]` tag on every owner message's prompt text (text headers, media first line); transcripts and inject reports stay untagged |
 | `prompt_guard.py` | Keeps owner text from passing for prompt structure: `neutralize_plain_text` (typed text: only forged Landline header lines, the first line too unless it is exactly a bare source tag, never frame tags or markdown) and `neutralize_caption_text` (captions, transcripts: also handler headers and frame tags incl. `<injected-report>` / `<system>`); a backslash before a forged bracket, `&lt;` for a frame tag; linear time |
 
