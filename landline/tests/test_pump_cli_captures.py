@@ -1,6 +1,6 @@
 """Background reports on every event ORDER captured from the real Claude Code CLI (2.1.352).
 
-``fixtures/cc_orderings_v4.json`` holds 102 real captures reduced to what the pump reads, with
+``fixtures/cc_orderings_v5.json`` holds 123 real captures reduced to what the pump reads, with
 synthetic text and ids. ``sent`` marks where a message was written and ``tag`` names it; by
 default the ``LAUNCH`` and ``W_*`` messages are web turns and every other one a Telegram turn.
 ``spawn`` starts a Claude process (each after the first is a respawn: a new pump), ``sigint``
@@ -10,6 +10,8 @@ scheduled prompt) or "subagent text", plus " {web}" / " {tg}" when the original 
 web- or Telegram-launched work (ground truth). ``task_owner_tags`` lists the turns that started
 top-level tasks or standing work (Monitor, ScheduleWakeup, CronCreate). ``command_lifecycle``
 events are kept: with them the pump attributes every block by Claude Code's own announcement.
+Task events keep ``run_id`` and results keep ``origin`` (a report block's ``origin.runId`` names
+the run it reported; a monitor line's origin has none).
 
 A capture whose later message was written while the earlier turn would still be pending under
 the lifecycle rule is not replayable as captured (Landline writes one message at a time and
@@ -42,7 +44,7 @@ import pytest
 from landline.claude.pump import StreamPump, TurnHandle
 from landline.tests.test_stream_pump import _FakeProc, _FakeSender
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v4.json").read_text())
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v5.json").read_text())
 ORDERINGS = FIXTURE["orderings"]
 
 
@@ -144,6 +146,9 @@ FOLD_LIMIT_CAPTURES = {"mixbusy_m2"}
 # The shared-session limit (documented): the Telegram job's own, correctly routed report mentions
 # the web cron by name, so its ground-truth label reads as web-owned.
 SHARED_SESSION_MENTIONS = {"cronjob2_m035"}
+# F1: a Telegram message folded into a block that writes to the web is answered there (the
+# Telegram side gets the notice), so its "telegram reply" text is on the web by design.
+FOLDED_INTO_WEB_CAPTURES = {"foldreport", "foldweb"}
 
 
 def reports(texts):
@@ -161,7 +166,10 @@ def test_every_capture_routes_replies_home_and_leaves_nothing_owed(name):
     for role, handle in handles:
         assert handle.done.is_set(), (role, "dispatch never completed")
     assert not any(text.startswith("web reply") for text in texts["telegram"]), texts
-    assert not any(text.startswith("telegram reply") for text in texts["web"]), texts
+    if name in FOLDED_INTO_WEB_CAPTURES:
+        assert "(Answered in the web chat.)" in texts["telegram"], texts
+    else:
+        assert not any(text.startswith("telegram reply") for text in texts["web"]), texts
     assert not any(text.startswith("subagent") for text in texts["web"] + texts["telegram"]), texts
     if all(tag == "LAUNCH" or tag.startswith("W_") for tag in ORDERINGS[name]["task_owner_tags"]):
         assert reports(texts["telegram"]) == [], texts
@@ -218,10 +226,10 @@ def test_b8_each_job_reports_home_and_the_telegram_reply_stays_on_telegram(name)
     assert left == 0 and all(handle.done.is_set() for _, handle in handles)
     assert [t for t in texts["telegram"] if t.startswith("telegram reply")], texts
     assert web_owned(texts["telegram"]) == [], texts
-    # Strict fail private: the Telegram job's report may land on the web while the web job still
-    # runs, never lost; so two reports in total, the web job's on the web.
-    assert sum(t.startswith("report text 1") for t in texts["web"] + texts["telegram"]) == 2, texts
-    assert sum(t.startswith("report text 1") for t in texts["telegram"]) <= 1, texts
+    # Telegram only on proof: the Telegram job's report block names its run (origin.runId), so it
+    # goes to Telegram even while the web job runs; the web job's report stays on the web.
+    assert sum(t.startswith("report text 1") for t in texts["web"]) == 1, texts
+    assert sum(t.startswith("report text 1") for t in texts["telegram"]) == 1, texts
 
 
 # B6: standing work launched from the web (a monitor, a wakeup, a cron) writes plain blocks no
@@ -279,3 +287,30 @@ def test_r5_shapes_complete_and_stay_private(name):
     texts, handles, left = replay(name)
     assert web_owned(texts["telegram"]) == [], texts
     assert left == 0
+
+
+# Audit round 6. B12: a web monitor's late blocks (lines queued when it exits, its expiry notice)
+# open after its notification; they carry no runId, so they never take a Telegram report's route.
+# The Telegram job's own report (its result names the job's run) still reaches Telegram.
+
+def tg_owned(texts):
+    return [text for text in texts if text.endswith("{tg}")]
+
+
+@pytest.mark.parametrize("name", ["monexit_25", "monexit_40", "monexit_60", "monexpire_0", "monexpire_2",
+                                  "monsilent_tg", "monfail_tg", "montimeout_w"])
+def test_b12_late_monitor_blocks_never_take_a_telegram_route(name):
+    texts, handles, left = replay(name)
+    assert web_owned(texts["telegram"]) == [], texts
+    assert tg_owned(texts["web"]) == [], texts   # the Telegram job's report is not stolen either
+    assert all(handle.done.is_set() for _, handle in handles) and left == 0
+
+
+# F1 (lead's intent): a Telegram message folded into a web job's report block is answered on the
+# web; Telegram gets the fixed notice and its turn completes.
+
+def test_f1_a_telegram_message_folded_into_a_web_block_answers_on_the_web():
+    texts, handles, left = replay("foldweb")
+    assert web_owned(texts["telegram"]) == [], texts
+    assert texts["telegram"][-1] == "(Answered in the web chat.)", texts
+    assert all(handle.done.is_set() for _, handle in handles)

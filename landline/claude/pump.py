@@ -20,22 +20,28 @@ completions: subagents, `run_in_background` Bash).
   `isReplay` and our `uuid` when it consumes it; an echo for the pending
   handle inside an open unsolicited block hands that block to the handle
   (``_adopt_open_block``). No echo means the next-init rule, unchanged.
-- Attribution ("Telegram only on proof"; orderings from 102 real CLI captures,
-  ``tests/fixtures/cc_orderings_v4.json``). Claude Code writes ``command_lifecycle``
+- Attribution ("Telegram only on proof"; orderings from 123 real CLI captures,
+  ``tests/fixtures/cc_orderings_v5.json``). Claude Code writes ``command_lifecycle``
   ``started`` between blocks naming what the NEXT block runs. Once one has been seen on
   this process (``_attribute_announced``):
   * ``started`` with our message uuid: that message's own block; a pending turn takes a
-    block ONLY then. Several of ours named at once (a joined turn) with any web message
-    among them: the answer goes to the web only, and each Telegram message among them
-    gets ``JOINED_ANSWER_NOTICE`` (a pending Telegram turn completes on it).
-  * ``started`` with ``wakeup_source`` (a cron / wakeup prompt): unsolicited, takes no owed
-    report, fails private.
-  * announced by nothing: a task report or a monitor line. It takes the oldest owed
-    report; a report owed to Telegram while ANY task launched off Telegram still runs
-    fails private instead (it may be that task's line; the entry is dropped, so a
-    Telegram job's report can land on the web, never lost). Nothing owed: fail private.
-  * a ``started`` inside an open block is a message folded into that block (its echo
-    adopts it); it never describes the next block.
+    block ONLY then (or when its echo is folded into an unsolicited block). Several of
+    ours named at once (a joined turn) with any web message among them: the answer goes to
+    the web only, and each Telegram message among them gets ``JOINED_ANSWER_NOTICE``.
+    Announcements are deduped and capped; one naming an unknown uuid, or a message whose
+    block already came, fails private and takes no owed report.
+  * ``started`` with ``wakeup_source`` (a cron / wakeup prompt): fails private, takes no
+    owed report.
+  * announced by nothing: a task report, a monitor line, or a monitor's expiry notice
+    (these can come AFTER the monitor's notification). While a report is owed to Telegram
+    the block's output is HELD (``_HeldSender``); at its ``result`` it goes to Telegram only
+    when ``origin.runId`` names a Telegram task's owed report (that entry is used up);
+    anything else fails private, and a held block that folded in a task launched off
+    Telegram fails private whatever it reports. A result with no ``origin`` at all uses up
+    the oldest Telegram entry. With no Telegram report owed the block takes the oldest owed
+    report and streams. Nothing owed: fail private.
+  * a Telegram message folded into a block that is writing off Telegram is answered there:
+    the Telegram turn completes on ``JOINED_ANSWER_NOTICE`` and the block stays where it is.
   Fail private = the newest conversation off ``LESS_PRIVATE_TRANSPORTS`` that dispatched
   on this process (the web chat), else the last dispatched one.
 - Owed reports (both modes): ``system/task_started`` inside a block records that block's
@@ -47,7 +53,9 @@ completions: subagents, `run_in_background` Bash).
   text) and a subagent's own command owe nothing. Subagent events (``parent_tool_use_id``)
   never open a block. Owed reports name a conversation; its current sender is looked up
   when the block opens. Past the 256 caps the oldest entry is dropped with a log line.
-- Fallback for a CLI that never writes ``command_lifecycle``: echo heuristics. Each new
+- Fallback for a CLI that never writes ``command_lifecycle`` (one log line says so after its
+  first turn): echo heuristics, WEAKER (rounds 5 and 6 measured web content on Telegram
+  through them); web and Telegram together want a CLI that writes the events. Each new
   block takes one owed report; a pending turn takes any other block. With a dispatch
   pending and an echo seen, a report owed to another conversation, or standing web work,
   opens the block there first and the message's echo hands it back (and gives the report
@@ -101,8 +109,13 @@ LESS_PRIVATE_TRANSPORTS = frozenset({"telegram"})
 # Dispatched messages remembered so a late echo can be matched to its conversation.
 MAX_RECENT_DISPATCHES = 16
 # What a Telegram turn shows when Claude Code answered its message together with a web
-# message (one joined turn): the answer itself goes to the web chat only.
+# message (one joined turn, or a fold into a block writing to the web): the answer goes to
+# the web chat only.
 JOINED_ANSWER_NOTICE = "(Answered in the web chat.)"
+# Announced command uuids kept between two blocks (deduped; the CLI names one or two).
+MAX_ANNOUNCED_UUIDS = 32
+# Our message uuids whose block was already attributed: a later announcement of them is stale.
+MAX_ANSWERED_UUIDS = 64
 # Claude Code's replay of a finished task folded into the running turn.
 TASK_NOTIFICATION_TAG = "<task-notification>"
 TASK_ID_PATTERN = re.compile(r"<task-id>\s*([^<\s]{1,200})\s*</task-id>")
@@ -189,6 +202,34 @@ class TurnHandle:
         self.result_duration_ms: Optional[int] = None
 
 
+class _HeldSender:
+    """Records an unannounced block's output until its ``result`` proves whose report it is.
+
+    Used only while a report is owed to Telegram (pump thread only). It stands in for the
+    private conversation (its ``sink``) until released: to Telegram when the result's
+    ``origin.runId`` names a Telegram task's owed report, else to the private conversation.
+    """
+
+    def __init__(self, fallback: Any) -> None:
+        self.fallback = fallback
+        self.sink = getattr(fallback, "sink", None)
+        self.ops: List[Tuple[str, Any]] = []
+        # A task launched off Telegram folded into this block: it fails private whatever it reports.
+        self.folded_private = False
+
+    def text(self, delta: str) -> None:
+        self.ops.append(("text", delta))
+
+    def status(self, line: Any) -> None:
+        self.ops.append(("status", line))
+
+    def flush(self) -> None:
+        self.ops.append(("flush", None))
+
+    def turn_boundary(self, turn_id: str, started: bool) -> None:
+        self.ops.append(("turn_boundary", (turn_id, started)))
+
+
 class _Block:
     """Pump-thread-only state for one open turn block (init..result)."""
 
@@ -265,6 +306,10 @@ class StreamPump:
         self._lifecycle_seen = False
         self._announced_uuids: List[str] = []
         self._announced_scheduled = False
+        self._answered_uuids: "OrderedDict[str, None]" = OrderedDict()
+        # run_id -> task_id (bounded): a report block's result names its run (``origin.runId``).
+        self._run_task_ids: "OrderedDict[str, str]" = OrderedDict()
+        self._no_lifecycle_warned = False
         self._read_error: Optional[str] = None
         self._init_anomaly_logged = False
         self._thread = threading.Thread(
@@ -367,6 +412,7 @@ class StreamPump:
             # EOF/error: flush a dangling unsolicited block's tail, ALWAYS
             # complete a pending handle (so dispatcher never hangs).
             if block is not None and block.handle is None:
+                self._release_held(block)
                 self._flush_block_sender(block)
                 self._end_turn(block)
             self._complete_pending(self._read_error, open_block=block)
@@ -506,6 +552,11 @@ class StreamPump:
         tool_use_id = event.get("tool_use_id")
         if isinstance(tool_use_id, str) and tool_use_id in self._subagent_tool_use_ids:
             return   # same, for a CLI that does not flag it
+        run_id = event.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            self._run_task_ids[run_id] = task_id
+            while len(self._run_task_ids) > MAX_TRACKED_TASKS:
+                self._run_task_ids.popitem(last=False)
         if subtype == "task_started":
             sender = block.sender if block is not None else None
             launched_here = block is not None and isinstance(tool_use_id, str) and tool_use_id in block.seen_tool_ids
@@ -552,7 +603,8 @@ class StreamPump:
             self._announced_scheduled = True
             return
         command_uuid = event.get("command_uuid")
-        if isinstance(command_uuid, str) and command_uuid:
+        if (isinstance(command_uuid, str) and command_uuid and command_uuid not in self._announced_uuids
+                and len(self._announced_uuids) < MAX_ANNOUNCED_UUIDS):
             self._announced_uuids.append(command_uuid)
 
     def _forget_task(self, task_id: str) -> None:
@@ -615,6 +667,11 @@ class StreamPump:
         if TASK_NOTIFICATION_TAG not in text:
             return
         folded = set(TASK_ID_PATTERN.findall(text))
+        if block is not None and isinstance(block.sender, _HeldSender):
+            for folded_task_id in folded:
+                launcher = self._task_senders.get(folded_task_id) or self._finished_task_routes.get(folded_task_id)
+                if launcher is not None and not is_less_private(launcher):
+                    block.sender.folded_private = True   # e.g. a web monitor's line folded into a Telegram report
         self._finished_task_senders = [
             (task_id, sender) for task_id, sender in self._finished_task_senders if task_id not in folded]
 
@@ -677,6 +734,15 @@ class StreamPump:
             sender = self._pending_sender
         if handle is None or handle.message_uuid != echoed_uuid:
             return
+        self._release_held(block)   # what a held block wrote before the echo fails private
+        if (self._lifecycle_seen and block.saw_assistant and is_less_private(sender)
+                and not is_less_private(block.sender)):
+            # A Telegram message folded into a block that was already writing off Telegram (a web
+            # job's report running a tool) is answered there, like a joined turn: the Telegram
+            # turn completes on the notice, nothing is handed over. An echo that opens the block
+            # (no assistant event yet) is the message's own block and is handed over as before.
+            self._answer_elsewhere(sender, handle)
+            return
         log("StreamPump: dispatched message was consumed inside a running "
             "background turn; that turn now completes the dispatch")
         if sender is not block.sender:
@@ -708,6 +774,7 @@ class StreamPump:
                 log("StreamPump: system/init arrived while a turn block was "
                     "still open — re-anchoring on the new block")
             if block.handle is None:
+                self._release_held(block)
                 self._flush_block_sender(block)
                 self._end_turn(block)
                 block = self._attribute_block()
@@ -792,16 +859,27 @@ class StreamPump:
           pending message's block, or the named earlier message's conversation.
         - A scheduled prompt (``wakeup_source``): unsolicited, never takes an owed report, fails
           private.
-        - Announced by nothing: a report or a monitor line; it takes the oldest owed report. A
-          report owed to Telegram while ANY task launched off Telegram still runs may be that
-          task's line: it fails private (the entry is dropped). Nothing owed: fail private.
+        - Announced, but for none of our live messages (an unknown uuid, one whose block already
+          came): fails private, takes no owed report.
+        - Announced by nothing: a report or a monitor line. While a report is owed to Telegram
+          its output is HELD; at its ``result`` it goes to Telegram only when ``origin.runId``
+          names a Telegram task's owed report (that entry is used up); anything else fails
+          private. With no Telegram report owed it takes the oldest owed report. Nothing owed:
+          fail private.
         A pending turn never takes a block that was not announced for it.
         """
         fallback = self._live_sender(private_sender) if private_sender is not None else self._idle_sender(idle_route)
         if announced:
             with self._lock:
-                named = [(uuid, self._recent_dispatches.get(uuid)) for uuid in announced]
+                named = [(uuid, self._recent_dispatches.get(uuid)) for uuid in announced
+                         if uuid not in self._answered_uuids]
             named = [(uuid, named_sender) for uuid, named_sender in named if named_sender is not None]
+            for uuid, _ in named:
+                self._answered_uuids[uuid] = None
+                while len(self._answered_uuids) > MAX_ANSWERED_UUIDS:
+                    self._answered_uuids.popitem(last=False)
+            if not named:
+                return _Block(None, fallback)
             private_named = [named_sender for _, named_sender in named if not is_less_private(named_sender)]
             pending_named = handle is not None and any(uuid == handle.message_uuid for uuid, _ in named)
             if len(named) > 1 and private_named:
@@ -818,17 +896,65 @@ class StreamPump:
                 return _Block(None, self._live_sender(named[-1][1]))
         if scheduled:
             return _Block(None, fallback)
+        telegram_owed = any(is_less_private(self._live_sender(owed)) for _, owed in self._finished_task_senders)
+        if telegram_owed and private_sender is not None:
+            # It may be a Telegram task's report, or a web monitor's line or expiry notice (those can
+            # come after the monitor ended): hold it until its result names what it reported.
+            return _Block(None, _HeldSender(fallback))
         claimed = self._finished_task_senders.pop(0) if self._finished_task_senders else None
         if claimed is None:
             return _Block(None, fallback)
-        report_sender = self._live_sender(claimed[1])
-        private_running = any(not is_less_private(running) for running in self._task_senders.values())
-        if is_less_private(report_sender) and private_running and private_sender is not None:
-            log("StreamPump: a report owed to Telegram while a task off Telegram runs; failing private")
-            return _Block(None, fallback)
-        block = _Block(None, report_sender)
+        block = _Block(None, self._live_sender(claimed[1]))
         block.claimed_report = claimed
         return block
+
+    def _take_reported(self, event: Dict) -> Optional[Any]:
+        """The conversation owed the report this result names (``origin.runId``); that entry is used up.
+
+        A result with no ``origin`` at all (a CLI that does not write it) uses up the oldest
+        Telegram entry, so the queue cannot go stale; its block still fails private.
+        """
+        origin = event.get("origin")
+        if not isinstance(origin, dict):
+            for index, (_, owed_sender) in enumerate(self._finished_task_senders):
+                if is_less_private(self._live_sender(owed_sender)):
+                    del self._finished_task_senders[index]
+                    log("StreamPump: a held block's result names no origin; dropped the oldest Telegram report")
+                    break
+            return None
+        run_id = origin.get("runId")
+        task_id = self._run_task_ids.get(run_id) if isinstance(run_id, str) else None
+        if task_id is None:
+            return None
+        for index, (owed_task_id, owed_sender) in enumerate(self._finished_task_senders):
+            if owed_task_id == task_id:
+                del self._finished_task_senders[index]
+                return self._live_sender(owed_sender)
+        return None
+
+    def _release_held(self, block: _Block, target: Optional[Any] = None) -> None:
+        """Replay a held block's output to ``target`` (default: fail private); it becomes the block's sender."""
+        held = block.sender
+        if not isinstance(held, _HeldSender):
+            return
+        target = target if target is not None else held.fallback
+        block.sender = target
+        for routes in (self._task_senders, self._finished_task_routes):
+            for task_id, launcher in list(routes.items()):
+                if launcher is held:
+                    routes[task_id] = target
+        if target is None:
+            return
+        for operation, argument in held.ops:
+            try:
+                if operation == "turn_boundary":
+                    target.turn_boundary(*argument)
+                elif operation == "flush":
+                    target.flush()
+                else:
+                    getattr(target, operation)(argument)
+            except Exception as replay_error:
+                log("StreamPump: releasing a held block failed: %s" % type(replay_error).__name__)
 
     def _answer_elsewhere(self, telegram_sender: Any, handle: Optional[TurnHandle]) -> None:
         """Tell a Telegram conversation its message was answered in the web chat; complete ``handle``."""
@@ -994,6 +1120,10 @@ class StreamPump:
                 self._end_turn(block)
                 return None
             handle.final_result = event.get("result", "") or ""
+            if not self._lifecycle_seen and not self._no_lifecycle_warned:
+                self._no_lifecycle_warned = True
+                log("StreamPump: this Claude Code wrote no command_lifecycle by the end of its first turn; "
+                    "attribution uses the weaker echo fallback (web and Telegram together want a CLI with it)")
             sid = event.get("session_id")
             if sid:
                 handle.result_session_id = sid
@@ -1028,8 +1158,13 @@ class StreamPump:
             handle.done.set()
             return None
 
-        # Unsolicited block: if model's text only arrived in the result
-        # payload, deliver it; then mark the bubble boundary.
+        # Unsolicited block: a held one is released to the owner its result proves (else private).
+        if isinstance(block.sender, _HeldSender):
+            reported_owner = self._take_reported(event)
+            if block.sender.folded_private:
+                reported_owner = None   # it folded in a task launched off Telegram: never to Telegram
+            self._release_held(block, reported_owner)
+        # If model's text only arrived in the result payload, deliver it; then mark the bubble boundary.
         final_text = (event.get("result", "") or "").strip()
         if final_text and not block.routed_any_text and block.sender is not None:
             block.sender.text(final_text)

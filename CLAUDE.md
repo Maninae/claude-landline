@@ -462,11 +462,13 @@ Rules:
   proof", `claude/pump.py`): Claude Code's `command_lifecycle` `started` names
   what the next block runs; a pending turn takes a block only when it is named;
   a joined turn with a web message answers on the web only (Telegram gets
-  "(Answered in the web chat.)"); scheduled prompts and blocks announced by
-  nothing fail private (to the web chat once it dispatched on this Claude
-  process), except an owed report, which goes to its launcher unless it is owed
-  to Telegram while any task launched off Telegram still runs. The old echo
-  heuristics run only on a CLI that never writes `command_lifecycle`. Best
+  "(Answered in the web chat.)", as does a Telegram message folded into a
+  web-bound block); scheduled prompts and unknown or stale announcements fail
+  private (to the web chat once it dispatched on this Claude process); a block
+  announced by nothing goes to Telegram only when its result's `origin.runId`
+  names a Telegram task's owed report (held until then while one is owed). The
+  old echo heuristics run only on a CLI that never writes `command_lifecycle`
+  (logged once; weaker). Best
   effort, never a privacy boundary: folds and the shared session (docs/transport.md). A
   restart run by background work continues in the last dispatched
   conversation (documented limit); a continuation kept across a locked start

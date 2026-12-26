@@ -117,6 +117,9 @@ class TestS8AtLeastOnceWebOutput:
         now = [100.0]
         transport._monotonic = lambda: now[0]
         start_without_poll_thread(transport, RecordingHooks())
+        # The start's own open-turn repair is a queued write: let it land first, or it can run
+        # after the append below and close the turn with reason "restart" (audit r6 n22).
+        assert transport.sink_for("owner").flush(5.0)
         # A turn whose end never landed while the dir was briefly refused.
         event_log.append_event(chat_dir, "turn_start", "webchat", turn_id="cccccccccccc")
         os.chmod(str(chat_dir / "inbound"), 0o755)

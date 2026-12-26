@@ -34,16 +34,18 @@ class TestLifecycleAttribution(RealOrderingCase):
 
     def test_a_scheduled_prompt_fails_private_and_takes_no_owed_report(self):
         self.own_turn(self.web, text="hello")
-        self.own_turn(self.telegram, task_started("t1"), text="started")
-        self.feed(task_notification("t1"), {"type": "command_lifecycle", "state": "started",
-                                             "command_uuid": "cron-1", "wakeup_source": "schedule_wakeup"},
+        self.own_turn(self.telegram, dict(task_started("t1"), run_id="run-t1"), text="started")
+        report_result = dict(_result_event("tg job report"), origin={"kind": "task-notification", "runId": "run-t1"})
+        self.feed(dict(task_notification("t1"), run_id="run-t1"),
+                  {"type": "command_lifecycle", "state": "started",
+                   "command_uuid": "cron-1", "wakeup_source": "schedule_wakeup"},
                   _init_event(), _assistant_text("c1", "cron fired"), _result_event("cron fired"),
-                  _init_event(), _assistant_text("r1", "tg job report"), _result_event("tg job report"))
+                  _init_event(), _assistant_text("r1", "tg job report"), report_result)
         self.assertTrue(self.telegram.wait_for(("text", "tg job report")))
         self.assertIn("cron fired", self.texts(self.web))
         self.assertNotIn("cron fired", self.texts(self.telegram))
 
-    def test_strict_a_telegram_report_fails_private_while_a_web_task_runs(self):
+    def test_an_unproven_block_fails_private_while_a_telegram_report_is_owed(self):
         self.own_turn(self.web, task_started("w1"), text="web started")
         self.own_turn(self.telegram, task_started("t1"), text="tg started")
         self.feed(task_notification("t1"), _init_event(), _assistant_text("r1", "unannounced block"),

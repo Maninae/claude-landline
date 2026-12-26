@@ -12,6 +12,11 @@ before a task report or a monitor line. Event ORDER is the real CLI's (audit rou
 - Z7: a web message whose job's report comes first; Landline must not treat the web turn as
   done (it would then write the Telegram message and Claude Code would join the two).
 - Z8: a Telegram message written just before the first scheduled prompt of the process.
+- Z10b: a web monitor's lines still queued when it exits open after its notification (no runId),
+  between a Telegram job's notification and its report (real CLI ``monexit_25``).
+- Z11: a Telegram message folded into a web job's report block (``foldweb``): answered on the web.
+- Z12: a web monitor's expiry notice (``stopped``, then a run-less block) before a Telegram job's
+  report (``monexpire_0``).
 """
 
 import contextlib
@@ -41,9 +46,16 @@ def text(mid, body):
     return {"type": "assistant", "parent_tool_use_id": None, "message": {"id": mid, "content": [{"type": "text", "text": body}]}}
 
 
-def result(body, turns=1):
-    return {"type": "result", "subtype": "success", "is_error": False, "result": body,
-            "session_id": SID, "num_turns": turns, "duration_ms": 10}
+def result(body, turns=1, run=None, origin=False):
+    """A ``result``; ``run`` adds ``origin.runId`` as a task report's result carries it, ``origin``
+    alone the run-less origin of a monitor line (real CLI 2.1.352)."""
+    event = {"type": "result", "subtype": "success", "is_error": False, "result": body,
+             "session_id": SID, "num_turns": turns, "duration_ms": 10}
+    if run is not None or origin:
+        event["origin"] = {"kind": "task-notification", "producer": "session-task"}
+        if run is not None:
+            event["origin"]["runId"] = run
+    return event
 
 
 def echo(uuid, body="the owner's message"):
@@ -62,12 +74,12 @@ def tool_result(tool_id):
 
 def started_task(task_id):
     return {"type": "system", "subtype": "task_started", "task_id": task_id, "tool_use_id": "toolu_" + task_id,
-            "is_backgrounded": True}
+            "is_backgrounded": True, "run_id": "run_" + task_id}
 
 
-def task_done(task_id):
-    return {"type": "system", "subtype": "task_notification", "task_id": task_id, "status": "completed",
-            "tool_use_id": "toolu_" + task_id}
+def task_done(task_id, status="completed"):
+    return {"type": "system", "subtype": "task_notification", "task_id": task_id, "status": status,
+            "tool_use_id": "toolu_" + task_id, "run_id": "run_" + task_id}
 
 
 def lifecycle(uuid, **extra):
@@ -76,8 +88,8 @@ def lifecycle(uuid, **extra):
     return event
 
 
-def block(mid, body):
-    return [init(), text(mid, body), result(body)]
+def block(mid, body, run=None, origin=False):
+    return [init(), text(mid, body), result(body, run=run, origin=origin)]
 
 
 def scheduled_block(mid, body):
@@ -185,13 +197,12 @@ def test_z5_a_web_monitor_line_never_takes_a_telegram_reports_route(tmp_path):
         web_message(chat_dir, layer, "weblaunch1", "watch it WEBMARKLAUNCHMON", 1, 1797800000010)
         golden.feed_updates(harness, [nw.telegram_update(501, "start mine TGMARKLAUNCH")])
         time.sleep(0.4)
-        layer.claude_processes[-1].emit([task_done("tgtask1")] + block("m5", "SAW WEBMARKMONLINE")
-                                        + block("m6", "job finished TGMARKJOBREPORT"))
+        layer.claude_processes[-1].emit([task_done("tgtask1")] + block("m5", "SAW WEBMARKMONLINE", origin=True)
+                                        + block("m6", "job finished TGMARKJOBREPORT", run="run_tgtask1"))
         nw.wait_until(lambda: "TGMARKJOBREPORT" in raw_wire.text() + json.dumps(read_events(chat_dir)), "job report")
         assert leaked_marks(raw_wire) == []
-        # Strict fail private: while the web monitor runs, the Telegram job's report may land on the
-        # web; it is never lost (the web chat holds the complete history).
-        assert origins_of(chat_dir, "TGMARKJOBREPORT")
+        # Telegram only on proof: the job's report names its run, so it is Telegram's.
+        assert "TGMARKJOBREPORT" in raw_wire.text()
 
 
 def test_z6_a_web_cron_prompt_never_takes_a_telegram_reports_route(tmp_path):
@@ -202,7 +213,7 @@ def test_z6_a_web_cron_prompt_never_takes_a_telegram_reports_route(tmp_path):
         golden.feed_updates(harness, [nw.telegram_update(501, "start mine TGMARKLAUNCH")])
         time.sleep(0.4)
         layer.claude_processes[-1].emit([task_done("tgtask1")] + scheduled_block("m5", "WEBMARKCRONFIREDTWO")
-                                        + block("m6", "job finished TGMARKJOBREPORT"))
+                                        + block("m6", "job finished TGMARKJOBREPORT", run="run_tgtask1"))
         nw.wait_until(lambda: "TGMARKJOBREPORT" in raw_wire.text(), "job report on Telegram")
         assert leaked_marks(raw_wire) == []
         assert origins_of(chat_dir, "WEBMARKCRONFIREDTWO") == ["webchat"]
@@ -220,9 +231,9 @@ def test_z7_a_web_turn_stays_pending_until_its_own_block(tmp_path):
         if "WEBMARKASK" in message:
             def later():
                 time.sleep(0.3)
-                proc.emit(block("m5", "job A finished WEBMARKJOBREPORTA"))
+                proc.emit(block("m5", "job A finished WEBMARKJOBREPORTA", run="run_webtaska"))
                 time.sleep(0.5)
-                proc.emit(block("m6", "job B finished WEBMARKJOBREPORTB"))
+                proc.emit(block("m6", "job B finished WEBMARKJOBREPORTB", run="run_webtaskb"))
                 time.sleep(0.5)
                 stamps["telegram_written_before_web_answer"] = telegram_arrived.is_set()
                 proc.emit(own_block(uuid, "m7", "WEBMARKANSWER"))
@@ -260,3 +271,58 @@ def test_z8_a_telegram_message_before_the_first_scheduled_prompt_never_takes_it(
         nw.wait_until(lambda: "TGMARKPONGREPLY" in raw_wire.text(), "telegram reply")
         assert leaked_marks(raw_wire) == []
         assert origins_of(chat_dir, "WEBMARKCRONFIRED") == ["webchat"]
+
+
+def test_z10b_late_monitor_lines_after_its_exit_never_take_a_telegram_route(tmp_path):
+    with daemon_with_both(tmp_path, launches()) as (harness, chat_dir, layer, raw_wire):
+        web_message(chat_dir, layer, "weblaunch1", "watch it WEBMARKLAUNCHMON", 1, 1797800000010)
+        golden.feed_updates(harness, [nw.telegram_update(501, "start mine TGMARKLAUNCH")])
+        time.sleep(0.4)
+        proc = layer.claude_processes[-1]
+        proc.emit([init(), text("l2", "SAW WEBMARKLINETWO"), task_done("mon1"), task_done("tgtask1"),
+                   result("SAW WEBMARKLINETWO", origin=True)]
+                  + block("l3", "SAW WEBMARKLINETHREE", origin=True)
+                  + block("l4", "SAW WEBMARKLINEFOUR", run="run_mon1")
+                  + block("r1", "job finished TGMARKJOBREPORT", run="run_tgtask1"))
+        nw.wait_until(lambda: "TGMARKJOBREPORT" in raw_wire.text() + json.dumps(read_events(chat_dir)), "job report")
+        assert leaked_marks(raw_wire) == []
+        assert "TGMARKJOBREPORT" in raw_wire.text()   # Telegram's own report, proven by its run
+
+
+def test_z11_a_telegram_message_folded_into_a_web_report_is_answered_on_the_web(tmp_path):
+    folded = {}
+
+    def extra(proc, message, n, uuid):
+        if "WEBMARKLAUNCHJOB" in message:
+            return launch(uuid, "m1", [tool_use("m0", "toolu_webjob1"), started_task("webjob1"),
+                                       tool_result("toolu_webjob1")])
+        if "TGMARKPING" in message:
+            folded["uuid"] = uuid   # Claude Code takes it inside the running report block
+            proc.emit([lifecycle(uuid), echo(uuid), text("f2", "PONG TGMARKPONGREPLY\n\nREPORT WEBMARKJOBREPORT"),
+                       result("PONG TGMARKPONGREPLY\n\nREPORT WEBMARKJOBREPORT", run="run_webjob1")])
+            return []
+        return own_block(uuid, "mx%d" % n, "PONG TGMARKREPLY")
+
+    with daemon_with_both(tmp_path, launches(extra)) as (harness, chat_dir, layer, raw_wire):
+        web_message(chat_dir, layer, "weblaunch1", "run the job WEBMARKLAUNCHJOB", 1, 1797800000010)
+        proc = layer.claude_processes[-1]
+        proc.emit([task_done("webjob1"), init(), tool_use("f0", "toolu_fg"), tool_result("toolu_fg")])
+        time.sleep(0.3)
+        golden.feed_updates(harness, [nw.telegram_update(501, "ping TGMARKPING")])
+        nw.wait_until(lambda: "Answered in the web chat" in raw_wire.text(), "the notice on Telegram")
+        assert leaked_marks(raw_wire) == []
+        nw.wait_until(lambda: origins_of(chat_dir, "WEBMARKJOBREPORT") == ["webchat"], "the answer on the web")
+
+
+def test_z12_a_web_monitors_expiry_notice_never_takes_a_telegram_route(tmp_path):
+    with daemon_with_both(tmp_path, launches()) as (harness, chat_dir, layer, raw_wire):
+        web_message(chat_dir, layer, "weblaunch1", "watch it WEBMARKLAUNCHMON", 1, 1797800000010)
+        golden.feed_updates(harness, [nw.telegram_update(501, "start mine TGMARKLAUNCH")])
+        time.sleep(0.4)
+        layer.claude_processes[-1].emit(
+            [task_done("mon1", status="stopped"), task_done("tgtask1")]
+            + block("e1", "SAW Monitor expired WEBMARKEXPIRED", origin=True)
+            + block("r1", "job finished TGMARKJOBREPORT", run="run_tgtask1"))
+        nw.wait_until(lambda: "TGMARKJOBREPORT" in raw_wire.text(), "job report on Telegram")
+        assert leaked_marks(raw_wire) == []
+        assert origins_of(chat_dir, "WEBMARKEXPIRED") == ["webchat"]
