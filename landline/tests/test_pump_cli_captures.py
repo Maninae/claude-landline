@@ -1,13 +1,20 @@
 """Background reports on every event ORDER captured from the real Claude Code CLI (2.1.352).
 
-``fixtures/cc_orderings_v3.json`` holds 62 real captures reduced to what the pump reads, with
+``fixtures/cc_orderings_v4.json`` holds 102 real captures reduced to what the pump reads, with
 synthetic text and ids. ``sent`` marks where a message was written and ``tag`` names it; by
 default the ``LAUNCH`` and ``W_*`` messages are web turns and every other one a Telegram turn.
 ``spawn`` starts a Claude process (each after the first is a respawn: a new pump), ``sigint``
 is the owner's ``/pause``. Text is labelled by the block it was written in: "web reply",
 "telegram reply", "report" (any block with no echo of ours: a task report, a monitor line, a
-scheduled prompt) or "subagent text". ``task_owner_tags`` lists the turns that started
-top-level tasks or standing work (Monitor, ScheduleWakeup, CronCreate).
+scheduled prompt) or "subagent text", plus " {web}" / " {tg}" when the original text named
+web- or Telegram-launched work (ground truth). ``task_owner_tags`` lists the turns that started
+top-level tasks or standing work (Monitor, ScheduleWakeup, CronCreate). ``command_lifecycle``
+events are kept: with them the pump attributes every block by Claude Code's own announcement.
+
+A capture whose later message was written while the earlier turn would still be pending under
+the lifecycle rule is not replayable as captured (Landline writes one message at a time and
+would have waited); those are covered through the real daemon in
+``test_mirror_never_web_to_telegram.py``.
 
 For every capture, through the real ``StreamPump``:
 - every dispatched turn completes with its own reply, and no reply reaches the other side;
@@ -35,7 +42,7 @@ import pytest
 from landline.claude.pump import StreamPump, TurnHandle
 from landline.tests.test_stream_pump import _FakeProc, _FakeSender
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v3.json").read_text())
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v4.json").read_text())
 ORDERINGS = FIXTURE["orderings"]
 
 
@@ -76,6 +83,7 @@ def replay_parts(parts):
     senders = {"web": named_sender("webchat"), "telegram": named_sender("telegram")}
     by_transport = {"webchat": senders["web"], "telegram": senders["telegram"]}
     handles, texts_per_part, owed_after_part = [], [], []
+    overlaps = []
 
     def texts():
         return {role: [d for op, d in sender.snapshot() if op == "text"] for role, sender in senders.items()}
@@ -101,6 +109,8 @@ def replay_parts(parts):
                     continue
                 if "sent" in entry:
                     settle(proc)
+                    if handles and not handles[-1][1].done.is_set():
+                        overlaps.append(entry["tag"])   # Landline never writes while a turn is pending
                     role = (roles or {}).get(entry["tag"], entry["sent"])
                     handle = TurnHandle()
                     handle.message_uuid = entry["uuid"]
@@ -115,12 +125,25 @@ def replay_parts(parts):
             owed_after_part.append(len(pump._finished_task_senders))
         proc.stdout.close()
         pump._thread.join(timeout=2)
+    replay_parts.overlaps = overlaps
     return texts_per_part, handles, owed_after_part
 
 
 def replay(entries_name, roles=None):
     texts_per_part, handles, owed = replay_parts([(entries_name, roles)])
     return texts_per_part[0], handles, owed[0]
+
+
+def web_owned(texts):
+    return [text for text in texts if text.endswith("{web}")]
+
+
+# The fold limit (documented, accepted): a web monitor event folded into a running Telegram
+# report block can only appear in that block.
+FOLD_LIMIT_CAPTURES = {"mixbusy_m2"}
+# The shared-session limit (documented): the Telegram job's own, correctly routed report mentions
+# the web cron by name, so its ground-truth label reads as web-owned.
+SHARED_SESSION_MENTIONS = {"cronjob2_m035"}
 
 
 def reports(texts):
@@ -130,6 +153,11 @@ def reports(texts):
 @pytest.mark.parametrize("name", sorted(ORDERINGS))
 def test_every_capture_routes_replies_home_and_leaves_nothing_owed(name):
     texts, handles, left = replay(name)
+    if replay_parts.overlaps:
+        pytest.skip("not replayable as captured: %s written while the earlier turn was pending"
+                    % replay_parts.overlaps)
+    if name not in FOLD_LIMIT_CAPTURES | SHARED_SESSION_MENTIONS:
+        assert web_owned(texts["telegram"]) == [], texts
     for role, handle in handles:
         assert handle.done.is_set(), (role, "dispatch never completed")
     assert not any(text.startswith("web reply") for text in texts["telegram"]), texts
@@ -189,7 +217,11 @@ def test_b8_each_job_reports_home_and_the_telegram_reply_stays_on_telegram(name)
     texts, handles, left = replay(name)
     assert left == 0 and all(handle.done.is_set() for _, handle in handles)
     assert [t for t in texts["telegram"] if t.startswith("telegram reply")], texts
-    assert texts["web"].count("report text 1") == 1 and texts["telegram"].count("report text 1") == 1, texts
+    assert web_owned(texts["telegram"]) == [], texts
+    # Strict fail private: the Telegram job's report may land on the web while the web job still
+    # runs, never lost; so two reports in total, the web job's on the web.
+    assert sum(t.startswith("report text 1") for t in texts["web"] + texts["telegram"]) == 2, texts
+    assert sum(t.startswith("report text 1") for t in texts["telegram"]) <= 1, texts
 
 
 # B6: standing work launched from the web (a monitor, a wakeup, a cron) writes plain blocks no
@@ -210,3 +242,40 @@ def test_fail_private_needs_a_web_dispatch_on_this_process():
     # unattributable blocks keep the old rule (the last dispatched conversation).
     texts, _, _ = replay("mon", {"W_LAUNCH": "telegram", "T_PONG": "telegram"})
     assert texts["web"] == [] and reports(texts["telegram"])
+
+
+# Audit round 5 (Claude Code's command_lifecycle announcements are the primary rule).
+# B9: a web monitor line or cron prompt opening while a Telegram report is owed stays on the web.
+
+@pytest.mark.parametrize("name", ["mixidle_p02", "mixidle_p05", "mixbusy_p2",
+                                  "cronjob2_m02", "cronjob2_m005", "cronjob2_m035"])
+def test_b9_web_lines_and_cron_prompts_never_take_a_telegram_report_route(name):
+    texts, handles, left = replay(name)
+    if name in SHARED_SESSION_MENTIONS:
+        assert [t for t in texts["telegram"] if t.startswith("report")] == ["report text 1 {web}"]
+        assert sum(t.startswith("report") for t in texts["web"]) == 2   # both cron firings
+    else:
+        assert web_owned(texts["telegram"]) == [], texts
+    assert all(handle.done.is_set() for _, handle in handles) and left == 0
+
+
+# n15: a web message sent while a web monitor prints is answered by its own block, not a line.
+
+@pytest.mark.parametrize("name", ["chatty_a", "chatty_b", "chatty_c"])
+def test_n15_a_pending_turn_completes_only_on_its_announced_block(name):
+    texts, handles, _ = replay(name)
+    if replay_parts.overlaps:
+        pytest.skip("not replayable as captured")
+    for role, handle in handles:
+        assert handle.done.is_set()
+        assert handle.final_result.startswith(role + " reply"), (role, handle.final_result)
+
+
+# Real error, interrupt and cron-queue shapes complete every turn under the lifecycle rule.
+
+@pytest.mark.parametrize("name", ["errmodel", "pauseearly_02", "pauseearly_05", "cronqueue", "cronqueueW",
+                                  "cronrace2_m025", "cronrace2_m045", "croncal", "toolong"])
+def test_r5_shapes_complete_and_stay_private(name):
+    texts, handles, left = replay(name)
+    assert web_owned(texts["telegram"]) == [], texts
+    assert left == 0

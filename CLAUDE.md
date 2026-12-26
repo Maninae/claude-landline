@@ -458,24 +458,16 @@ Rules:
   conversation. The restart continuation replies in the conversation of the
   last dispatched turn (`state["last_turn_route"]`, saved before every
   dispatch by `batch.record_turn_route`), falling back to the owner sink only
-  when that transport is not running. A background task's report goes to the
-  turn that launched it (`system/task_started` task id -> that block's
-  sender; one owed report per finished task (between blocks, inside another
-  conversation's block, or a background task's own), each block taking one,
-  oldest first; with a dispatch pending the block opens as the report once
-  this process has echoed, and the message's echo gives the report back;
-  `stopped` tasks, folded notifications and subagents' own commands owe
-  nothing; subagent messages never open a block; an echo after a block's own
-  assistant text is a fold into the report, not a give-back; a task id started
-  again keeps its first conversation unless the open block's own tool call
-  resumed it). A block nobody can attribute (Monitor lines, ScheduleWakeup /
-  CronCreate prompts, a report lost past a cap) FAILS PRIVATE: to the web chat
-  whenever it dispatched a turn on the current Claude process, so
-  Telegram-launched monitors, crons and wakeups report on the web (accepted
-  trade-off); otherwise it goes to the last dispatched sink
-  (`pump.set_idle_route`). Best effort, never a privacy boundary: a task
-  folded into another conversation's running turn is reported in that turn,
-  and one Claude session serves both transports (docs/transport.md). A
+  when that transport is not running. Block attribution ("Telegram only on
+  proof", `claude/pump.py`): Claude Code's `command_lifecycle` `started` names
+  what the next block runs; a pending turn takes a block only when it is named;
+  a joined turn with a web message answers on the web only (Telegram gets
+  "(Answered in the web chat.)"); scheduled prompts and blocks announced by
+  nothing fail private (to the web chat once it dispatched on this Claude
+  process), except an owed report, which goes to its launcher unless it is owed
+  to Telegram while any task launched off Telegram still runs. The old echo
+  heuristics run only on a CLI that never writes `command_lifecycle`. Best
+  effort, never a privacy boundary: folds and the shared session (docs/transport.md). A
   restart run by background work continues in the last dispatched
   conversation (documented limit); a continuation kept across a locked start
   pins its route (dropped with that continuation).
