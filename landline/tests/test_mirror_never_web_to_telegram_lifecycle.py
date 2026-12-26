@@ -17,6 +17,9 @@ before a task report or a monitor line. Event ORDER is the real CLI's (audit rou
 - Z11: a Telegram message folded into a web job's report block (``foldweb``): answered on the web.
 - Z12: a web monitor's expiry notice (``stopped``, then a run-less block) before a Telegram job's
   report (``monexpire_0``).
+- Z13: a Telegram message folded into Telegram's own job report (``foldtg``): answered on
+  Telegram, no notice, and the next Telegram message still gets its own reply.
+- Z14: a Telegram job's report that folds in a nested job it launched (``nestjob``): on Telegram.
 """
 
 import contextlib
@@ -326,3 +329,53 @@ def test_z12_a_web_monitors_expiry_notice_never_takes_a_telegram_route(tmp_path)
         nw.wait_until(lambda: "TGMARKJOBREPORT" in raw_wire.text(), "job report on Telegram")
         assert leaked_marks(raw_wire) == []
         assert origins_of(chat_dir, "WEBMARKEXPIRED") == ["webchat"]
+
+
+def hello_then(extra=None):
+    """``launches`` plus a web hello, so the pump has a web conversation to fail private to."""
+    def script(proc, message, n, uuid):
+        if "WEBMARKHELLO" in message:
+            return own_block(uuid, "mh%d" % n, "hi WEBMARKHELLOREPLY")
+        if extra is not None:
+            return extra(proc, message, n, uuid)
+        return own_block(uuid, "mx%d" % n, "PONG TGMARKREPLY")
+    return launches(script)
+
+
+def test_z13_a_telegram_message_folded_into_telegrams_own_report_is_answered_on_telegram(tmp_path):
+    def extra(proc, message, n, uuid):
+        if "TGMARKPING" in message:   # Claude Code takes it inside Telegram's running report block
+            proc.emit([lifecycle(uuid), echo(uuid), text("f2", "PONG TGMARKPONGREPLY and the job TGMARKJOBREPORT"),
+                       result("PONG TGMARKPONGREPLY and the job TGMARKJOBREPORT", run="run_tgtask1")])
+            return []
+        return own_block(uuid, "mx%d" % n, "PONG TGMARKNEXTREPLY")
+
+    with daemon_with_both(tmp_path, hello_then(extra)) as (harness, chat_dir, layer, raw_wire):
+        web_message(chat_dir, layer, "webhello1", "hello WEBMARKHELLO", 1, 1797800000010)
+        golden.feed_updates(harness, [nw.telegram_update(501, "start mine TGMARKLAUNCH")])
+        time.sleep(0.4)
+        proc = layer.claude_processes[-1]
+        proc.emit([task_done("tgtask1"), init(), tool_use("f0", "toolu_sleep"), tool_result("toolu_sleep")])
+        time.sleep(0.3)
+        golden.feed_updates(harness, [nw.telegram_update(502, "ping TGMARKPING")])
+        nw.wait_until(lambda: "TGMARKPONGREPLY" in raw_wire.text(), "the reply on Telegram")
+        golden.feed_updates(harness, [nw.telegram_update(503, "and again")])
+        nw.wait_until(lambda: "TGMARKNEXTREPLY" in raw_wire.text(), "the next reply on Telegram")
+        assert leaked_marks(raw_wire) == []
+        assert "Answered in the web chat" not in raw_wire.text()
+
+
+def test_z14_a_telegram_report_folding_in_its_nested_job_reaches_telegram(tmp_path):
+    fold_tag = {"type": "user", "isReplay": True, "uuid": "harness-nested", "message": {"role": "user", "content":
+                "<task-notification>\\n<task-id>nested</task-id>\\n</task-notification>"}}
+    with daemon_with_both(tmp_path, hello_then()) as (harness, chat_dir, layer, raw_wire):
+        web_message(chat_dir, layer, "webhello1", "hello WEBMARKHELLO", 1, 1797800000010)
+        golden.feed_updates(harness, [nw.telegram_update(501, "start mine TGMARKLAUNCH")])
+        time.sleep(0.4)
+        layer.claude_processes[-1].emit(
+            [task_done("tgtask1"), init(), tool_use("n0", "toolu_nested"), started_task("nested"),
+             tool_result("toolu_nested"), task_done("nested"), fold_tag,
+             text("n1", "both jobs TGMARKJOBREPORT"), result("both jobs TGMARKJOBREPORT", run="run_tgtask1")])
+        nw.wait_until(lambda: "TGMARKJOBREPORT" in raw_wire.text() + json.dumps(read_events(chat_dir)), "job report")
+        assert leaked_marks(raw_wire) == []
+        assert "TGMARKJOBREPORT" in raw_wire.text()

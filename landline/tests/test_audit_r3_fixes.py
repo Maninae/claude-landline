@@ -4,7 +4,7 @@
 import time
 from unittest.mock import patch
 
-from landline.claude import pump as pump_module
+from landline.claude import attribution as attribution_module
 from landline.orchestrator import restart as restart_module
 from landline.tests.fake_transport import make_item
 from landline.tests.test_conversation_routing import (  # noqa: F401
@@ -121,7 +121,7 @@ class TestQueuePairing(RealOrderingCase):
             self.assertTrue(new_web.wait_for(("text", "job report")))
 
     def test_n12_past_the_cap_the_oldest_owed_report_is_dropped_and_lost_reports_prefer_the_web(self):
-        with patch.object(pump_module, "MAX_TRACKED_TASKS", 3), patch("landline.claude.pump.log") as fake_log:
+        with patch.object(attribution_module, "MAX_TRACKED_TASKS", 3), patch("landline.claude.attribution.log") as fake_log:
             handle = self.register(self.web)
             ids = ["w%d" % i for i in range(5)]
             self.feed(_init_event(), echo(handle), *[task_started(t) for t in ids],

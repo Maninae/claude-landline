@@ -86,7 +86,10 @@ every other package is imported from its owning sub-module.
 |---|---|
 | `__init__.py` | Facade re-exporting the Claude-core sub-modules (canonical import path) |
 | `persistent.py` | `PersistentClaude` subprocess manager + singleton + live session-id ownership |
-| `pump.py` | `StreamPump` — the sole stdout reader; turn demux + unsolicited-turn delivery: a background task's report to the turn that launched it (`task_started` / `task_notification` task id), anything else to the idle route (last dispatched sink) |
+| `pump.py` | `StreamPump` — the sole stdout reader; turn demux, watchdog clocks, turn markers, final tail and flush |
+| `attribution.py` | `AttributionMixin` (mixed into the pump) — which conversation a block belongs to: announcements, owed reports, the held sender, folds (§ Attribution rules) |
+| `pump_state.py` | Leaf types and constants shared by the two: `TurnHandle`, `_Block`, `OwedReport`, `_HeldSender`, sender helpers |
+| `pump_usage.py` | Usage accounting from `result` events (handle fields; unsolicited turns off the pump thread) |
 | `streaming.py` | `run_claude_streaming(sink, ...)` turn lifecycle (register handle → wait) + watchdog + typing |
 | `dispatch.py` | `ClaudeDispatcher` — call lifecycle, backoff, finalization, session-id decisions, DONE acks |
 | `predicates.py` | `looks_like_stale_session`, `looks_like_pruned_resume`, `is_result_successful`, `_stderr_looks_like_auth_failure` — pure decision helpers |
@@ -257,6 +260,22 @@ flowchart TD
     ownedR -->|yes| finalizeH
     ownedR -->|no| finalizeBg
 ```
+
+### Attribution rules
+
+Code: `landline/claude/attribution.py` (`AttributionMixin`, mixed into the pump; the lock and the turn plumbing stay on the pump). The short form is the Attribution bullet in `docs/transport.md`.
+
+- Mid-turn fold: a message written to stdin while an unsolicited block is still running tools is consumed INSIDE that block (no new `system/init` follows). Claude Code echoes each stdin message as a `user` event with `isReplay` and our `uuid` when it consumes it; an echo for the pending handle inside an open unsolicited block hands that block to the handle (`_adopt_open_block`). No echo means the next-init rule, unchanged.
+- Attribution ("Telegram only on proof"; orderings from 127 real CLI captures, `tests/fixtures/cc_orderings_v6.json`). Claude Code writes `command_lifecycle` `started` between blocks naming what the NEXT block runs. Once one has been seen on this process (`_attribute_announced`):
+  - `started` with our message uuid: that message's own block; a pending turn takes a block ONLY then (or when its echo is folded into an unsolicited block). Several of ours named at once (a joined turn) with any web message among them: the answer goes to the web only, and each Telegram message among them gets `JOINED_ANSWER_NOTICE`. Announcements are deduped and capped; one naming an unknown uuid, or a message whose block already came, fails private and takes no owed report.
+  - `started` with `wakeup_source` (a cron / wakeup prompt): fails private, takes no owed report.
+  - announced by nothing: a task report, a monitor line, or a monitor's expiry notice (these can come AFTER the monitor's notification). While a report is owed to Telegram the block's output is HELD (`_HeldSender`); at its `result` it goes to Telegram only when `origin.runId` names a Telegram task's owed report (that entry is used up); anything else fails private, and a held block that folded in a task another block launched off Telegram fails private whatever it reports. A result with no `origin` at all uses up the oldest Telegram entry. With no Telegram report owed the block takes the oldest owed report and streams. Nothing owed: fail private.
+  - a pending message's echo inside an unsolicited block (a fold, or an own block whose announcement was missed): a held block, or one writing off Telegram that the echo opens, is held and decided at its `result` (`_settle_folded_turn`): no `origin` = its own block; a Telegram message in Telegram's own report answers on Telegram; a web message answers on the web; else the web, with `JOINED_ANSWER_NOTICE` on Telegram. A block already streaming off Telegram keeps going; Telegram gets the notice.
+  - Hold cost: nothing of a held block shows before its result (median 1.5 s, p90 3.8 s, max 82.8 s in the captures); the held output is bounded (`MAX_HELD_OPS`, `MAX_HELD_BYTES`); past either bound the block fails private for good and streams there, never to Telegram.
+  - Fail private = the newest conversation off `LESS_PRIVATE_TRANSPORTS` that dispatched on this process (the web chat), else the last dispatched one.
+- Owed reports (both modes): `system/task_started` inside a block records that block's conversation (`is_backgrounded`, else its tool call returning while it runs, marks a background task); a task id started again with no tool call of the open block behind it keeps its first conversation. A `completed` / `failed` notification owes ONE report when it arrives between blocks, inside another conversation's block, or for a background task; a `stopped` task, a folded `<task-notification>` (never the owner's own echoed text) and a subagent's own command owe nothing. Subagent events (`parent_tool_use_id`) never open a block. Owed reports name a conversation; its current sender is looked up when the block opens. Past the 256 caps the oldest entry is dropped with a log line.
+- Fallback for a CLI that never writes `command_lifecycle` (one log line says so after its first turn): echo heuristics, WEAKER (rounds 5 and 6 measured web content on Telegram through them); web and Telegram together want a CLI that writes the events. Each new block takes one owed report; a pending turn takes any other block. With a dispatch pending and an echo seen, a report owed to another conversation, or standing web work, opens the block there first and the message's echo hands it back (and gives the report back if it came before any assistant text); an echo of a recent dispatch in a handle-less block points it at that message's conversation. Unattributable blocks fail private.
+- Fold limit (inherent): a task finishing while another conversation's turn runs tools is FOLDED into that turn; its result can only appear in that turn's reply. One Claude session serves both transports, so a Telegram reply can carry anything Claude knows from web turns. Routing is best effort, never a privacy boundary; the only full fix is a session per transport.
 
 ### The attribution race (deliberately unfixed)
 

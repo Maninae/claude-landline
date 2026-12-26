@@ -4,7 +4,7 @@ same id, and a late echo naming its own conversation. Unit-sized; the real order
 
 from unittest.mock import patch
 
-from landline.claude import pump as pump_module
+from landline.claude import attribution as attribution_module
 from landline.tests.test_pump_real_orderings import RealOrderingCase, echo, task_notification, task_started
 from landline.tests.test_stream_pump import _assistant_text, _init_event, _result_event
 
@@ -51,7 +51,7 @@ class TestFailPrivate(RealOrderingCase):
         self.assertNotIn("tg job report", self.texts(self.web))
 
     def test_past_the_cap_an_unattributable_report_fails_private(self):
-        with patch.object(pump_module, "MAX_TRACKED_TASKS", 2):
+        with patch.object(attribution_module, "MAX_TRACKED_TASKS", 2):
             self.web_turn(*[task_started("w%d" % i) for i in range(4)])
             self.telegram_turn()
             self.feed(*[task_notification("w%d" % i) for i in range(4)])

@@ -459,14 +459,17 @@ Rules:
   last dispatched turn (`state["last_turn_route"]`, saved before every
   dispatch by `batch.record_turn_route`), falling back to the owner sink only
   when that transport is not running. Block attribution ("Telegram only on
-  proof", `claude/pump.py`): Claude Code's `command_lifecycle` `started` names
+  proof", `claude/attribution.py`): Claude Code's `command_lifecycle` `started` names
   what the next block runs; a pending turn takes a block only when it is named;
   a joined turn with a web message answers on the web only (Telegram gets
   "(Answered in the web chat.)", as does a Telegram message folded into a
-  web-bound block); scheduled prompts and unknown or stale announcements fail
+  web-bound block; a Telegram message folded into Telegram's own report answers
+  on Telegram, decided at the block's result); scheduled prompts and unknown or stale announcements fail
   private (to the web chat once it dispatched on this Claude process); a block
   announced by nothing goes to Telegram only when its result's `origin.runId`
-  names a Telegram task's owed report (held until then while one is owed). The
+  names a Telegram task's owed report (held, unseen, until then while one is
+  owed: usually 1.5-4 s, up to the block's full length; past 5,000 items
+  or 1 MiB it fails private and streams there). The
   old echo heuristics run only on a CLI that never writes `command_lifecycle`
   (logged once; weaker). Best
   effort, never a privacy boundary: folds and the shared session (docs/transport.md). A

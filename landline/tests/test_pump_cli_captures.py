@@ -1,6 +1,6 @@
 """Background reports on every event ORDER captured from the real Claude Code CLI (2.1.352).
 
-``fixtures/cc_orderings_v5.json`` holds 123 real captures reduced to what the pump reads, with
+``fixtures/cc_orderings_v6.json`` holds 127 real captures reduced to what the pump reads, with
 synthetic text and ids. ``sent`` marks where a message was written and ``tag`` names it; by
 default the ``LAUNCH`` and ``W_*`` messages are web turns and every other one a Telegram turn.
 ``spawn`` starts a Claude process (each after the first is a respawn: a new pump), ``sigint``
@@ -44,7 +44,7 @@ import pytest
 from landline.claude.pump import StreamPump, TurnHandle
 from landline.tests.test_stream_pump import _FakeProc, _FakeSender
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v5.json").read_text())
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v6.json").read_text())
 ORDERINGS = FIXTURE["orderings"]
 
 
@@ -314,3 +314,16 @@ def test_f1_a_telegram_message_folded_into_a_web_block_answers_on_the_web():
     assert web_owned(texts["telegram"]) == [], texts
     assert texts["telegram"][-1] == "(Answered in the web chat.)", texts
     assert all(handle.done.is_set() for _, handle in handles)
+
+
+# Audit round 7. S3: a Telegram message folded into Telegram's OWN job report (held, because its
+# entry is owed to Telegram) is answered on Telegram and the job's entry is used up. n24: a
+# Telegram report that folds in its own second job still reaches Telegram.
+
+@pytest.mark.parametrize("name", ["foldtg", "nestjob", "nestjob2", "cronfold"])
+def test_r7_telegram_reports_and_folds_stay_on_telegram(name):
+    texts, handles, left = replay(name)
+    assert web_owned(texts["telegram"]) == [], texts
+    assert tg_owned(texts["web"]) == [], texts
+    assert "(Answered in the web chat.)" not in texts["telegram"], texts
+    assert all(handle.done.is_set() for _, handle in handles) and left == 0

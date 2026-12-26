@@ -1,5 +1,5 @@
 {
- "format_version": 5,
+ "format_version": 6,
  "description": "Event ORDER of real Claude Code stream-json captures (CLI 2.1.352), synthetic text and ids. 'sent' marks where a message was written ('tag' names it; default role: the LAUNCH message and every W_ message is a web turn, every other a Telegram turn). 'task_owner_tags': tags of the turns that started top-level tasks or standing work (Monitor, ScheduleWakeup, CronCreate; '(report)' = an unsolicited block). 'spawn': a Claude process (each after the first is a respawn); 'sigint': the owner's /pause. 'command_lifecycle' events are kept (state, command_uuid mapped like every uuid, wakeup_source); task events keep run_id and results keep origin (kind, producer, runId), mapped like every id: a report block names the run it reported. A text label ends in ' {web}' / ' {tg}' / ' {both}' when the original text named web- or Telegram-launched work (ground truth for the routing tests).",
  "orderings": {
   "autocompact": {
@@ -5594,6 +5594,463 @@
       "parent_tool_use_id": null,
       "message": {
        "id": "msg-6",
+       "content": [
+        {
+         "type": "text",
+         "text": "report text 1 {web}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "session_id": "synthetic-session",
+      "result": "report text 1 {web}"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-4"
+     }
+    }
+   ]
+  },
+  "cronfold": {
+   "task_owner_tags": [
+    "(report)",
+    "T_LAUNCH",
+    "W_LAUNCH"
+   ],
+   "events": [
+    {
+     "spawn": true
+    },
+    {
+     "sent": "web",
+     "tag": "W_LAUNCH",
+     "uuid": "uuid-1"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-1",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-1",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-1",
+         "name": "ToolSearch",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-1",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-2",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-2",
+         "name": "CronCreate",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-2",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-3",
+       "content": [
+        {
+         "type": "text",
+         "text": "web reply text 1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 3,
+      "session_id": "synthetic-session",
+      "result": "web reply text 1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "sent": "telegram",
+     "tag": "T_LAUNCH",
+     "uuid": "uuid-2"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-2",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-4",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-3",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-3",
+      "is_backgrounded": true,
+      "run_id": "run-1"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-3",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-5",
+       "content": [
+        {
+         "type": "text",
+         "text": "telegram reply text 1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "telegram reply text 1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-3",
+      "run_id": "run-1",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-6",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-4",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-4",
+      "is_backgrounded": false,
+      "run_id": "run-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-4",
+      "run_id": "run-2",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-4",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-7",
+       "content": [
+        {
+         "type": "text",
+         "text": "report text 1 {tg}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "report text 1 {tg}",
+      "origin": {
+       "kind": "task-notification",
+       "producer": "session-task",
+       "runId": "run-1"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-3",
+      "wakeup_source": "schedule_wakeup"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-8",
+       "content": [
+        {
+         "type": "text",
+         "text": "report text 1 {web}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "session_id": "synthetic-session",
+      "result": "report text 1 {web}"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-3"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-4",
+      "wakeup_source": "schedule_wakeup"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-9",
        "content": [
         {
          "type": "text",
@@ -11799,6 +12256,337 @@
       "num_turns": 2,
       "session_id": "synthetic-session",
       "result": "telegram reply text 1",
+      "origin": {
+       "kind": "task-notification",
+       "producer": "session-task",
+       "runId": "run-1"
+      }
+     }
+    }
+   ]
+  },
+  "foldtg": {
+   "task_owner_tags": [
+    "(report)",
+    "T_LAUNCH"
+   ],
+   "events": [
+    {
+     "spawn": true
+    },
+    {
+     "sent": "web",
+     "tag": "W_HELLO",
+     "uuid": "uuid-1"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-1",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-1",
+       "content": [
+        {
+         "type": "text",
+         "text": "web reply text 1 {web}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "session_id": "synthetic-session",
+      "result": "web reply text 1 {web}"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "sent": "telegram",
+     "tag": "T_LAUNCH",
+     "uuid": "uuid-2"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-2",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-2",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-1",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-1",
+      "is_backgrounded": true,
+      "run_id": "run-1"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-1",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-3",
+       "content": [
+        {
+         "type": "text",
+         "text": "telegram reply text 1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "telegram reply text 1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-1",
+      "run_id": "run-1",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-4",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-2",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "sent": "telegram",
+     "tag": "T_PONG",
+     "uuid": "uuid-3"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-3"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-2",
+      "is_backgrounded": false,
+      "run_id": "run-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-2",
+      "run_id": "run-2",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-2",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-3",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-3"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-5",
+       "content": [
+        {
+         "type": "text",
+         "text": "telegram reply text 1 {tg}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-3"
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "telegram reply text 1 {tg}",
       "origin": {
        "kind": "task-notification",
        "producer": "session-task",
@@ -24728,6 +25516,696 @@
        "kind": "task-notification",
        "producer": "session-task",
        "runId": "run-5"
+      }
+     }
+    }
+   ]
+  },
+  "nestjob": {
+   "task_owner_tags": [
+    "(report)",
+    "T_LAUNCH"
+   ],
+   "events": [
+    {
+     "spawn": true
+    },
+    {
+     "sent": "web",
+     "tag": "W_HELLO",
+     "uuid": "uuid-1"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-1",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-1",
+       "content": [
+        {
+         "type": "text",
+         "text": "web reply text 1 {web}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "session_id": "synthetic-session",
+      "result": "web reply text 1 {web}"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "sent": "telegram",
+     "tag": "T_LAUNCH",
+     "uuid": "uuid-2"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-2",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-2",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-1",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-1",
+      "is_backgrounded": true,
+      "run_id": "run-1"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-1",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-3",
+       "content": [
+        {
+         "type": "text",
+         "text": "telegram reply text 1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "telegram reply text 1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-1",
+      "run_id": "run-1",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-4",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-2",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-4",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-3",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-2",
+      "is_backgrounded": true,
+      "run_id": "run-2"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-2",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-2",
+      "run_id": "run-2",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-3",
+      "tool_use_id": "toolu-3",
+      "is_backgrounded": false,
+      "run_id": "run-3"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-3",
+      "tool_use_id": "toolu-3",
+      "run_id": "run-3",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-3",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-3",
+      "message": {
+       "role": "user",
+       "content": "<task-notification>\n<task-id>task-2</task-id>\n<status>completed</status>\n</task-notification>"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-5",
+       "content": [
+        {
+         "type": "text",
+         "text": "report text 1 {tg}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 3,
+      "session_id": "synthetic-session",
+      "result": "report text 1 {tg}",
+      "origin": {
+       "kind": "task-notification",
+       "producer": "session-task",
+       "runId": "run-1"
+      }
+     }
+    }
+   ]
+  },
+  "nestjob2": {
+   "task_owner_tags": [
+    "(report)",
+    "T_LAUNCH"
+   ],
+   "events": [
+    {
+     "spawn": true
+    },
+    {
+     "sent": "web",
+     "tag": "W_HELLO",
+     "uuid": "uuid-1"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-1",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-1",
+       "content": [
+        {
+         "type": "text",
+         "text": "web reply text 1 {web}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "session_id": "synthetic-session",
+      "result": "web reply text 1 {web}"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-1"
+     }
+    },
+    {
+     "sent": "telegram",
+     "tag": "T_LAUNCH",
+     "uuid": "uuid-2"
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "queued",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "started",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "isReplay": true,
+      "uuid": "uuid-2",
+      "message": {
+       "role": "user",
+       "content": "synthetic owner message"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-2",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-1",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-1",
+      "is_backgrounded": true,
+      "run_id": "run-1"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-1",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-3",
+       "content": [
+        {
+         "type": "text",
+         "text": "telegram reply text 1"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "telegram reply text 1"
+     }
+    },
+    {
+     "event": {
+      "type": "command_lifecycle",
+      "state": "completed",
+      "command_uuid": "uuid-2"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-1",
+      "tool_use_id": "toolu-1",
+      "run_id": "run-1",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-4",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu-2",
+         "name": "Bash",
+         "input": {
+          "command": "synthetic"
+         }
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_started",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-2",
+      "is_backgrounded": true,
+      "run_id": "run-2"
+     }
+    },
+    {
+     "event": {
+      "type": "user",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu-2",
+         "content": "ok"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-5",
+       "content": [
+        {
+         "type": "text",
+         "text": "report text 1 {tg}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 2,
+      "session_id": "synthetic-session",
+      "result": "report text 1 {tg}",
+      "origin": {
+       "kind": "task-notification",
+       "producer": "session-task",
+       "runId": "run-1"
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "task_notification",
+      "task_id": "task-2",
+      "tool_use_id": "toolu-2",
+      "run_id": "run-2",
+      "status": "completed"
+     }
+    },
+    {
+     "event": {
+      "type": "system",
+      "subtype": "init",
+      "session_id": "synthetic-session"
+     }
+    },
+    {
+     "event": {
+      "type": "assistant",
+      "parent_tool_use_id": null,
+      "message": {
+       "id": "msg-6",
+       "content": [
+        {
+         "type": "text",
+         "text": "report text 1 {tg}"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "event": {
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 1,
+      "session_id": "synthetic-session",
+      "result": "report text 1 {tg}",
+      "origin": {
+       "kind": "task-notification",
+       "producer": "session-task",
+       "runId": "run-2"
       }
      }
     }
