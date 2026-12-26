@@ -20,6 +20,11 @@ completions: subagents, `run_in_background` Bash).
   `isReplay` and our `uuid` when it consumes it; an echo for the pending
   handle inside an open unsolicited block hands that block to the handle
   (``_adopt_open_block``). No echo means the next-init rule, unchanged.
+- Background routing: ``system/task_started`` (``task_id``) inside a block
+  records that block's sender; a terminal ``system/task_notification`` for a
+  recorded task sends the next unsolicited block to it, so a background
+  result reports to the conversation that launched the work, not whichever
+  dispatched last. No record: the idle route (last dispatched) as before.
 - Attribution race: a background turn in the sub-second window between
   `register_turn` and the dispatched turn's `system/init` can swap handles.
   All text is delivered either way; the burst self-heals. Do NOT counter with
@@ -50,10 +55,16 @@ import secrets
 import threading
 import time
 import weakref
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Set
 
 from landline.runtime.logging import log
 from landline.claude.tool_status import _extract_text_blocks, _format_tool_status
+
+# Background tasks remembered for routing their report (oldest dropped past this).
+MAX_TRACKED_TASKS = 256
+# task_notification statuses after which Claude Code reports on the task.
+TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped"})
 
 
 class TurnHandle:
@@ -150,6 +161,9 @@ class StreamPump:
         self._pending_sender: Optional[Any] = None
         # Sink for unsolicited blocks; refreshed on every dispatched turn.
         self._idle_route: Optional[Any] = None
+        # Background work -> the sender of the turn that launched it (pump thread only).
+        self._task_senders: "OrderedDict[str, Any]" = OrderedDict()
+        self._next_unsolicited_sender: Optional[Any] = None
         self._read_error: Optional[str] = None
         self._init_anomaly_logged = False
         self._thread = threading.Thread(
@@ -341,10 +355,41 @@ class StreamPump:
                 self._maybe_bump_owned_on_tool_result(block, event)
             return block
 
+        if etype == "system":
+            self._track_background_task(block, event)
+
         # rate_limit_event / system/thinking_tokens / task_started|updated|
         # notification — no routable content; _touch() already counted it as
         # any-event activity but it does NOT bump the owned-progress clock.
         return block
+
+    def _track_background_task(self, block: Optional[_Block], event: Dict) -> None:
+        """Remember which conversation launched each background task, so its report goes back there.
+
+        - ``task_started`` inside a block: ``task_id`` -> that block's sender
+          (the launching turn, dispatched or unsolicited); at most
+          ``MAX_TRACKED_TASKS`` remembered, oldest dropped.
+        - A terminal ``task_notification`` (completed / failed / stopped) for a
+          remembered task: the NEXT unsolicited block streams to that sender.
+          Unknown tasks and other statuses change nothing (the idle route
+          stands: the last dispatched conversation).
+        """
+        task_id = event.get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return
+        subtype = event.get("subtype")
+        if subtype == "task_started":
+            sender = block.sender if block is not None else None
+            if sender is None:
+                return
+            self._task_senders[task_id] = sender
+            self._task_senders.move_to_end(task_id)
+            while len(self._task_senders) > MAX_TRACKED_TASKS:
+                self._task_senders.popitem(last=False)
+        elif subtype == "task_notification" and event.get("status") in TERMINAL_TASK_STATUSES:
+            sender = self._task_senders.pop(task_id, None)
+            if sender is not None:
+                self._next_unsolicited_sender = sender
 
     def _maybe_bump_owned_on_tool_result(self, block: _Block,
                                         event: Dict) -> None:
@@ -451,6 +496,10 @@ class StreamPump:
             idle_route = self._idle_route
         if handle is not None:
             block = _Block(handle, sender)
+        elif self._next_unsolicited_sender is not None:
+            # A finished background task reports to the turn that launched it.
+            block = _Block(None, self._next_unsolicited_sender)
+            self._next_unsolicited_sender = None
         else:
             block = _Block(None, self._idle_sender(idle_route))
         self._start_turn(block)

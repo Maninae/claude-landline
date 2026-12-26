@@ -1,17 +1,42 @@
 """Restart-continuation handling for the ``LandlineDaemon``.
 
-- The continuation is daemon-initiated output: it is dispatched to the
-  primary transport's owner conversation.
+- The continuation replies in the conversation of the turn that requested the
+  restart (``state["last_turn_route"]``, saved before every dispatch by
+  ``batch.record_turn_route``): that transport's owner conversation when the
+  transport runs. Only an unknown route, or one whose transport is not
+  running, falls back to the primary transport's owner conversation, so a
+  restart asked for in the web chat never continues on Telegram while the
+  web chat runs.
 - State writes go through ``daemon._persist_state`` (the daemon owns saving).
 """
 
 from landline.config import RESTART_CONTINUATION_MAX_ATTEMPTS, WORKSPACE
+from landline.orchestrator.batch import LAST_TURN_ROUTE_KEY
 from landline.runtime.logging import log
 
 
 # Consecutive-failure counter, persisted in state so a poisoned trigger's
 # count survives the crash-restart loop it would otherwise ride forever.
 _FAILURE_COUNT_KEY = "restart_continuation_failure_count"
+
+
+def continuation_sink(daemon):
+    """The sink the continuation replies on (rules in the module docstring).
+
+    - The recorded transport must be running; its recorded conversation is
+      used only when it is that transport's owner conversation (every
+      conversation a transport serves is its owner's), else its owner one.
+    """
+    route = daemon.state.get(LAST_TURN_ROUTE_KEY)
+    transport = None
+    if isinstance(route, dict) and isinstance(route.get("transport"), str):
+        transport = daemon._transports.get(route["transport"])
+    if transport is None:
+        return daemon._owner_sink()
+    owner_conversation_id = transport.owner_conversation_id()
+    if route.get("conversation_id") != owner_conversation_id:
+        log("Restart continuation: recorded conversation is not the owner's; using the owner conversation")
+    return transport.sink_for(owner_conversation_id)
 
 
 def handle_restart_continuation(daemon) -> None:
@@ -63,7 +88,7 @@ def handle_restart_continuation(daemon) -> None:
         return
     log("Restart continuation: injecting message to Claude")
     try:
-        daemon._inject_and_dispatch(msg, [], sink=daemon._owner_sink())
+        daemon._inject_and_dispatch(msg, [], sink=continuation_sink(daemon))
     except Exception as e:
         # Count and persist BEFORE deciding whether to unlink, so a crash
         # before the next successful dispatch keeps the count.

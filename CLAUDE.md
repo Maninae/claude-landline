@@ -453,10 +453,15 @@ Rules:
   fetch cap (and get its generic failure notice); Telegram does not.
 - Web chat media store layout: content `media/<id><ext>`, sidecar `media/<id>.meta.json` (read only for a document's name, never as content). Every media prompt carries its source tag (`[via web]` / `[via telegram]`) on its first line, same as text.
 - Telegram mirror (`webchat.mirror_telegram`, default on when both transports run): Telegram traffic is copied ONE WAY into the web log as `origin: "telegram"`; web content never goes to Telegram. `MirroringTransport` / `MirroredSink` (`transport/mirroring.py`) call the Telegram sink first and unchanged and mirror only after it returned; a mirror error is logged by class name and never touches the Telegram path. The mirror writes only while `lock_state()` is `"unlocked"` and the web chat is active, never turn / typing / ack events or web receipt meta. Inbound hooks live in `runtime/owner_mirror.py` (after the lock gate, raw owner text, never the prompt). The only Landline writer of `<chat_dir>/media/` is the mirror's photo copy (`webchat/mirror_media.py`). Rules: [`docs/transport.md`](docs/transport.md#telegram-mirror-telegram---web-chat-one-way). `test_mirror_never_web_to_telegram.py` and `test_golden_telegram_wire_mirror.py` must stay green.
-- Daemon-initiated output (overflow, internal error, restart
-  continuation, stranded `/pause`) goes to `daemon._owner_sink()`, the
-  primary transport's owner conversation. Unsolicited Claude output goes
-  to the last dispatched sink (`pump.set_idle_route`).
+- Daemon-initiated output (overflow, internal error, stranded `/pause`)
+  goes to `daemon._owner_sink()`, the primary transport's owner
+  conversation. The restart continuation replies in the conversation of the
+  last dispatched turn (`state["last_turn_route"]`, saved before every
+  dispatch by `batch.record_turn_route`), falling back to the owner sink only
+  when that transport is not running. A background task's report goes to the
+  turn that launched it (`system/task_started` task id -> that block's
+  sender, claimed by the terminal `task_notification`); other unsolicited
+  output goes to the last dispatched sink (`pump.set_idle_route`).
 - Do not change `transport/base.py` without updating `docs/transport.md`
   and both transports' tests.
 - NEVER edit `tests/golden/telegram_wire_v1.json` or re-record it to make

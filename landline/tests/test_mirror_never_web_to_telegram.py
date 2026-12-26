@@ -9,9 +9,12 @@ wherever it lands.
 
 Driven from the web: text, an album with a caption, a voice note, a
 document, a command, ``/pause``, unlock attempts (locked and unlocked), an
-unsolicited background block after a web turn, and a 31-file burst (the
-overflow notice). Daemon-initiated paths that use the owner sink: the
-overflow notice, a restart continuation, a transport health notice. Every
+unsolicited background block after a web turn, background work launched in
+a web turn and reported after a Telegram turn, and a 31-file burst (the
+overflow notice). Daemon-initiated paths: the overflow notice and a
+transport health notice (owner sink), and restart continuations, which
+reply in the conversation of the last turn (web after a web turn, Telegram
+after a Telegram turn). Every
 Telegram request (URL and raw body) must be free of ``WEBMARK``; the Telegram
 side (the positive control) must reach the web log through the mirror.
 """
@@ -87,8 +90,12 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
 
     def turn_events(self, turn_number: int, marks: str) -> List[dict]:
         reply = "echo %d: %s" % (turn_number, marks)
+        launch = []
+        if "LAUNCH" in marks:   # this turn starts background work (reported later by report_task)
+            launch = [{"type": "system", "subtype": "task_started", "task_id": "task-%d" % turn_number,
+                       "tool_use_id": "t%d" % turn_number, "description": "background job"}]
         return [
-            {"type": "system", "subtype": "init", "session_id": golden.GOLDEN_SESSION_ID},
+            {"type": "system", "subtype": "init", "session_id": golden.GOLDEN_SESSION_ID}] + launch + [
             {"type": "assistant", "parent_tool_use_id": None, "message": {
                 "id": "m%d_1" % turn_number, "content": [{"type": "tool_use", "id": "t%d" % turn_number,
                                                           "name": "Bash", "input": {"command": "echo " + marks}}]}},
@@ -100,8 +107,14 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
              "session_id": golden.GOLDEN_SESSION_ID, "num_turns": 2, "duration_ms": 10},
         ]
 
-    def background_block(self, turn_number: int) -> List[dict]:
-        text = "background result WEBMARKBACKGROUND"
+    def report_task(self, task_id: str, text: str) -> None:
+        """Claude Code's report on finished background work: notification, then an unsolicited block."""
+        self.stdout.put_line(json.dumps({"type": "system", "subtype": "task_notification",
+                                         "task_id": task_id, "status": "completed"}) + "\n")
+        for event in self.background_block(0, text):
+            self.stdout.put_line(json.dumps(event) + "\n")
+
+    def background_block(self, turn_number: int, text: str = "background result WEBMARKBACKGROUND") -> List[dict]:
         return [
             {"type": "system", "subtype": "init", "session_id": golden.GOLDEN_SESSION_ID},
             {"type": "assistant", "parent_tool_use_id": None, "message": {
@@ -236,6 +249,16 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
                            epoch_ms=1797800000006)
     web_turn(5, "web document turn")
 
+    # A web turn launches background work; a Telegram turn follows; the report must go to the web.
+    write_spool_file(chat_dir, "weblaunch1", text="run it in the background WEBMARKLAUNCH", epoch_ms=1797800000010)
+    web_turn(6, "web launching turn")
+    golden.feed_updates(harness, [telegram_update(503, "tg in between TGMARKBETWEEN")])
+    launch_turn = next(index for index, prompt in enumerate(claude_prompts(subprocess_layer))
+                       if "WEBMARKLAUNCH" in prompt) + 1
+    subprocess_layer.claude_processes[-1].report_task("task-%d" % launch_turn, "job report WEBMARKTASKREPORT")
+    wait_until(lambda: any("WEBMARKTASKREPORT" in (e.get("body") or "") and e["origin"] == "webchat"
+                           for e in read_events(chat_dir)), "background report on the web")
+
     # Web command, /pause, and an unlock attempt while unlocked.
     write_spool_file(chat_dir, "webcmd0001", text="/bogus WEBMARKCOMMAND", epoch_ms=1797800000007)
     write_spool_file(chat_dir, "webpause01", kind="pause", epoch_ms=1797800000008)
@@ -259,22 +282,33 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
         os.replace(str(staging), str(final))
     wait_until(lambda: spool_names(chat_dir) == [], "burst committed")
 
-    # Daemon-initiated: a transport health notice, then a restart continuation (owner sink).
+    # Daemon-initiated: a transport health notice (owner sink, Telegram).
     daemon._notify_owner("webchat", WRITER_STUCK_OWNER_NOTICE)
-    trigger = tmp_path / "cache" / "restart-continuation.txt"
-    trigger.parent.mkdir(exist_ok=True)
-    trigger.write_text("Deploy complete TGMARKRESTART")
-    prompts_before = len(claude_prompts(subprocess_layer))
-    daemon._handle_restart_continuation()
-    wait_until(lambda: len(claude_prompts(subprocess_layer)) > prompts_before, "continuation turn")
+
+    # Restart continuations follow the conversation of the turn that asked for the restart:
+    # after a web turn (the burst) it replies on the web, after a Telegram turn on Telegram.
+    def continuation(text: str) -> None:
+        trigger = tmp_path / "cache" / "restart-continuation.txt"
+        trigger.parent.mkdir(exist_ok=True)
+        trigger.write_text(text)
+        prompts_before = len(claude_prompts(subprocess_layer))
+        daemon._handle_restart_continuation()
+        wait_until(lambda: len(claude_prompts(subprocess_layer)) > prompts_before, "continuation turn")
+        assert not trigger.exists()
+
+    continuation("Deploy complete WEBMARKRESTART")
+    wait_until(lambda: any("WEBMARKRESTART" in (e.get("body") or "") and e["origin"] == "webchat"
+                           for e in read_events(chat_dir)), "web continuation reply")
     golden.feed_updates(harness, [telegram_update(502, "tg after TGMARKTWO")])
-    harness.poller  # the main loop is idle again once feed_updates returned
+    continuation("Deploy complete TGMARKRESTART")
+    golden.feed_updates(harness, [telegram_update(504, "tg last TGMARKTHREE")])
 
     wire = raw_wire.text()
     # Web content went to Claude, so the echo really carried web marks somewhere...
     web_events_text = json.dumps(read_events(chat_dir))
     for mark in ("WEBMARKTEXTONE", "WEBMARKCAPTION", "WEBMARKTRANSCRIPT", "WEBMARKDOCNAME",
-                 "WEBMARKDOCCAPTION", "WEBMARKBACKGROUND", "WEBMARKBURST0"):
+                 "WEBMARKDOCCAPTION", "WEBMARKBACKGROUND", "WEBMARKBURST0", "WEBMARKTASKREPORT",
+                 "WEBMARKRESTART"):
         assert mark in web_events_text, mark
     # ...and none of it, nor any web-side text, ever reached the Telegram wire.
     assert "WEBMARK" not in wire, sorted(set(re.findall(r"WEBMARK[A-Z0-9]+", wire)))

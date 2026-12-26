@@ -41,6 +41,8 @@ from landline.runtime.state import log_conversation
 from landline.transport.base import AckState, InboundItem, Sink
 
 NOTHING_TO_PAUSE_REPLY = "(Nothing to pause.)"
+# State key: the conversation of the last dispatched turn (``{"transport", "conversation_id"}``).
+LAST_TURN_ROUTE_KEY = "last_turn_route"
 COMMIT_FIRST_FAILED_NOTICE = "(%s did not run: it could not be recorded first. Retrying.)"
 
 
@@ -244,6 +246,7 @@ def inject_and_dispatch(
     """
     if sink is None:
         sink = daemon._sink_for_item(items[0])
+    record_turn_route(daemon, sink)
     inject_prefix, consumed_paths = drain_inject_queue(INJECT_QUEUE_DIR)
     if inject_prefix:
         text = inject_prefix + "\n\n" + text
@@ -262,6 +265,25 @@ def inject_and_dispatch(
     daemon._mark_finished(items)
     for item in items:
         daemon._commit_item(item)
+
+
+def record_turn_route(daemon, sink: Sink) -> None:
+    """Save which conversation this turn answers (``state[LAST_TURN_ROUTE_KEY]``) before it starts.
+
+    A restart requested from inside the turn (Claude runs the deploy script)
+    kills the daemon mid-turn; the continuation then replies in this
+    conversation (``restart.continuation_sink``). Saved only when it changed;
+    a failed save is logged and never blocks the turn.
+    """
+    try:
+        route = {"transport": str(sink.transport_name), "conversation_id": str(sink.conversation_id)}
+        if daemon.state.get(LAST_TURN_ROUTE_KEY) == route:
+            return
+        daemon.state[LAST_TURN_ROUTE_KEY] = route
+        if not daemon._persist_state():
+            log("Turn route not saved (state write failed)")
+    except Exception as route_error:
+        log("Turn route not recorded: %s" % type(route_error).__name__)
 
 
 def process_text_batch(daemon, text_items: List[InboundItem]) -> None:

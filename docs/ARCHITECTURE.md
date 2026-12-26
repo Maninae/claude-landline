@@ -86,7 +86,7 @@ every other package is imported from its owning sub-module.
 |---|---|
 | `__init__.py` | Facade re-exporting the Claude-core sub-modules (canonical import path) |
 | `persistent.py` | `PersistentClaude` subprocess manager + singleton + live session-id ownership |
-| `pump.py` | `StreamPump` — the sole stdout reader; turn demux + unsolicited-turn delivery to the idle route (last dispatched sink) |
+| `pump.py` | `StreamPump` — the sole stdout reader; turn demux + unsolicited-turn delivery: a background task's report to the turn that launched it (`task_started` / `task_notification` task id), anything else to the idle route (last dispatched sink) |
 | `streaming.py` | `run_claude_streaming(sink, ...)` turn lifecycle (register handle → wait) + watchdog + typing |
 | `dispatch.py` | `ClaudeDispatcher` — call lifecycle, backoff, finalization, session-id decisions, DONE acks |
 | `predicates.py` | `looks_like_stale_session`, `looks_like_pruned_resume`, `is_result_successful`, `_stderr_looks_like_auth_failure` — pure decision helpers |
@@ -984,6 +984,11 @@ extra writes are cheap.
 - Routed through `inject_and_dispatch` so any cron reports queued in
   `cache/inject-queue/` during the restart window are prepended too —
   otherwise they'd sit until the operator's next message.
+- It replies in the conversation of the turn that asked for the restart:
+  every dispatch saves `state["last_turn_route"]` before the turn starts,
+  and `continuation_sink` uses that transport's owner conversation when the
+  transport runs (else the primary's owner). Without this a restart asked
+  for in the web chat continued, and replied, on Telegram.
 
 ---
 
