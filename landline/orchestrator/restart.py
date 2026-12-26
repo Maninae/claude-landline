@@ -7,9 +7,10 @@
   running, falls back to the primary transport's owner conversation, so a
   restart asked for in the web chat never continues on Telegram while the
   web chat runs. A continuation kept across a locked start pins that route
-  (``state["restart_continuation_route"]``, with the payload's sha256) so later
-  turns cannot move it; the pin is dropped whenever its continuation is
-  consumed, poisoned, emptied or removed, and ignored for a different payload.
+  (``state["restart_continuation_route"]``, bound to the trigger file's
+  mtime_ns, size and payload) so later turns cannot move it; the pin is dropped
+  whenever its continuation is consumed, poisoned, emptied or removed, and
+  ignored for any other trigger file, the same text written again included.
 - State writes go through ``daemon._persist_state`` (the daemon owns saving).
 """
 
@@ -27,20 +28,27 @@ _FAILURE_COUNT_KEY = "restart_continuation_failure_count"
 
 # The route a continuation kept across a locked start still answers (later turns move the last route).
 PINNED_CONTINUATION_ROUTE_KEY = "restart_continuation_route"
-# sha256 of the trigger payload the pin belongs to: a different payload is a new continuation.
-PINNED_CONTINUATION_DIGEST_KEY = "restart_continuation_payload_sha256"
+# Identity of the trigger FILE the pin belongs to (sha256 of mtime_ns, size and payload): the
+# same text written again is a new continuation and never reuses the pin.
+PINNED_CONTINUATION_DIGEST_KEY = "restart_continuation_trigger_sha256"
 
 
-def payload_digest(msg: str) -> str:
-    return hashlib.sha256(msg.encode("utf-8", "replace")).hexdigest()
+def trigger_identity(trigger, msg: str) -> str:
+    """sha256 over the trigger's mtime_ns, size and payload (payload alone if it cannot be stat'ed)."""
+    try:
+        info = trigger.stat()
+        stamp = "%d:%d:" % (info.st_mtime_ns, info.st_size)
+    except OSError:
+        stamp = "unknown:"
+    return hashlib.sha256((stamp + msg).encode("utf-8", "replace")).hexdigest()
 
 
-def pin_continuation_route(daemon, msg: str) -> None:
+def pin_continuation_route(daemon, trigger_id: str) -> None:
     """Keep the requesting turn's route with a continuation that has to wait (locked start).
 
-    An existing pin for the same payload is kept; a pin for another payload is replaced.
+    An existing pin for the same trigger file is kept; any other trigger replaces it.
     """
-    digest = payload_digest(msg)
+    digest = trigger_id
     if daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY) and daemon.state.get(PINNED_CONTINUATION_DIGEST_KEY) == digest:
         return
     if not daemon.state.get(LAST_TURN_ROUTE_KEY):
@@ -65,24 +73,24 @@ def drop_continuation_pin(daemon, save: bool = True) -> None:
             log("Restart continuation: pin removal not saved: %s" % type(save_error).__name__)
 
 
-def pinned_route_for(daemon, msg: str):
-    """The pinned route when it belongs to THIS payload, else None (a stale pin is dropped)."""
+def pinned_route_for(daemon, trigger_id: str):
+    """The pinned route when it belongs to THIS trigger file, else None (a stale pin is dropped)."""
     if not daemon.state.get(PINNED_CONTINUATION_ROUTE_KEY):
         return None
-    if daemon.state.get(PINNED_CONTINUATION_DIGEST_KEY) != payload_digest(msg):
+    if daemon.state.get(PINNED_CONTINUATION_DIGEST_KEY) != trigger_id:
         drop_continuation_pin(daemon)
         return None
     return daemon.state[PINNED_CONTINUATION_ROUTE_KEY]
 
 
-def continuation_sink(daemon, msg: str = ""):
+def continuation_sink(daemon, trigger_id: str = ""):
     """The sink the continuation replies on (rules in the module docstring).
 
     - The recorded transport must be running; its recorded conversation is
       used only when it is that transport's owner conversation (every
       conversation a transport serves is its owner's), else its owner one.
     """
-    route = pinned_route_for(daemon, msg) or daemon.state.get(LAST_TURN_ROUTE_KEY)
+    route = pinned_route_for(daemon, trigger_id) or daemon.state.get(LAST_TURN_ROUTE_KEY)
     transport = None
     if isinstance(route, dict) and isinstance(route.get("transport"), str):
         transport = daemon._transports.get(route["transport"])
@@ -142,11 +150,11 @@ def handle_restart_continuation(daemon) -> None:
             "Restart continuation skipped — session locked; "
             "will retry on next unlock/restart"
         )
-        pin_continuation_route(daemon, msg)
+        pin_continuation_route(daemon, trigger_identity(trigger, msg))
         return
     log("Restart continuation: injecting message to Claude")
     try:
-        daemon._inject_and_dispatch(msg, [], sink=continuation_sink(daemon, msg))
+        daemon._inject_and_dispatch(msg, [], sink=continuation_sink(daemon, trigger_identity(trigger, msg)))
     except Exception as e:
         # Count and persist BEFORE deciding whether to unlink, so a crash
         # before the next successful dispatch keeps the count.

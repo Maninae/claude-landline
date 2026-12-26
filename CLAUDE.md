@@ -464,7 +464,9 @@ Rules:
   conversation's block, or a background task's own), each block taking one,
   oldest first; with a dispatch pending the block opens as the report once
   this process has echoed, and the message's echo gives the report back;
-  `stopped` tasks and folded notifications owe nothing); other unsolicited
+  `stopped` tasks, folded notifications and subagents' own commands owe
+  nothing; subagent messages never open a block; an echo after a block's own
+  assistant text is a fold into the report, not a give-back); other unsolicited
   output goes to the last dispatched sink
   (`pump.set_idle_route`). Best effort, never a privacy boundary: a task
   folded into another conversation's running turn is reported in that turn,

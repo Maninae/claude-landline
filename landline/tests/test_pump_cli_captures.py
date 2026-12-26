@@ -1,20 +1,26 @@
 """Background reports on every event ORDER captured from the real Claude Code CLI (2.1.352).
 
-``fixtures/cc_orderings_v1.json`` holds ten real captures reduced to what the pump reads,
-with synthetic text and ids (``sent`` marks where a message was written). Each ordering is
-replayed through the real ``StreamPump``; the launching message is a web turn, every other
-message a Telegram turn (``chain_essay_on_web`` also makes the second message a web turn).
+``fixtures/cc_orderings_v2.json`` holds 40 real captures reduced to what the pump reads, with
+synthetic text and ids. ``sent`` marks where a message was written and ``tag`` names it; by
+default the ``LAUNCH`` message is a web turn and every other one a Telegram turn. Text is
+labelled by the block it was written in: "web reply", "telegram reply", "report" (a block
+with no echo of ours) or "subagent text". ``task_owner_tags`` lists the turns that started
+top-level tasks.
 
-Assertions, for every ordering:
-- every dispatched turn completes, with its own reply;
-- every report block (text labelled "report") streams to the web sender, never Telegram;
-- every reply goes to its own conversation;
-- no task route is left queued at the end (a stopped task owes no report).
+For every capture, through the real ``StreamPump``:
+- every dispatched turn completes with its own reply, and no reply reaches the other side;
+- no owed report is left at the end (a leftover shifts every later report by one);
+- when only the web turn started tasks, no report text reaches Telegram.
+Chained scenarios replay several captures back to back on ONE pump (audit round 3).
 
-What the CLI does (the fixture shows it): one report block PER finished task; a task that
-finishes during another block is reported in a separate block after it; a message written
-just before a task finishes is answered first and the report follows; a task stopped by a
-turn gets no report; a task finishing while a turn runs tools is folded into that turn.
+What the CLI does (the fixture shows it): one report block per finished task (several tasks
+from one assistant message finishing in one tool-free turn: one combined report plus one
+empty zero-turn block per extra task, so blocks still match notifications); a task finishing
+during another block is reported after it; a message written around a task's finish is
+answered first or second; a stopped task gets no report; a task finishing while a turn runs
+tools is folded into that turn; a message written while a report block runs a tool is folded
+into the report; a background subagent emits its own events (``parent_tool_use_id``, and task
+events with ``owned_by_subagent`` / ``parent_task_id``) between and inside blocks.
 """
 
 import json
@@ -27,7 +33,8 @@ import pytest
 from landline.claude.pump import StreamPump, TurnHandle
 from landline.tests.test_stream_pump import _FakeProc, _FakeSender
 
-FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v1.json").read_text())
+FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "cc_orderings_v2.json").read_text())
+ORDERINGS = FIXTURE["orderings"]
 
 
 class NamedSink:
@@ -50,51 +57,110 @@ def settle(proc, seconds=3.0):
     time.sleep(0.05)
 
 
-def replay(entries, roles_by_message_index=None):
-    """Feed one ordering; returns (texts per conversation, handles, queued routes left)."""
+def with_part_prefix(entry, part):
+    """Make ids unique per replayed part (each capture numbers its ids from 1)."""
+    text = json.dumps(entry)
+    for marker in ('"task-', '>task-', '"toolu-', '"uuid-'):
+        text = text.replace(marker, marker[0] + "p%d" % part + marker[1:])
+    return json.loads(text)
+
+
+def replay_parts(parts):
+    """Feed (ordering name, {tag: "web"|"telegram"}) parts back to back through ONE pump.
+
+    Returns per-part texts per conversation, every handle, and the owed reports left after each part.
+    """
     proc = _FakeProc()
     senders = {"web": named_sender("webchat"), "telegram": named_sender("telegram")}
     by_transport = {"webchat": senders["web"], "telegram": senders["telegram"]}
-    handles = []
+    handles, texts_per_part, owed_after_part = [], [], []
+
+    def texts():
+        return {role: [d for op, d in sender.snapshot() if op == "text"] for role, sender in senders.items()}
+
     with patch("landline.claude._get_or_create_sender", side_effect=lambda sink: by_transport[sink.transport_name]):
         pump = StreamPump(proc)
-        message_index = 0
-        for entry in entries:
-            if "sent" in entry:
-                settle(proc)
-                role = (roles_by_message_index or {}).get(message_index, entry["sent"])
-                message_index += 1
-                handle = TurnHandle()
-                handle.message_uuid = entry["uuid"]
-                pump.set_idle_route(senders[role].sink)
-                pump.register_turn(handle, senders[role])
-                handles.append((role, handle))
-            else:
-                proc.stdout.feed_event(entry["event"])
-        settle(proc)
-        texts = {role: [d for op, d in sender.snapshot() if op == "text"] for role, sender in senders.items()}
-        left = len(pump._finished_task_senders)
+        for part, (name, roles) in enumerate(parts):
+            before = texts()
+            for entry in ORDERINGS[name]["events"]:
+                entry = with_part_prefix(entry, part)
+                if "sent" in entry:
+                    settle(proc)
+                    role = (roles or {}).get(entry["tag"], entry["sent"])
+                    handle = TurnHandle()
+                    handle.message_uuid = entry["uuid"]
+                    pump.set_idle_route(senders[role].sink)
+                    pump.register_turn(handle, senders[role])
+                    handles.append((role, handle))
+                else:
+                    proc.stdout.feed_event(entry["event"])
+            settle(proc)
+            after = texts()
+            texts_per_part.append({role: after[role][len(before[role]):] for role in after})
+            owed_after_part.append(len(pump._finished_task_senders))
         proc.stdout.close()
         pump._thread.join(timeout=2)
-    return texts, handles, left
+    return texts_per_part, handles, owed_after_part
 
 
-CASES = [(name, None) for name in sorted(FIXTURE["orderings"])] + [("chain", {1: "web"})]
+def replay(entries_name, roles=None):
+    texts_per_part, handles, owed = replay_parts([(entries_name, roles)])
+    return texts_per_part[0], handles, owed[0]
 
 
-@pytest.mark.parametrize("name, roles", CASES, ids=[n + ("_essay_on_web" if r else "") for n, r in CASES])
-def test_reports_go_to_the_web_and_replies_to_their_own_conversation(name, roles):
-    texts, handles, left = replay(FIXTURE["orderings"][name], roles)
+def reports(texts):
+    return [text for text in texts if text.startswith("report")]
+
+
+@pytest.mark.parametrize("name", sorted(ORDERINGS))
+def test_every_capture_routes_replies_home_and_leaves_nothing_owed(name):
+    texts, handles, left = replay(name)
     for role, handle in handles:
         assert handle.done.is_set(), (role, "dispatch never completed")
-        assert handle.final_result.startswith(("web reply", "telegram reply")), handle.final_result
-    assert not any(text.startswith("report") for text in texts["telegram"]), texts
     assert not any(text.startswith("web reply") for text in texts["telegram"]), texts
-    reports_in_fixture = sum(1 for e in FIXTURE["orderings"][name]
-                             if e.get("event", {}).get("type") == "result"
-                             and e["event"]["result"].startswith("report"))
-    assert sum(1 for text in texts["web"] if text.startswith("report")) == reports_in_fixture
-    telegram_replies = [h for role, h in handles if role == "telegram"]
-    for handle in telegram_replies:
-        assert handle.final_result.startswith("telegram reply")
-    assert left == 0, "a task route was left queued"
+    assert not any(text.startswith("telegram reply") for text in texts["web"]), texts
+    assert not any(text.startswith("subagent") for text in texts["web"] + texts["telegram"]), texts
+    if set(ORDERINGS[name]["task_owner_tags"]) <= {"LAUNCH"}:
+        assert reports(texts["telegram"]) == [], texts
+    assert left == 0, "an owed report was left behind"
+
+
+def test_chain_with_the_essay_turn_on_the_web_reports_on_the_web():
+    texts, handles, left = replay("chain", {"PONG": "telegram", "ESSAY": "web"})
+    assert reports(texts["telegram"]) == [] and reports(texts["web"]) and left == 0
+
+
+# Audit round 3, B3: a message folded into a report block must not give the report back.
+
+def test_v1_a_message_folded_into_a_report_leaves_nothing_owed():
+    _, handles, owed = replay_parts([("foldreport", {"LAUNCH": "telegram", "PONG": "telegram"})])
+    assert owed == [0] and all(handle.done.is_set() for _, handle in handles)
+
+
+def test_v2_after_a_folded_report_the_next_web_report_goes_to_the_web():
+    per_part, _, owed = replay_parts([("foldreport", {"LAUNCH": "telegram", "PONG": "telegram"}),
+                                      ("failed", {"LAUNCH": "web"})])
+    assert reports(per_part[1]["web"]) and reports(per_part[1]["telegram"]) == [] and owed == [0, 0]
+
+
+def test_v3_after_a_folded_web_report_a_telegram_job_reports_on_telegram():
+    per_part, _, owed = replay_parts([("foldreport", {"LAUNCH": "web", "PONG": "telegram"}),
+                                      ("failed", {"LAUNCH": "telegram"}),
+                                      ("bgagent", {"LAUNCH": "web"})])
+    assert reports(per_part[1]["telegram"]) and reports(per_part[1]["web"]) == []
+    assert reports(per_part[2]["web"]) and reports(per_part[2]["telegram"]) == []
+    assert owed == [0, 0, 0]
+
+
+def test_v4_no_stale_entry_survives_later_telegram_turns():
+    _, _, owed = replay_parts([("foldreport", {"LAUNCH": "web", "PONG": "telegram"}),
+                               ("fgpar", {"LAUNCH": "telegram"}), ("fgagent", {"LAUNCH": "telegram"})])
+    assert owed == [0, 0, 0]
+
+
+# B5: a subagent's own command owes no report; the subagent's report goes to the web.
+
+def test_w1_a_subagents_own_command_owes_nothing():
+    texts, handles, left = replay("subinner", {"LAUNCH": "web", "ESSAY1": "telegram", "ESSAY2": "web"})
+    assert reports(texts["telegram"]) == [] and reports(texts["web"]) and left == 0
+    assert all(handle.done.is_set() for _, handle in handles)

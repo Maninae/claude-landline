@@ -74,6 +74,7 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
         # block (a report block that wins the race) and events INSIDE it (a task notification).
         self.before_next_turn: List[dict] = []
         self.inside_next_turn: List[dict] = []
+        self.fold_next_turn = False
 
     def on_stdin_line(self, line: str) -> None:
         payload = json.loads(line)
@@ -89,6 +90,11 @@ class EchoClaudeProcess(golden.FakeClaudeProcess):
         before, self.before_next_turn = self.before_next_turn, []
         inside, self.inside_next_turn = self.inside_next_turn, []
         events = self.turn_events(turn_number, marks, payload.get("uuid"), text)
+        if self.fold_next_turn:
+            # Real ordering "foldreport": the message is folded into the report block still open:
+            # no init of its own, its echo after the report's text, then its reply and the result.
+            self.fold_next_turn = False
+            events = [events[1], events[-2], events[-1]]
         for event in before + events[:2] + inside + events[2:]:
             self.stdout.put_line(json.dumps(event) + "\n")
         if "WEBMARKTEXTONE" in current_message:
@@ -176,6 +182,12 @@ def telegram_update(update_id: int, text: str) -> dict:
         "message_id": update_id * 10, "chat": {"id": int(FAKE_CHAT_ID), "type": "private"},
         "from": {"id": int(FAKE_CHAT_ID), "is_bot": False, "first_name": "Tester"},
         "date": golden.GOLDEN_MESSAGE_DATE + update_id, "text": text}}
+
+
+def daemon_pump_owed(subprocess_layer) -> int:
+    """Owed background reports left in the live process's pump (a leftover shifts every later report)."""
+    from landline.claude.pump import get_or_create_pump
+    return len(get_or_create_pump(subprocess_layer.claude_processes[-1])._finished_task_senders)
 
 
 def spool_names(chat_dir: Path) -> List[str]:
@@ -334,6 +346,47 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     emit(process.background_block(0, "pre report WEBMARKPREREPORT"))
     wait_for_web_report("WEBMARKPREREPORT")
 
+    def report_block_start(text: str) -> List[dict]:
+        return [{"type": "system", "subtype": "init", "session_id": golden.GOLDEN_SESSION_ID},
+                {"type": "assistant", "parent_tool_use_id": None, "message": {
+                    "id": "fold-" + text[-6:], "content": [{"type": "text", "text": text}]}}]
+
+    def subagent_event(text: str) -> dict:
+        return {"type": "assistant", "parent_tool_use_id": "toolu_subagent", "message": {
+            "id": "sub-" + text[-6:], "content": [{"type": "text", "text": text}]}}
+
+    # Audit r3 B3 ("foldreport"): a Telegram message folded INTO a web report block must not
+    # leave the report owed; the NEXT web job's report still goes to the web.
+    fold_task = launch_from_web("weblaunch7", "WEBMARKLAUNCHFOLD", 1797800000017)
+    emit([process.notification(fold_task)] + report_block_start("fold report WEBMARKFOLDREPORT"))
+    time.sleep(0.2)
+    process.fold_next_turn = True
+    golden.feed_updates(harness, [telegram_update(510, "tg folded TGMARKFOLDED")])
+    wait_for_web_report("WEBMARKFOLDREPORT")
+    after_fold = launch_from_web("weblaunch8", "WEBMARKLAUNCHAFTERFOLD", 1797800000018)
+    emit([process.notification(after_fold)] + process.background_block(0, "after fold WEBMARKAFTERFOLD"))
+    wait_for_web_report("WEBMARKAFTERFOLD")
+    # Audit r3 B4 ("sg2x"): a background subagent's message between a Telegram turn and the web
+    # job's report block never takes the report.
+    sub_task = launch_from_web("weblaunch9", "WEBMARKLAUNCHSUB", 1797800000019)
+    process.inside_next_turn = [process.notification(sub_task)]
+    golden.feed_updates(harness, [telegram_update(511, "tg with subagent TGMARKSUBAGENT")])
+    emit([subagent_event("subagent busy WEBMARKSUBAGENTTEXT")]
+         + process.background_block(0, "sub report WEBMARKSUBREPORT"))
+    wait_for_web_report("WEBMARKSUBREPORT")
+    # Audit r3 B5 ("subinner"): a subagent's own command (flagged) owes no report.
+    agent_task = launch_from_web("weblaunch10", "WEBMARKLAUNCHAGENT", 1797800000020)
+    process.inside_next_turn = [{"type": "system", "subtype": "task_started", "task_id": "inner-1",
+                                 "tool_use_id": "toolu_inner", "owned_by_subagent": True,
+                                 "parent_task_id": agent_task}]
+    golden.feed_updates(harness, [telegram_update(512, "tg during inner TGMARKINNER")])
+    emit([{"type": "system", "subtype": "task_notification", "task_id": "inner-1", "status": "completed",
+           "owned_by_subagent": True, "parent_task_id": agent_task},
+          process.notification(agent_task)] + process.background_block(0, "agent report WEBMARKAGENTREPORT"))
+    wait_for_web_report("WEBMARKAGENTREPORT")
+    time.sleep(0.3)
+    assert daemon_pump_owed(subprocess_layer) == 0
+
     # Web command, /pause, and an unlock attempt while unlocked.
     write_spool_file(chat_dir, "webcmd0001", text="/bogus WEBMARKCOMMAND", epoch_ms=1797800000007)
     write_spool_file(chat_dir, "webpause01", kind="pause", epoch_ms=1797800000008)
@@ -384,7 +437,8 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     for mark in ("WEBMARKTEXTONE", "WEBMARKCAPTION", "WEBMARKTRANSCRIPT", "WEBMARKDOCNAME",
                  "WEBMARKDOCCAPTION", "WEBMARKBACKGROUND", "WEBMARKBURST0", "WEBMARKTASKREPORT",
                  "WEBMARKRESTART", "WEBMARKSTREAMREPORT", "WEBMARKRACEREPORT",
-                 "WEBMARKREPORTONE", "WEBMARKREPORTTWO", "WEBMARKSAMEREPORT", "WEBMARKPREREPORT"):
+                 "WEBMARKREPORTONE", "WEBMARKREPORTTWO", "WEBMARKSAMEREPORT", "WEBMARKPREREPORT",
+                 "WEBMARKFOLDREPORT", "WEBMARKAFTERFOLD", "WEBMARKSUBREPORT", "WEBMARKAGENTREPORT"):
         assert mark in web_events_text, mark
     # ...and none of it, nor any web-side text, ever reached the Telegram wire.
     assert "WEBMARK" not in wire, sorted(set(re.findall(r"WEBMARK[A-Z0-9]+", wire)))
@@ -392,7 +446,8 @@ def test_no_web_content_ever_reaches_telegram(both_transports, tmp_path):
     # The daemon-initiated owner-sink paths did use Telegram (so they were exercised).
     assert "TGMARKRESTART" in wire and "dropped 1" in wire
     assert "TGMARKSTREAM" in wire and "TGMARKRACE" in wire
-    assert "TGMARKMEANWHILE" in wire and "TGMARKAFTERESSAY" in wire and "TGMARKBEFORE" in wire   # the Telegram turns themselves answered there
+    assert "TGMARKMEANWHILE" in wire and "TGMARKAFTERESSAY" in wire and "TGMARKBEFORE" in wire
+    assert "TGMARKSUBAGENT" in wire and "TGMARKINNER" in wire and "TGMARKFOLDED" in wire   # the Telegram turns themselves answered there
     assert "refused writes for over 30 seconds" in wire
     # Positive control: Telegram traffic is mirrored into the web log with origin "telegram".
     events = read_events(chat_dir)

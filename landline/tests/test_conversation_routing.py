@@ -166,7 +166,8 @@ class TestBackgroundOutputFollowsTheLaunchingTurn(unittest.TestCase):
         self.assertNotIn(("text", "second done"), other.snapshot())
 
     def test_a_combined_report_takes_the_oldest_owed_route_and_leaves_the_rest_owed(self):
-        # Not observed from the real CLI (it reports per task); pinned so the behaviour is explicit.
+        # The CLI pads a combined report with one empty zero-turn block per extra task (captures
+        # twoessay / threeessay), so this unpadded shape is synthetic: pinned so the rule is explicit.
         first, second = named_sender("webchat"), named_sender("other")
         self.dispatched_turn(first, "job one", [task_started("a")])
         self.dispatched_turn(second, "job two", [task_started("b")])

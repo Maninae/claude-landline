@@ -19,7 +19,7 @@ from landline.tests.test_conversation_routing import (  # noqa: F401
     write_trigger,
 )
 from landline.tests.test_mirror_media import synthetic_jpeg
-from landline.tests.test_pump_cli_captures import FIXTURE, replay
+from landline.tests.test_pump_cli_captures import replay
 from landline.tests.webchat_helpers import make_chat_dir
 from landline.transport.base import MirroredAttachment, MirroredOwnerMessage
 from landline.transport.webchat import telegram_mirror as telegram_mirror_module
@@ -125,6 +125,6 @@ def test_the_same_kept_trigger_still_uses_its_pin(two_transport_core, tmp_path):
 # n8: a task stopped by a turn owes no report (real capture "kill").
 
 def test_a_stopped_task_leaves_nothing_queued():
-    _, handles, left = replay(FIXTURE["orderings"]["kill"])
+    _, handles, left = replay("kill")
     assert left == 0 and all(handle.done.is_set() for _, handle in handles)
     assert StreamPump is not None
